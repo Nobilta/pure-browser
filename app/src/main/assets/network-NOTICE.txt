@@ -1,0 +1,5 @@
+OkHttp and Okio — Copyright Square, Inc.
+https://github.com/square/okhttp
+https://github.com/square/okio
+Licensed under the Apache License, Version 2.0.
+See Apache-2.0-LICENSE.txt in this APK for the complete Apache-2.0 license text.

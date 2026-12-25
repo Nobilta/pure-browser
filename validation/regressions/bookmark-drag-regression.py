@@ -1,17 +1,15 @@
 #!/usr/bin/env python3
 """Real-touch bookmark organizing on a rooted local emulator with isolated fixture rows."""
 import argparse
-import base64
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sqlite3
-import struct
 import subprocess
+import sys
 import tempfile
 import time
-import zlib
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py')
@@ -22,11 +20,15 @@ def run(serial, package):
     assert serial.startswith('emulator-')
     ux.ADB = ['adb', '-s', serial]; ux.PACKAGE = package
     assert ux.adb('shell', 'getprop', 'ro.kernel.qemu') == '1'
-    ux.adb('root'); ux.adb('wait-for-device'); ux.adb('reverse', 'tcp:8875', 'tcp:8875')
+    was_root = ux.adb('shell', 'id', '-u').strip() == '0'
+    root_requested = not was_root
+    if not was_root:
+        ux.adb('root'); ux.adb('wait-for-device')
+    reverse_created = False
     out = ROOT / 'results'; out.mkdir(exist_ok=True)
     data = '/data/user/0/' + package
     db = data + '/databases/browser.db'
-    icon_url = 'http://127.0.0.1:8875/results/bookmark-icon-fixture.html'
+    icon_url = 'http://127.0.0.1:8875/bookmark-icon-fixture.html'
     result = {'serial': serial, 'package': package, 'checks': [], 'error': None}
     apk = ux.adb('shell', 'pm', 'path', package).partition(':')[2].strip()
     result['apkSha256'] = ux.adb('shell', 'sha256sum', apk).split()[0]
@@ -90,17 +92,15 @@ def run(serial, package):
         args = ['dragJump', str(x), str(y), str(x), str(end)] if jump else [
             'dragCancel' if cancel else 'dragHold', str(x), str(y), str(x), str(end), '1200', str(hold)]
         ux.adb('shell','env','CLASSPATH='+ux.UI_PROBE,'app_process','-Xusejit:false','/system/bin',
-               'com.mybrowser.validation.FastUiDump', *args)
+               'com.purebrowser.validation.FastUiDump', *args)
         time.sleep(.8)
     def screenshot(name):
-        _,xml = ux.nodes(); (out / ('bookmark-'+name+'.xml')).write_text(xml)
-        (out / ('bookmark-'+name+'.png')).write_bytes(subprocess.check_output(ux.ADB+['exec-out','screencap','-p']))
+        ux.snapshot(out / ('bookmark-' + name))
     def search(value):
         node = next(n for n in ux.nodes()[0].iter('node') if n.get('class')=='android.widget.EditText')
         ux.tap_node(node)
         time.sleep(.4)
-        ux.adb('shell','env','CLASSPATH='+ux.UI_PROBE,'app_process','-Xusejit:false','/system/bin',
-               'com.mybrowser.validation.FastUiDump','setText',base64.b64encode(value.encode()).decode())
+        ux.set_text(value)
         time.sleep(.4)
         if 'mInputShown=true' in ux.adb('shell', 'dumpsys', 'input_method'): back()
         time.sleep(.4)
@@ -109,7 +109,10 @@ def run(serial, package):
                 for n in ux.nodes()[0].iter('node') if n.get('checkable')=='true' and n.get('checked')=='true'}
 
     try:
-        ux.launch(); database(seed); ux.launch(); ux.menu_item('Bookmarks')
+        reverse_created = ux.acquire_reverse(8875)
+        # A fresh profile creates browser.db on first library access.
+        ux.launch(); ux.menu_item('Bookmarks'); ux.expect(ux.resource_strings('values')['bookmarks_transfer'])
+        database(seed); ux.launch(); ux.menu_item('Bookmarks')
         ux.expect('Clear all bookmarks', present=False); ux.expect('All folders', present=False)
         ux.tap_resource('bookmarks_transfer')
         for key in ('bookmarks_new_folder','bookmarks_import','bookmarks_export'): ux.expect(ux.resource_strings('values')[key])
@@ -121,6 +124,14 @@ def run(serial, package):
         assert folders.index('Drag QA folder 1') > 0, folders
         back(); ux.tap('Drag QA folder 1'); ux.expect('Drag QA 001'); screenshot('normal')
         record('Long-press folder enables sibling folder reordering')
+        ux.tap_resource('library_item_actions'); ux.tap('Move'); ux.expect('Move to folder')
+        ux.tap('Cancel')
+        long_press('Drag QA 002')
+        assert selection() == {'Drag QA 002'}, selection()
+        ux.tap('Move'); ux.expect('Move to folder'); back()
+        assert selection() == {'Drag QA 002'}, selection()
+        back()
+        record('Cancelling a single move leaves no selection; cancelling a bulk move preserves it')
         long_press('Drag QA 001'); assert 'Drag QA 001' in selection()
         ux.tap('Drag QA 002'); assert {'Drag QA 001','Drag QA 002'} <= selection()
         original_bounds = ux.bounds(ux.match(ux.nodes()[0], 'Drag QA 001'))
@@ -147,7 +158,8 @@ def run(serial, package):
         assert abs(jumped_rows.index(jumped) - jump_to) <= 1 and jumped_rows.index(jumped) < jump_from - 1, jumped_rows[:10]
         assert {'Drag QA 001','Drag QA 002'} <= selection()
         record('One coalesced upward move crosses multiple rows and saves the hovered position')
-        drag(0, 'edge', 13000)
+        # Give the frame-driven scroll enough time to cross a 50-row page on the emulator.
+        drag(0, 'edge', 20000)
         rows = [r[0] for r in database()['bookmarks']]
         assert rows.index('Drag QA 001') >= 50 and len(rows)==75 and len(set(rows))==75, rows
         visible = [n.get('text') for n in ux.nodes()[0].iter('node') if n.get('text','').startswith('Drag QA ')]
@@ -163,21 +175,31 @@ def run(serial, package):
         search(''); ux.expect('Drag QA 003')
         record('Reopening retains order; global search supports selection without drag handles')
         # One real page supplies an icon through WebView; the library itself makes no requests.
-        def chunk(kind, payload):
-            return struct.pack('!I',len(payload))+kind+payload+struct.pack('!I',zlib.crc32(kind+payload))
-        png=b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',struct.pack('!2I5B',32,32,8,2,0,0,0))+chunk(b'IDAT',zlib.compress((b'\0'+bytes([24,190,105])*32)*32))+chunk(b'IEND',b'')
-        (out/'bookmark-icon-fixture.png').write_bytes(png)
-        (out/'bookmark-icon-fixture.html').write_text('<!doctype html><title>Drag QA icon</title><link rel="icon" type="image/png" href="bookmark-icon-fixture.png"><h1>Bookmark icon fixture</h1>')
         back(); back(); ux.launch(icon_url); ux.expect('Bookmark icon fixture'); time.sleep(1)
         name=hashlib.sha256(icon_url.encode()).hexdigest()+'.png'
-        ux.adb('shell','test','-f',data+'/cache/bookmark-icons/'+name)
+        ux.adb('shell','test','-f',data+'/files/site-icons/'+name)
         ux.menu_item('Bookmarks'); search('Drag QA icon'); screenshot('icon')
         record('Visited bookmark caches and displays the WebView website icon')
     except Exception as error:
         result['error']=str(error); raise
     finally:
-        (out/('bookmark-drag-'+serial+'.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2))
+        primary = sys.exc_info()[0] is not None
+        steps = []
+        if reverse_created:
+            steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8875')))
+        if root_requested:
+            def restore_adbd():
+                subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=30)
+                subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=30)
+            steps.append(('adbd', restore_adbd))
+        cleanup_errors = ux.run_cleanup(steps)
+        if cleanup_errors:
+            result['cleanupErrors'] = cleanup_errors
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
+        (out/('bookmark-drag-'+serial+'.json')).write_text(json.dumps(result,ensure_ascii=False,indent=2), encoding='utf-8')
+        if cleanup_errors and not primary:
+            raise AssertionError('Bookmark-drag cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
 
 if __name__=='__main__':
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--serial',required=True);parser.add_argument('--package',default='com.mybrowser')
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('--serial',required=True);parser.add_argument('--package',default='com.purebrowser')
     args=parser.parse_args();run(args.serial,args.package)

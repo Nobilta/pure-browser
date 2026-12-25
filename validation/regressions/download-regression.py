@@ -5,7 +5,6 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import time
 import urllib.request
 
@@ -13,10 +12,18 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ux", ROOT / "tools/emulator-ux.py")
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
+
+
+def require_dedicated_emulator(serial, adb):
+    assert serial.startswith('emulator-'), 'Use a dedicated emulator'
+    assert adb('shell', 'getprop', 'ro.kernel.qemu').strip() == '1', 'Use a dedicated emulator'
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--serial", required=True)
 args = parser.parse_args()
 ux.ADB = ["adb", "-s", args.serial]
+require_dedicated_emulator(args.serial, ux.adb)
 sdk = ux.adb("shell", "getprop", "ro.build.version.sdk")
 
 
@@ -63,8 +70,7 @@ print("PASS: download rows expose one checkbox with checked/unchecked state and 
 print("PASS: range download matches SHA-256 and the foreground service stops", flush=True)
 ux.adb("shell", "input", "keyevent", "4")
 ux.expect_menu()  # Wait for the download sheet's return animation before selecting Settings.
-ux.open_settings("通用")
-ux.tap("默认浏览器")
+ux.open_settings("默认浏览器")
 deadline = time.monotonic() + 10
 while True:
     root, raw = ux.nodes()

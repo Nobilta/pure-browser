@@ -17,7 +17,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--serial', required=True)
-parser.add_argument('--package', default='com.mybrowser.debug')
+parser.add_argument('--package', default='com.purebrowser.debug')
 parser.add_argument('--output', required=True, type=Path)
 args = parser.parse_args()
 assert args.serial.startswith('emulator-') and args.package.endswith('.debug')
@@ -128,8 +128,8 @@ function probe(c){return REMOTE+'/probe?case='+c+'&base='+encodeURIComponent(loc
 <p><button onclick="window.open('?child');setTimeout(()=>location.href=probe('background'),500)">Background opener</button></p>
 <p><button onclick="window.open('assets/shape.svg')">Local image tab</button></p>'''.replace('REMOTE', json.dumps(remote))
     (fixture / 'index.html').write_text(html, encoding='utf-8')
-    (fixture / 'assets/canary.js').write_text('window.localCanary="local-only";')
-    (fixture / 'assets/shape.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="37" height="23"><rect width="37" height="23" fill="green"/></svg>')
+    (fixture / 'assets/canary.js').write_text('window.localCanary="local-only";', encoding='utf-8')
+    (fixture / 'assets/shape.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="37" height="23"><rect width="37" height="23" fill="green"/></svg>', encoding='utf-8')
     ux.adb('push', str(fixture), '/sdcard/Download/')
     ux.adb('shell', 'am', 'force-stop', args.package)
     ux.launch()
@@ -139,10 +139,13 @@ function probe(c){return REMOTE+'/probe?case='+c+'&base='+encodeURIComponent(loc
     page_contains('TLS setup')
     uri = 'content://com.android.externalstorage.documents/document/' + quote('primary:Download/' + folder + '/index.html', safe='')
     shell_user = ['su', '2000'] if ux.adb('shell', 'id', '-u') == '0' else []
-    ux.adb('shell', *shell_user, 'am', 'start', '-W', '-n', args.package + '/com.mybrowser.MainActivity',
+    ux.adb('shell', *shell_user, 'am', 'start', '-W', '-n', args.package + '/com.purebrowser.MainActivity',
            '-a', 'android.intent.action.VIEW', '-t', 'text/html', '-d', uri, '--grant-read-uri-permission')
-    page_contains('Local isolation fixture')
-    ux.tap('Choose resource folder')
+    page_contains('UNGRANTED')
+    ux.expect('Use this folder', present=False)
+    ux.expect('Missing local assets', timeout=15)
+    ux.tap('Choose')
+    ux.expect('Use this folder', timeout=15)
     root, _ = ux.nodes()
     if ux.match(root, folder) is None:
         download = ux.match(root, 'Download')
@@ -151,7 +154,8 @@ function probe(c){return REMOTE+'/probe?case='+c+'&base='+encodeURIComponent(loc
         else:
             ux.open_downloads_directory()
     ux.expect(folder)
-    ux.tap_node(ux.match(ux.nodes()[0], folder))
+    if ux.match(ux.nodes()[0], 'index.html') is None:
+        ux.tap_node(ux.match(ux.nodes()[0], folder))
     ux.tap('Use this folder')
     ux.tap('Allow')
     page_contains('GRANTED')

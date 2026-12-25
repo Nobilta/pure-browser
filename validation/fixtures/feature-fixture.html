@@ -20,6 +20,24 @@
 <script src="/filter-marker.js"></script>
 <script>
 const caseId=new URLSearchParams(location.search).get('case')||'feature';
+if(new URLSearchParams(location.search).has('authOwnership')){
+ const button=document.createElement('button');
+ button.textContent='Request page login';
+ document.body.prepend(button);
+ button.onclick=()=>{
+  button.disabled=true;
+  const challenge=new Image();
+  document.body.appendChild(challenge);
+  challenge.src='/__auth?case='+encodeURIComponent(caseId);
+  const gate=setInterval(async()=>{
+   const events=await fetch('/__state?case='+encodeURIComponent(caseId)).then(r=>r.json());
+   if(events.some(e=>e.navigateAfterAuth)){
+    clearInterval(gate);
+    location.replace('/feature-fixture.html?case='+encodeURIComponent(caseId)+'&afterAuth=1');
+   }
+  },200);
+ };
+}
 function report(){
  const r=document.documentElement.dataset;
  fetch('/__state?case='+encodeURIComponent(caseId),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({

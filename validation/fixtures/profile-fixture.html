@@ -3,13 +3,42 @@
 <h1>Profile cleanup fixture</h1>
 <button onclick="writeStorage('normal')">Write normal storage</button>
 <button onclick="writeStorage('private')">Write private storage</button>
-<button onclick="read()">Read storage</button>
-<p id="cookie"></p><p id="local"></p><p id="indexed"></p><p id="cache"></p><p id="done"></p>
+<button onclick="read().catch(()=>{})">Read storage</button>
+<p id="cookie"></p><p id="local"></p><p id="indexed"></p><p id="cache"></p><p id="done"></p><p id="seq"></p>
 <script>
 const name='pure-cleanup-test-v1';
+let readSeq=0;
 function database(){return new Promise((resolve,reject)=>{const r=indexedDB.open(name,1);r.onupgradeneeded=()=>r.result.createObjectStore('data');r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)})}
 async function indexed(value){const db=await database();try{return await new Promise((resolve,reject)=>{const tx=db.transaction('data',value===undefined?'readonly':'readwrite');const store=tx.objectStore('data');const r=value===undefined?store.get('mode'):store.put(value,'mode');tx.oncomplete=()=>resolve(value===undefined?r.result:value);tx.onerror=()=>reject(tx.error)})}finally{db.close()}}
-async function writeStorage(value){document.getElementById('done').textContent='Writing';document.cookie='pure_profile_test='+value+';path=/;SameSite=Lax';localStorage.setItem(name,value);await indexed(value);if('caches' in window)await(await caches.open(name)).put('/pure-cleanup-entry',new Response(value));await read()}
-async function read(){document.getElementById('done').textContent='Reading';document.getElementById('cookie').textContent='cookie: '+(document.cookie.match(/(?:^|;\s*)pure_profile_test=([^;]*)/)?.[1]||'empty');document.getElementById('local').textContent='local: '+(localStorage.getItem(name)||'empty');document.getElementById('indexed').textContent='indexed: '+(await indexed()||'empty');const response='caches' in window?await(await caches.open(name)).match('/pure-cleanup-entry'):null;document.getElementById('cache').textContent='cache: '+(response?await response.text():'empty');document.getElementById('done').textContent='Storage read complete'}
-read().catch(e=>document.getElementById('done').textContent='Fixture error: '+e.message);
+async function cacheEntry(){if(!('caches' in window))return null;const response=await(await caches.open(name)).match('/pure-cleanup-entry');return response?await response.text():null}
+async function writeStorage(value){
+  ++readSeq;
+  document.getElementById('done').textContent='Writing';
+  document.cookie='pure_profile_test='+value+';path=/;Max-Age=3600;SameSite=Lax';
+  localStorage.setItem(name,value);
+  await indexed(value);
+  if('caches' in window)await(await caches.open(name)).put('/pure-cleanup-entry',new Response(value));
+  await read();
+}
+async function read(){
+  const seq=++readSeq;
+  document.getElementById('done').textContent='Reading';
+  try{
+    const cookie=document.cookie.match(/(?:^|;\s*)pure_profile_test=([^;]*)/)?.[1]||'empty';
+    const local=localStorage.getItem(name)||'empty';
+    const [stored,cached]=await Promise.all([indexed(),cacheEntry()]);
+    if(seq!==readSeq)return;
+    document.getElementById('cookie').textContent='cookie: '+cookie;
+    document.getElementById('local').textContent='local: '+local;
+    document.getElementById('indexed').textContent='indexed: '+(stored||'empty');
+    document.getElementById('cache').textContent='cache: '+(cached||'empty');
+    document.getElementById('done').textContent='Storage read complete';
+    document.getElementById('seq').textContent='read-seq: '+seq;
+    return seq;
+  }catch(error){
+    if(seq===readSeq){document.getElementById('done').textContent='Fixture error: '+error.message;}
+    throw error;
+  }
+}
+read().catch(()=>{});
 </script></html>

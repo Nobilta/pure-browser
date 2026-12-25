@@ -11,7 +11,6 @@ import re
 import subprocess
 import threading
 import time
-import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py')
@@ -22,7 +21,7 @@ spec.loader.exec_module(ux)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser.debug')
+    parser.add_argument('--package', default='com.purebrowser.debug')
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a dedicated test emulator'
@@ -126,21 +125,35 @@ def main():
         ux.adb('shell', 'input', 'keyevent', '4')
         time.sleep(.4)
 
+    # Selection no longer shows a count; the checked row and the select-all row carry it.
+    select_all = next(iter(ux.resource_labels('library_select_all')))
+
+    def expect_selected(filename):
+        """Wait until selection mode shows exactly this one checked record row."""
+        ux.expect(select_all)
+        deadline = time.monotonic() + 5
+        while True:
+            root, raw = ux.nodes()
+            # Filter pills are checkable too, so a record row is the one carrying a checkbox.
+            rows = [n for n in root.iter('node') if n.get('checkable') == 'true' and n.get('checked') == 'true'
+                    and ux.match(n, select_all) is None
+                    and any(c.get('class') == 'android.widget.CheckBox' for c in n.iter('node'))]
+            if len(rows) == 1 and ux.match(rows[0], filename) is not None:
+                return
+            assert time.monotonic() < deadline, ('Selected rows', len(rows), raw)
+            time.sleep(.15)
+
     def tap(resource):
         label = next(iter(ux.resource_labels(resource)))
         ux.expect(label)
         ux.tap_node(ux.match(ux.nodes()[0], label))
 
-    def row_action(resource):
-        ux.expect(name)
-        label = next(iter(ux.resource_labels(resource)))
-        rows = [n for n in ux.nodes()[0].iter('node') if ux.match(n, name) is not None and ux.match(n, label) is not None]
-        assert rows, 'Missing row action: ' + resource
-        ux.tap_node(ux.match(rows[-1], label))
+    def row_action(action):
+        ux.tap(ux.download_row_action(action, name))
 
     def entry():
         xml = ux.adb('shell', 'run-as', args.package, 'cat', 'shared_prefs/downloads.xml')
-        entries = json.loads(ET.fromstring(xml).find("string[@name='entries']").text)
+        entries = ux.download_records(xml)
         return next((item for item in entries if item['filename'] == name), None)
 
     def parts():
@@ -150,7 +163,7 @@ def main():
                 for path in listing.splitlines()}
 
     def details():
-        row_action('download_more')
+        row_action('more')
         tap('download_details')
 
     def save_image(page):
@@ -172,8 +185,7 @@ def main():
         field = next(n for n in ux.nodes()[0].iter('node') if n.get('class') == 'android.widget.EditText')
         ux.tap_node(field)
         url = f'{origin}/{kind}/{name}'
-        ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-               'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(url.encode()).decode())
+        ux.set_text(url)
         assert url in ux.nodes()[1]
         if capture:
             shot('update-link-keyboard')
@@ -185,13 +197,13 @@ def main():
         ux.adb('shell', 'pm', 'grant', args.package, 'android.permission.POST_NOTIFICATIONS')
         save_image(origin + '/')
         wait(lambda: entry()['bytesDownloaded'] > 200000)
-        row_action('download_pause')
+        row_action('pause')
         wait(lambda: entry()['status'] == 'PAUSED')
         task = entry()
         retained = parts()
         assert any(path.endswith('resume.properties') for path in retained), retained
         expired = True
-        row_action('download_resume')
+        row_action('resume')
         wait(lambda: entry()['status'] == 'FAILED')
         assert entry()['failure'] == 'AUTHORIZATION'
         assert parts() == retained
@@ -216,7 +228,7 @@ def main():
         update('stall')
         wait(lambda: any(item['kind'] == 'stall' and item['range'] != 'bytes=0-0' for item in requests))
         before = time.monotonic()
-        row_action('download_pause')
+        row_action('pause')
         wait(lambda: entry()['status'] == 'PAUSED', timeout=5)
         assert parts() == retained and entry()['url'] == task['url']
         record(f'Pausing a stalled verification retains the original checkpoint ({time.monotonic()-before:.1f}s including UI)')
@@ -252,7 +264,7 @@ def main():
             x1, y1, x2, y2 = ux.bounds(ux.match(ux.nodes()[0], name))
             ux.adb('shell', 'input', 'swipe', str((x1+x2)//2), str((y1+y2)//2),
                    str((x1+x2)//2), str((y1+y2)//2), '800')
-            ux.expect('Selected: 1')
+            expect_selected(name)
             if method == 'header':
                 ux.tap_resource('cd_back')
             elif method == 'system-back':
@@ -273,11 +285,11 @@ def main():
                            str(right//2), str(bottom-20), '600')
                 ux.expect(name, present=False)
                 ux.menu_item('Downloads')
-            ux.expect('Selected: 1', present=False)
+            ux.expect(select_all, present=False)
             ux.expect(name)
             assert entry()['status'] == 'COMPLETED'
         record('Download Back exits selection; scrim/drag close the sheet and preserve the completed file')
-        row_action('download_more')
+        row_action('more')
         tap('download_delete')
         tap('ui_delete_records_and_files')
         tap('cd_delete')
@@ -291,7 +303,7 @@ def main():
         shot('initial-403-details')
         tap('ui_close')
         record('An initial HTTP 403 without a checkpoint keeps the failure details and offers no link replacement')
-        row_action('download_more')
+        row_action('more')
         tap('download_delete')
         tap('cd_delete')
         result['passed'] = True

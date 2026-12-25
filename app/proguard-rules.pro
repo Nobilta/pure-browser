@@ -6,7 +6,7 @@
 
 # Scope the standard JNI name rule to application classes. It allows unused legacy JNI
 # wrappers to be removed while preserving reachable Rust entry-point names.
--keepclasseswithmembernames,includedescriptorclasses class com.mybrowser.** {
+-keepclasseswithmembernames,includedescriptorclasses class com.purebrowser.** {
     native <methods>;
 }
 
@@ -15,4 +15,6 @@
     public static *** d(...);
     public static *** v(...);
     public static *** i(...);
+    public static *** w(...);
+    public static *** e(...);
 }

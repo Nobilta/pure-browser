@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -14,6 +15,83 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py')
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
+address_spec = importlib.util.spec_from_file_location('address_chrome_cleanup', ROOT / 'regressions/address-chrome-regression.py')
+address_chrome = importlib.util.module_from_spec(address_spec)
+address_spec.loader.exec_module(address_chrome)
+
+
+def cleanup_run(ux, sdk, state, created_names, reverse_created, labels=None):
+    """Restore AppOp, notification, toolbar and night mode, and remove only this run's downloads."""
+    package = ux.PACKAGE
+    labels = labels or ux.resource_strings('values')
+    unconfirmed = []
+
+    def remove_download_records():
+        failures = {}
+        for name in sorted(created_names):
+            try:
+                ux.adb('shell', 'am', 'force-stop', package)
+                ux.launch()
+                ux.menu_item('下载')
+                ux.expect('下载管理')
+                root, _ = ux.nodes()
+                if ux.match(root, name) is None:
+                    continue
+                ux.tap(ux.download_row_action('more', name), timeout=10)
+                for key in ('download_delete', 'ui_delete_records_and_files', 'cd_delete'):
+                    ux.tap(next(iter(ux.resource_labels(key))), timeout=10)
+                ux.expect(name, present=False, timeout=10)
+            except Exception as error:
+                failures[name] = repr(error)
+        if failures:
+            for name in failures:
+                unconfirmed.append('download-record:' + name)
+            raise RuntimeError(json.dumps(failures, ensure_ascii=False))
+
+    steps = [
+        ('force-stop', lambda: ux.adb('shell', 'am', 'force-stop', package)),
+        ('appop-install', lambda: ux.adb('shell', 'appops', 'set', package, 'REQUEST_INSTALL_PACKAGES', state['appop'])),
+    ]
+    if sdk >= 33 and state.get('notifications') is not None:
+        steps.append(('notifications', lambda: ux.adb(
+            'shell', 'pm', 'grant' if state['notifications'] else 'revoke', package,
+            'android.permission.POST_NOTIFICATIONS')))
+    steps.append(('night-mode', lambda: ux.adb('shell', 'cmd', 'uimode', 'night', state['night'])))
+    if state.get('bottom') is not None:
+        steps.append(('toolbar-position', lambda: address_chrome.restore_toolbar_bottom(ux, labels, state['bottom'])))
+    if created_names:
+        steps.append(('download-records', remove_download_records))
+    for name in sorted(created_names):
+        steps.append(('file:' + name, lambda name=name: ux.adb('shell', 'rm', '-f', '/sdcard/Download/' + name)))
+    if reverse_created:
+        steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8875')))
+    cleanup_errors = ux.run_cleanup(steps)
+
+    try:
+        if address_chrome.read_appop(ux, package) != state['appop']:
+            unconfirmed.append('appop-install')
+    except Exception:
+        unconfirmed.append('appop-install')
+    if sdk >= 33 and state.get('notifications') is not None:
+        try:
+            if address_chrome.notification_granted(ux, package) is not state['notifications']:
+                unconfirmed.append('notifications')
+        except Exception:
+            unconfirmed.append('notifications')
+    try:
+        if ux.adb('shell', 'cmd', 'uimode', 'night').split(':')[-1].strip() != state['night']:
+            unconfirmed.append('night-mode')
+    except Exception:
+        unconfirmed.append('night-mode')
+    if any(item['step'] == 'toolbar-position' for item in cleanup_errors):
+        unconfirmed.append('toolbar-position')
+    if reverse_created:
+        try:
+            if ux.reverse_mapped(8875):
+                unconfirmed.append('reverse tcp:8875')
+        except Exception:
+            unconfirmed.append('reverse tcp:8875')
+    return cleanup_errors, unconfirmed
 
 
 def main():
@@ -30,6 +108,17 @@ def main():
     base = 'http://127.0.0.1:8875/'
     key = 'open-' + str(time.time_ns())
     notification_permission = 'android.permission.POST_NOTIFICATIONS'
+    labels = ux.resource_strings('values')
+    cleanup_state = {
+        'appop': address_chrome.read_appop(ux, ux.PACKAGE),
+        'notifications': address_chrome.notification_granted(ux, ux.PACKAGE) if sdk >= 33 else None,
+        'night': ux.adb('shell', 'cmd', 'uimode', 'night').split(':')[-1].strip(),
+        'bottom': None,
+    }
+    created_names = set()
+    reverse_created = False
+    if sdk >= 33:
+        assert cleanup_state['notifications'] is not None, 'Cannot read original notification permission'
 
     def wait(condition, timeout=15):
         deadline = time.monotonic() + timeout
@@ -56,7 +145,7 @@ def main():
 
     def system_ui():
         current = foreground()
-        return current if current and 'com.mybrowser/.MainActivity' not in current else None
+        return current if current and 'com.purebrowser/.MainActivity' not in current else None
 
     def tap_system(*labels):
         deadline = time.monotonic() + 10
@@ -76,7 +165,7 @@ def main():
         ux.launch(base + 'download-opening-fixture.html?case=' + key)
         ux.expect('Download image')
 
-    def confirm_download():
+    def confirm_download(kind):
         """Confirm the download dialog; it is deliberate design and has no skip setting."""
         deadline = time.monotonic() + 10
         while True:
@@ -84,6 +173,7 @@ def main():
             node = next((n for n in root.iter('node') if ux.visible(n)
                          and n.get('text') in ('下载', '下載', 'Download')), None)
             if node is not None:
+                file_name(kind)  # Register ownership before the first possible write.
                 ux.tap_node(node)
                 return
             assert time.monotonic() < deadline, 'Download confirmation dialog missing'
@@ -91,7 +181,9 @@ def main():
 
     def file_name(kind):
         extension = {'image': 'png', 'apk': 'apk', 'unknown': 'bin'}[kind]
-        return 'pure-open-' + key + '-' + kind + '.' + extension
+        name = 'pure-open-' + key + '-' + kind + '.' + extension
+        created_names.add(name)
+        return name
 
     def completed_file(kind, expected):
         path = '/sdcard/Download/' + file_name(kind)
@@ -121,7 +213,8 @@ def main():
         ux.expect('下载管理')
 
     try:
-        ux.adb('reverse', 'tcp:8875', 'tcp:8875')
+        reverse_created = ux.acquire_reverse(8875)
+        cleanup_state['bottom'] = address_chrome.read_toolbar_bottom(ux, labels)
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         # Revoking this app-op kills a running browser on modern Android.
         # Reset it while stopped, before launching the fixture.
@@ -131,7 +224,7 @@ def main():
             ux.adb('shell', 'pm', 'clear-permission-flags', ux.PACKAGE, notification_permission, 'user-set', 'user-fixed')
         page()
         ux.tap('Download unknown size')
-        confirm_download()
+        confirm_download('unknown')
         if sdk >= 33:
             root, _ = ux.nodes()
             deny = next((n for n in root.iter('node') if n.get('resource-id', '').endswith('/permission_deny_button')), None)
@@ -148,14 +241,14 @@ def main():
         record('Unknown totals show increasing downloaded bytes and an indeterminate progress bar', first=first)
         unknown_hash = hashlib.sha256(bytes(range(256)) * 8192).hexdigest()
         unknown_path = completed_file('unknown', unknown_hash)
-        ux.expect('暂停下载', present=False)
+        ux.expect(ux.download_row_action('pause', file_name('unknown')), present=False)
         record('Downloading finishes with correct bytes' + (' while notification permission is denied' if sdk >= 33 else ''), file=unknown_path, sha256=unknown_hash)
         if sdk >= 33:
             ux.adb('shell', 'pm', 'grant', ux.PACKAGE, notification_permission)
 
         page()
         ux.tap('Download image')
-        confirm_download()
+        confirm_download('image')
         image_hash = hashlib.sha256(urllib.request.urlopen(base + 'context-image.png').read()).hexdigest()
         image_path = completed_file('image', image_hash)
         downloads()
@@ -173,7 +266,7 @@ def main():
         completed_row('image')
         # Toasts can be separate accessibility windows from the active Activity.
         raw = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                     '/system/bin', 'com.mybrowser.validation.FastUiDump', 'windows')
+                     '/system/bin', 'com.purebrowser.validation.FastUiDump', 'windows')
         (args.output / 'missing-file-windows.xml').write_text(raw, encoding="utf-8")
         save('missing-file')
         assert not system_ui(), 'A missing file unexpectedly launched an external Activity'
@@ -185,7 +278,7 @@ def main():
 
         page()
         ux.tap('Download application')
-        confirm_download()
+        confirm_download('apk')
         completed_file('apk', result['apkSha256'])
         downloads()
         completed_row('apk')
@@ -210,7 +303,7 @@ def main():
         key += '-cold'
         page()
         ux.tap('Download image')
-        confirm_download()
+        confirm_download('image')
         completed_file('image', image_hash)
         wait(lambda: 'isForeground=true' not in ux.adb('shell', 'dumpsys', 'activity', 'services', ux.PACKAGE))
         notifications = ux.adb('shell', 'dumpsys', 'notification', '--noredact')
@@ -232,19 +325,35 @@ def main():
         key += '-after-focus'
         page()
         ux.tap('Download image')
-        confirm_download()
+        confirm_download('image')
         completed_file('image', image_hash)
         downloads()
         ux.expect(file_name('image'))
         save('notification-focus-consumed')
         record('Opening downloads from the menu after a notification shows the newest task')
-        result['passed'] = True
     except Exception as error:
         result['error'] = repr(error)
-        save('failure')
+        try:
+            save('failure')
+        except Exception as snapshot_error:
+            print('FAILURE SNAPSHOT FAILED:', repr(snapshot_error), flush=True)
         raise
     finally:
-        (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
+        primary = sys.exc_info()[0] is not None
+        cleanup_errors, unconfirmed = cleanup_run(
+            ux, sdk, cleanup_state, created_names, reverse_created, labels)
+        result['cleanupErrors'] = cleanup_errors
+        result['unconfirmed'] = unconfirmed
+        result['passed'] = not primary and not cleanup_errors and not unconfirmed
+        try:
+            (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
+        except Exception as write_error:
+            if not primary:
+                raise
+            print('RESULT WRITE FAILED:', repr(write_error), flush=True)
+        if (cleanup_errors or unconfirmed) and not primary:
+            raise AssertionError('Download-opening cleanup failed or unconfirmed: '
+                                 + json.dumps({'errors': cleanup_errors, 'unconfirmed': unconfirmed}))
 
 
 if __name__ == '__main__':

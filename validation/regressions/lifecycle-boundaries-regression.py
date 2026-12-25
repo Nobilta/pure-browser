@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 import urllib.request
 
@@ -14,28 +15,104 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 
 
+def verify_window_menu_removed(ux):
+    """Confirm the browser menu sheet opened, check positive rows, and verify window row removed."""
+    ux.tap_resource('cd_menu')
+    root = ux.expect_menu()
+    # In landscape the footer and filtering row may occupy different viewports.
+    missing = {'menu_settings', 'menu_site_adblock'}
+    for attempts_left in reversed(range(8)):
+        assert ux.match(root, 'Open other window') is None, 'Removed window entry was present'
+        missing = {key for key in missing
+                   if not any(ux.match(root, label) is not None for label in ux.resource_labels(key))}
+        if not missing or not attempts_left or not any(n.get('scrollable') == 'true' for n in root.iter('node')):
+            break
+        ux.swipe(root, downward=False)
+        root = ux.expect_menu()
+    assert not missing, 'Browser menu row missing: ' + ', '.join(sorted(missing))
+    ux.close_menu()
+
+
+def restore_rotation(adb, key, value):
+    if adb('shell', 'settings', 'get', 'system', key).strip() != value:
+        if value == 'null':
+            adb('shell', 'settings', 'delete', 'system', key)
+        else:
+            adb('shell', 'settings', 'put', 'system', key, value)
+        assert adb('shell', 'settings', 'get', 'system', key).strip() == value, key
+
+
+def cleanup_run(ux, output, package, old_night, old_font, reverse_created, wake, steps=(), rotation=()):
+    """Run independent cleanup steps and confirm restored night/reverse state."""
+    unconfirmed = []
+
+    def save_evidence(name, write):
+        def run():
+            write()
+        return name, run
+
+    all_steps = list(steps)
+    all_steps.extend([
+        save_evidence('ui-dump', lambda: (output / 'last-screen.xml').write_text(ux.nodes()[1], encoding='utf-8')),
+        save_evidence('screenshot', lambda: (output / 'last-screen.png').write_bytes(
+            subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))),
+        ('wake-keyguard', wake),
+        ('normal-cold-start', lambda: ux.restore_normal_session(package)),
+    ])
+    if reverse_created:
+        all_steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8875')))
+    all_steps.append(('night-mode', lambda: ux.adb('shell', 'cmd', 'uimode', 'night', old_night)))
+    if old_font and old_font != 'null':
+        all_steps.append(('font-scale', lambda: ux.adb('shell', 'settings', 'put', 'system', 'font_scale', old_font)))
+    # Accessibility automation may persist the fullscreen video's landscape rotation.
+    for key, value in rotation:
+        all_steps.append((key, lambda k=key, v=value: restore_rotation(ux.adb, k, v)))
+    cleanup_errors = ux.run_cleanup(all_steps)
+
+    try:
+        observed_night = ux.adb('shell', 'cmd', 'uimode', 'night').split(':')[-1].strip()
+        if observed_night != old_night:
+            unconfirmed.append('night-mode')
+    except Exception:
+        unconfirmed.append('night-mode')
+    if reverse_created:
+        try:
+            if ux.reverse_mapped(8875):
+                unconfirmed.append('reverse tcp:8875')
+        except Exception:
+            unconfirmed.append('reverse tcp:8875')
+    for error in cleanup_errors:
+        if error['step'] in ('normal-cold-start', 'night-mode') and not any(
+                error['step'] in item for item in unconfirmed):
+            unconfirmed.append('normal-mode' if error['step'] == 'normal-cold-start' else 'night-mode')
+    return cleanup_errors, unconfirmed
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--serial', required=True)
-    p.add_argument('--package', default='com.mybrowser')
+    p.add_argument('--package', default='com.purebrowser')
     p.add_argument('--section', choices=['media', 'private'], required=True)
     p.add_argument('--output', type=Path, required=True)
     a = p.parse_args()
     assert a.serial.startswith('emulator-'), 'Use a dedicated test emulator'
     ux.ADB = ['adb', '-s', a.serial]
     ux.PACKAGE = a.package
-    private_descriptions = ux.resource_labels('private_isolated') | ux.resource_labels('private_shared')
+    private_descriptions = ux.resource_labels('incognito_badge')
     a.output.mkdir(parents=True, exist_ok=True)
     key = 'lifecycle-' + str(time.time_ns())
     base = 'http://127.0.0.1:8875/'
     checks = []
     old_night = ux.adb('shell', 'cmd', 'uimode', 'night').split(':')[-1].strip()
     old_font = ux.adb('shell', 'settings', 'get', 'system', 'font_scale')
+    rotation = [(key, ux.adb('shell', 'settings', 'get', 'system', key).strip())
+                for key in ('user_rotation', 'accelerometer_rotation')] if a.section == 'media' else ()
     sdk = int(ux.adb('shell', 'getprop', 'ro.build.version.sdk'))
     installed = ux.adb('shell', 'pm', 'path', a.package).partition(':')[2].strip()
     result = {'passed': False, 'section': a.section, 'checks': checks,
               'apkSha256': ux.adb('shell', 'sha256sum', installed).split()[0]}
     private_visit = None
+    reverse_created = False
 
     def record(name, **details):
         checks.append({'check': name, **details})
@@ -63,7 +140,7 @@ def main():
             ux.tap_node(enhanced)
             root, _ = ux.nodes()
         row = next(n for n in root.iter('node') if n.get('checkable') == 'true'
-                   and ux.match(n, 'Allow background media') is not None)
+                   and ux.match(n, ux._translations[0]['background_playback']) is not None)
         if row.get('checked') != str(value).lower():
             ux.tap_node(row)
 
@@ -86,7 +163,7 @@ def main():
         return 'MediaPlaybackService' in services and 'isForeground=true' in services
 
     try:
-        ux.adb('reverse', 'tcp:8875', 'tcp:8875')
+        reverse_created = ux.acquire_reverse(8875)
         ux.adb('shell', 'am', 'force-stop', a.package)
         if a.section == 'media':
             player()
@@ -105,9 +182,11 @@ def main():
             ux.tap('Play inline')
             inline = wait(lambda s: not s['paused'] and s['currentTime'] > 0)
             ux.adb('shell', 'input', 'keyevent', '26')
-            during = wait(lambda s: not s['paused'] and s['currentTime'] > inline['currentTime'] + 1)
-            ux.adb('shell', 'input', 'keyevent', '26')
-            time.sleep(1)
+            try:
+                during = wait(lambda s: not s['paused'] and s['currentTime'] > inline['currentTime'] + 1)
+            finally:
+                wake_and_dismiss_keyguard()
+                time.sleep(1)
             record('Inline background playback survives screen lock',
                    before=inline['currentTime'], after=during['currentTime'])
             # A late resume must not hide a pause that happened between fixture reports.
@@ -136,14 +215,16 @@ def main():
             ux.tap('Play fullscreen')
             locked = wait(lambda s: s['fullscreen'] and not s['paused'] and s['currentTime'] > 0)
             ux.adb('shell', 'input', 'keyevent', '26')
-            time.sleep(.4)
-            ux.media_dispatch('pause')
-            wait(lambda s: s['paused'])
-            time.sleep(2)
-            rows = json.load(urllib.request.urlopen(base + '__state?case=' + key, timeout=4))
-            assert rows[-1]['paused'], 'Playback restarted after an explicit pause'
-            ux.adb('shell', 'input', 'keyevent', '26')
-            time.sleep(1)
+            try:
+                time.sleep(.4)
+                ux.media_dispatch('pause')
+                wait(lambda s: s['paused'])
+                time.sleep(2)
+                rows = json.load(urllib.request.urlopen(base + '__state?case=' + key, timeout=4))
+                assert rows[-1]['paused'], 'Playback restarted after an explicit pause'
+            finally:
+                wake_and_dismiss_keyguard()
+                time.sleep(1)
             record('Explicit pause during screen lock is not overridden')
             # Exit fullscreen before opening the browser menu.
             for _ in range(3):
@@ -210,10 +291,7 @@ def main():
             after = wait(lambda s: s['token'] != before['token'] and s['ready'] == 'complete')
             assert ux.adb('shell', 'pidof', a.package) == pid
             assert after['cookie'] == key and after['local'] == key, after
-            ux.tap('Menu')
-            root, _ = ux.nodes()
-            assert ux.match(root, 'Open other window') is None, 'Removed window entry was present'
-            ux.adb('shell', 'input', 'keyevent', '4')
+            verify_window_menu_removed(ux)
             ux.expect('Private lifecycle fixture')
             root, _ = ux.nodes()
             assert any(n.get('content-desc') in private_descriptions for n in root.iter('node'))
@@ -239,10 +317,26 @@ def main():
         result['error'] = repr(error)
         raise
     finally:
-        (a.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
-        (a.output / 'last-screen.xml').write_text(ux.nodes()[1], encoding="utf-8")
-        (a.output / 'last-screen.png').write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))
-        ux.adb('shell', 'cmd', 'uimode', 'night', old_night)
+        primary = sys.exc_info()[0] is not None
+        cleanup_errors, unconfirmed = cleanup_run(
+            ux, a.output, a.package, old_night, old_font, reverse_created, wake_and_dismiss_keyguard,
+            rotation=rotation)
+        result['passed'] = not primary and not cleanup_errors and not unconfirmed
+        result['cleanupErrors'] = cleanup_errors
+        result['unconfirmed'] = unconfirmed
+        if cleanup_errors:
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
+        if unconfirmed:
+            print('CLEANUP UNCONFIRMED:', ', '.join(unconfirmed), flush=True)
+        try:
+            (a.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
+        except Exception as error:
+            if not primary:
+                raise
+            print('RESULT WRITE FAILED:', repr(error), flush=True)
+        if (cleanup_errors or unconfirmed) and not primary:
+            raise AssertionError('Lifecycle-boundary cleanup failed or unconfirmed: '
+                                 + json.dumps({'errors': cleanup_errors, 'unconfirmed': unconfirmed}))
 
 
 if __name__ == '__main__':

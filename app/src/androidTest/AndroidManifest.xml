@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Installed only in the validation APK, with a UID separate from the browser. -->
+        <activity android:name="com.purebrowser.validation.DocumentSenderActivity" android:exported="true" />
+        <provider android:name="com.purebrowser.validation.FixtureDocumentProvider"
+            android:authorities="com.purebrowser.validation.documents"
+            android:exported="false" android:grantUriPermissions="true" />
+    </application>
+</manifest>

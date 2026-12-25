@@ -1,12 +1,14 @@
+const { readAsset } = require('./assets.cjs');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/playback-probe.js'), 'utf8');
+const source = readAsset('playback-probe.js');
 
 function fixture(count = 1, options = {}) {
   const listeners = new Map(), timers = new Map(), messages = [], styles = [];
+  const observers = [], counts = { scans: 0, rects: 0, styles: 0 };
   let nextTimer = 0;
   const doc = {
     baseURI: 'https://example.com/watch', hidden: false, fullscreenElement: null,
@@ -28,7 +30,7 @@ function fixture(count = 1, options = {}) {
     },
     addEventListener(name, fn) { if (!listeners.has(name)) listeners.set(name, new Set()); listeners.get(name).add(fn); },
     removeEventListener(name, fn) { listeners.get(name)?.delete(fn); },
-    querySelectorAll(name) { return name === 'video' || name === 'video,audio' ? videos : []; },
+    querySelectorAll(name) { counts.scans++; return name === 'video' || name === 'video,audio' ? videos : []; },
   };
   function event(type, target) { for (const fn of listeners.get(type) || []) fn({ type, target }); }
   const videos = Array.from({ length: count }, (_, i) => {
@@ -49,7 +51,7 @@ function fixture(count = 1, options = {}) {
       videoWidth: 1280, videoHeight: 720, defaultPlaybackRate: 1,
       seekable: { length: 1, start: () => 0, end: () => 120 },
       parentElement: null, isConnected: true,
-      querySelectorAll: () => [], getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 360 }),
+      querySelectorAll: () => [], getBoundingClientRect() { counts.rects++; return { left: 0, top: 0, width: 640, height: 360 }; },
       contains(other) { return other === this; },
       getAttribute(name) { return attributes.get(name) ?? null; },
       setAttribute(name, value) { attributes.set(name, value); },
@@ -68,6 +70,7 @@ function fixture(count = 1, options = {}) {
     performance: { getEntriesByType: () => [] },
     // Protocol tests model computed styles; the Android fixture checks actual CSS/layout.
     getComputedStyle(element) {
+      counts.styles++;
       const staged = styles.length && element.parentElement?.getAttribute('data-pure-browser-stage');
       const hidden = staged && !element.getAttribute('data-pure-browser-stage') && !element.getAttribute('data-pure-browser-controls');
       return { display: hidden ? 'none' : 'block', visibility: 'visible', opacity: '1',
@@ -84,7 +87,11 @@ function fixture(count = 1, options = {}) {
     },
     setTimeout(fn) { timers.set(++nextTimer, fn); return nextTimer; },
     clearTimeout(id) { timers.delete(id); },
-    MutationObserver: class { observe() {} disconnect() {} },
+    MutationObserver: class {
+      constructor(callback) { this.callback = callback; observers.push(this); }
+      observe(target, options) { this.target = target; this.options = options; }
+      disconnect() { this.target = null; }
+    },
     // Window listeners land in the same map as the document's, so a test can fire a resize and see
     // exactly who is registered for it.
     addEventListener(name, fn) { doc.addEventListener(name, fn); },
@@ -102,8 +109,11 @@ function fixture(count = 1, options = {}) {
       appendBuffer(data) { this.appended = (this.appended || 0) + (data?.byteLength || 0); }
     };
     win.MediaSource.prototype.addSourceBuffer = function () { return new win.SourceBuffer(); };
+    win.MediaSource.prototype.removeSourceBuffer = function () {
+      if (this.removeError) throw this.removeError;
+    };
   }
-  const api = vm.runInNewContext(`${source}(window)`, { window: win, URL });
+  const api = vm.runInNewContext(`${source}(window)`, { window: win, URL, Date: options.clock || Date });
   let commandId = 0;
   function command(type, values = {}, target = api.snapshot()) {
     return api.command({ type, id: ++commandId, frameId: target.frameId, videoId: target.videoId, ...values });
@@ -118,6 +128,15 @@ function fixture(count = 1, options = {}) {
         removeProperty(name) { declarations.delete(name); },
       },
       tagName: 'DIV', parentElement: null, children, isConnected: true,
+      querySelector(selector) {
+        const tags = selector.toUpperCase().split(',');
+        for (const child of children) {
+          if (tags.includes(child.tagName)) return child;
+          const nested = child.querySelector?.(selector);
+          if (nested) return nested;
+        }
+        return null;
+      },
       // The picture presets derive their letterbox padding from the box they are fitted into.
       clientWidth: 640, clientHeight: 360,
       getBoundingClientRect: () => ({ left: 0, top: 0, width: 640, height: 360 }),
@@ -129,7 +148,12 @@ function fixture(count = 1, options = {}) {
     children.forEach(child => { child.parentElement = element; });
     return element;
   }
+  function mutate(records) { observers[0].callback(records); }
+  function flush() {
+    const pending = [...timers.values()]; timers.clear(); pending.forEach(fn => fn());
+  }
   return { api, videos, doc, win, event, command, messages, timers, styles, container,
+    mutate, flush, counts, observers,
     listeners: (name) => listeners.get(name)?.size ?? 0 };
 }
 
@@ -145,6 +169,34 @@ test('loaded source stays distinct from src attributes and page resource hints',
   assert.ok(state.urls.includes('https://example.com/unrelated.mp4'));
   v.currentSrc = 'blob:https://example.com/loaded';
   assert.equal(f.api.snapshot().sourceUrl, v.currentSrc);
+});
+
+test('media names follow the selected element and clear when it has no name', () => {
+  const f = fixture(2), [first, second] = f.videos;
+  f.doc.title = 'Unrelated page heading';
+  f.win.navigator = { mediaSession: { metadata: { title: 'Document-wide track' } } };
+  first.setAttribute('title', '  First\n episode  ');
+  second.setAttribute('title', 'Second episode');
+  f.doc.fullscreenElement = first;
+  assert.equal(f.api.snapshot().mediaTitle, 'First episode');
+  f.doc.fullscreenElement = second;
+  assert.equal(f.api.snapshot().mediaTitle, 'Second episode');
+  second.removeAttribute('title');
+  assert.equal(f.api.snapshot().mediaTitle, '', 'Ambiguous document metadata must not leak across players');
+});
+
+test('explicit labels precede single-player MediaSession metadata', () => {
+  const f = fixture(), v = f.videos[0];
+  f.doc.getElementById = id => id === 'episode' ? { textContent: 'Episode 3' } : null;
+  f.win.navigator = { mediaSession: { metadata: { title: 'Session episode' } } };
+  v.setAttribute('aria-labelledby', 'missing episode');
+  assert.equal(f.api.snapshot().mediaTitle, 'Episode 3');
+  v.setAttribute('title', 'Element episode');
+  assert.equal(f.api.snapshot().mediaTitle, 'Element episode');
+  v.removeAttribute('title'); v.removeAttribute('aria-labelledby');
+  assert.equal(f.api.snapshot().mediaTitle, 'Session episode');
+  f.win.navigator.mediaSession.metadata = null;
+  assert.equal(f.api.snapshot().mediaTitle, '');
 });
 
 test('long press restores an arbitrary original rate and never changes the default', () => {
@@ -494,12 +546,16 @@ test('hiding the document restores a held speed immediately', () => {
 });
 
 test('parking pauses media and prevents a page or remote command from restarting it', () => {
-  const f = fixture(), v = f.videos[0];
-  f.api.suspend(true); assert.equal(v.paused, true);
-  v.play(); assert.equal(v.paused, true);
-  f.command('play'); assert.equal(v.paused, true);
-  f.api.suspend(false); f.command('play'); assert.equal(v.paused, false);
-  f.command('pause'); assert.equal(v.paused, true);
+  for (const count of [1, 130]) {
+    const f = fixture(count), v = f.videos[0], last = f.videos.at(-1);
+    last.tagName = 'AUDIO';
+    f.api.suspend(true); assert.ok(f.videos.every(media => media.paused));
+    last.play(); assert.equal(last.paused, true);
+    v.play(); assert.equal(v.paused, true);
+    f.command('play'); assert.equal(v.paused, true);
+    f.api.suspend(false); f.command('play'); assert.equal(v.paused, false);
+    f.command('pause'); assert.equal(v.paused, true);
+  }
 });
 test('audio elements report media without claiming fullscreen video controls', () => {
   const f = fixture(), v = f.videos[0]; v.tagName = 'AUDIO';
@@ -509,13 +565,15 @@ test('audio elements report media without claiming fullscreen video controls', (
 });
 
 test('system pause silences all audio/video elements while allowing explicit resume', () => {
-  const f = fixture(3); f.videos[1].tagName = 'AUDIO';
-  f.command('beginBoost', { rate: 2 });
-  assert.equal(f.command('pauseAll'), true);
-  assert.ok(f.videos.every(v => v.paused));
-  assert.equal(f.videos[0].playbackRate, 1);
-  f.command('play');
-  assert.equal(f.api.snapshot().playing, true);
+  for (const count of [3, 130]) {
+    const f = fixture(count); f.videos.at(-1).tagName = 'AUDIO';
+    f.command('beginBoost', { rate: 2 });
+    assert.equal(f.command('pauseAll'), true);
+    assert.ok(f.videos.every(v => v.paused));
+    assert.equal(f.videos[0].playbackRate, 1);
+    f.command('play');
+    assert.equal(f.api.snapshot().playing, true);
+  }
 });
 
 test('ended, unloaded and hidden paused videos retire system playback without removing page controls', () => {
@@ -585,6 +643,52 @@ test('delivery bytes belong to the video that produced them', () => {
   mine.paused = true;
   neighbour.paused = false;
   assert.equal(f.api.snapshot().receivedBytes, 1_000_000);
+});
+
+test('repeated source buffer removal releases tracking without resetting delivery bytes', () => {
+  const f = fixture(1, { mse: true }), video = f.videos[0];
+  const media = new f.win.MediaSource();
+  video.currentSrc = f.win.URL.createObjectURL(media);
+  const retained = media.addSourceBuffer('video/mp4');
+  retained.appendBuffer({ byteLength: 40 });
+  let expected = 40;
+  for (let cycle = 1; cycle <= 6; cycle++) {
+    const buffer = media.addSourceBuffer('video/mp4');
+    buffer.appendBuffer({ byteLength: cycle * 10 });
+    expected += cycle * 10;
+    assert.equal(f.api.snapshot().receivedBytes, expected);
+    media.removeSourceBuffer(buffer);
+    assert.equal(f.api.snapshot().receivedBytes, expected, 'removal must not erase earlier appends');
+    // Keeping this fake buffer usable after removal exposes stale registry references: if the probe
+    // still holds it in entry.buffers, these bytes are incorrectly charged to the video again.
+    buffer.appendBuffer({ byteLength: 10000 });
+    assert.equal(f.api.snapshot().receivedBytes, expected, `cycle ${cycle} released its buffer`);
+  }
+  retained.appendBuffer({ byteLength: 5 });
+  assert.equal(f.api.snapshot().receivedBytes, expected + 5, 'other active buffers remain continuous');
+});
+
+test('failed source buffer removal retains tracking and rethrows the original failure', () => {
+  const f = fixture(1, { mse: true }), video = f.videos[0];
+  const media = new f.win.MediaSource();
+  video.currentSrc = f.win.URL.createObjectURL(media);
+  const first = media.addSourceBuffer('video/mp4');
+  const second = media.addSourceBuffer('video/mp4');
+  first.appendBuffer({ byteLength: 100 });
+  second.appendBuffer({ byteLength: 200 });
+  const refusal = new Error('buffer is busy');
+  media.removeError = refusal;
+  assert.throws(() => media.removeSourceBuffer(first), error => error === refusal);
+  assert.equal(f.api.snapshot().receivedBytes, 300);
+  first.appendBuffer({ byteLength: 25 });
+  assert.equal(f.api.snapshot().receivedBytes, 325, 'failed removal must retain its accounting');
+  delete media.removeError;
+  media.removeSourceBuffer(first);
+  assert.equal(f.api.snapshot().receivedBytes, 325);
+  second.appendBuffer({ byteLength: 25 });
+  assert.equal(f.api.snapshot().receivedBytes, 350, 'the other buffer remains active');
+  first.appendBuffer({ byteLength: 1000 });
+  assert.equal(f.api.snapshot().receivedBytes, 350, 'only successful removal releases the reference');
 });
 
 test('a jump into unbuffered data reports buffering once it is not instant', async () => {
@@ -662,6 +766,8 @@ test('a preset survives leaving fullscreen, and an unreadable one is not guessed
   assert.equal(f.command('restoreControls'), true);
   assert.equal(f.styles.length, 0, 'leaving fullscreen takes the preset rules with it');
   assert.equal(v.controls, true);
+  assert.equal(f.api.snapshot().videoMirror, true);
+  assert.equal(f.api.snapshot().videoFit, 'RATIO_16_9');
 
   // Re-entering fullscreen restores the choice: its rules belong to whichever takeover is live.
   assert.equal(f.command('nativeControls'), true);
@@ -673,6 +779,53 @@ test('a preset survives leaving fullscreen, and an unreadable one is not guessed
   const rules = f.styles[0].textContent;
   assert.doesNotMatch(rules, /padding:\d+\.\d\dpx/);
   assert.doesNotMatch(rules, /transform:scaleX/);
+});
+
+test('picture preferences belong to each media element and do not leak to the next video', () => {
+  const f = fixture(2), first = f.videos[0], second = f.videos[1];
+  f.doc.fullscreenElement = first;
+  f.command('nativeControls');
+  f.command('setVideoTransform', { mirror: true, fit: 'RATIO_3_4' });
+  f.command('restoreControls');
+  f.doc.fullscreenElement = second;
+  f.event('fullscreenchange', f.doc);
+  assert.equal(f.command('nativeControls'), true);
+  assert.equal(f.api.snapshot().videoMirror, false);
+  assert.equal(f.api.snapshot().videoFit, 'NATURAL');
+  assert.equal(second.style.getPropertyValue('transform'), '');
+  assert.doesNotMatch(f.styles[0].textContent, /padding:\d+\.\d\dpx/);
+  f.command('restoreControls');
+  f.doc.fullscreenElement = first;
+  f.event('fullscreenchange', f.doc);
+  assert.equal(f.command('nativeControls'), true);
+  assert.equal(first.style.getPropertyValue('transform'), 'scaleX(-1)');
+  assert.equal(f.api.snapshot().videoFit, 'RATIO_3_4');
+});
+
+test('a replacement loaded source resets media preferences and rejects stale commands', () => {
+  const f = fixture(), video = f.videos[0];
+  f.doc.fullscreenElement = video;
+  f.command('nativeControls');
+  f.command('setVideoTransform', { mirror: true, fit: 'FILL' });
+  f.command('setPlaybackRate', { rate: 1.7 });
+  const previous = f.api.snapshot();
+  video.currentSrc = '';
+  f.event('emptied', video);
+  assert.equal(f.api.snapshot().videoId, previous.videoId, 'loading is not a new source');
+  video.currentSrc = 'https://example.com/next-episode.mp4';
+  f.event('loadedmetadata', video);
+  const next = f.api.snapshot();
+  assert.notEqual(next.videoId, previous.videoId);
+  assert.equal(next.videoMirror, false);
+  assert.equal(next.videoFit, 'NATURAL');
+  assert.equal(video.playbackRate, 1);
+  assert.equal(video.defaultPlaybackRate, 1);
+  assert.equal(video.style.getPropertyValue('transform'), '');
+  assert.doesNotMatch(f.styles[0].textContent, /object-fit:cover/);
+  assert.equal(f.command('setPlaybackRate', { rate: 2 }, previous), false);
+  assert.equal(f.command('setVideoTransform', { mirror: true, fit: 'FILL' }, previous), false);
+  assert.equal(video.playbackRate, 1);
+  assert.equal(f.api.snapshot().videoMirror, false);
 });
 
 test('the mirror gives the page back its own inline transform', () => {
@@ -687,6 +840,24 @@ test('the mirror gives the page back its own inline transform', () => {
   assert.equal(v.style.getPropertyValue('transform'), 'translateZ(0)');
   assert.equal(v.style.getPropertyPriority('transform'), 'important');
 });
+
+for (const [property, value] of [['transform', 'scaleX(-1)'], ['scale', '-1 1']]) {
+  test(`a page's existing ${property} mirror survives browser controls`, () => {
+    const f = fixture(), v = f.videos[0], root = f.container([v]);
+    f.doc.fullscreenElement = root;
+    v.dropTransform = property === 'scale';
+    v.style.setProperty(property, value, 'important');
+    assert.equal(f.command('nativeControls'), true);
+    assert.equal(f.command('setVideoTransform', { mirror: true, fit: 'NATURAL' }), true);
+    assert.equal(f.command('setVideoTransform', { mirror: false, fit: 'NATURAL' }), true);
+    assert.equal(v.style.getPropertyValue(property), value);
+    assert.equal(v.style.getPropertyPriority(property), 'important');
+    assert.equal(f.command('setVideoTransform', { mirror: true, fit: 'NATURAL' }), true);
+    assert.equal(f.command('restoreControls'), true);
+    assert.equal(v.style.getPropertyValue(property), value);
+    assert.equal(v.style.getPropertyPriority(property), 'important');
+  });
+}
 
 test('a video the fullscreen UA rule strips transforms from is mirrored through scale', () => {
   const f = fixture(), v = f.videos[0], root = f.container([v, f.container()]);
@@ -828,3 +999,249 @@ test('a ratio preset follows the viewport and releases its listener when it ends
   assert.equal(f.listeners('resize'), 0, 'leaving fullscreen releases the listener');
   assert.equal(f.listeners('orientationchange'), 0);
 });
+
+
+test('a looping video resets the stall baseline when playback wraps backwards', () => {
+  let now = 10000;
+  const f = fixture(1, { clock: { now: () => now } });
+  const video = f.videos[0];
+  video.currentTime = 119;
+  f.api.snapshot();
+  now += 1600;
+  video.readyState = 2;
+  assert.equal(f.api.snapshot().buffering, true, 'a real stall must still be detected');
+  video.currentTime = 0.1;
+  assert.equal(f.api.snapshot().buffering, false, 'loop playback is movement');
+  now += 1000;
+  video.currentTime = 0.8;
+  assert.equal(f.api.snapshot().buffering, false, 'progress after wrapping must clear the old baseline');
+  now += 1600;
+  assert.equal(f.api.snapshot().buffering, true, 'a subsequent real stall remains detectable');
+});
+
+
+test('candidate ranking preserves document ties, selection boost, fullscreen priority and score', () => {
+  const f = fixture(3), [first, second, third] = f.videos;
+  const initial = f.api.snapshot();
+  assert.equal(initial.sourceUrl, first.currentSrc, 'document order breaks initial ties');
+  assert.equal(initial.score, 1588.04, 'the published score includes the newly selected bonus');
+  f.videos.reverse();
+  assert.equal(f.api.snapshot().sourceUrl, first.currentSrc, 'the selected bonus beats document order');
+  second.currentTime = 0;
+  second.paused = true;
+  second.readyState = 1;
+  second.computedStyle = { display: 'none' };
+  f.doc.fullscreenElement = f.container([second]);
+  const fullscreen = f.api.snapshot();
+  assert.equal(fullscreen.sourceUrl, second.currentSrc, 'fullscreen beats a visible playing candidate');
+  assert.equal(fullscreen.score, 10108.04);
+  f.doc.fullscreenElement = null;
+  assert.equal(f.api.snapshot().sourceUrl, third.currentSrc, 'fresh equal candidates retain current DOM order');
+});
+
+test('one snapshot measures each candidate once', () => {
+  const f = fixture(64);
+  f.api.snapshot();
+  assert.deepEqual(f.counts, { scans: 1, rects: 64, styles: 64 });
+});
+
+test('ordinary DOM updates on a media-free page do not scan or emit states', () => {
+  const f = fixture(0);
+  f.flush();
+  assert.deepEqual(f.counts, { scans: 1, rects: 0, styles: 0 });
+  assert.equal(f.messages.length, 1);
+  for (let i = 0; i < 20; i++) {
+    const node = f.container([f.container()]);
+    f.mutate([{ type: 'childList', target: f.doc, addedNodes: [node], removedNodes: [] }]);
+    f.mutate([{ type: 'childList', target: node, addedNodes: [{ nodeType: 3 }], removedNodes: [] }]);
+    f.flush();
+  }
+  assert.equal(f.counts.scans, 1);
+  assert.equal(f.messages.length, 1);
+  assert.equal(f.timers.size, 0);
+});
+
+test('nested media insertion and removal wake and retire a media-free page', () => {
+  const f = fixture(1), video = f.videos.pop();
+  f.flush();
+  const wrapper = f.container([f.container([video])]);
+  f.videos.push(video);
+  f.mutate([{ type: 'childList', target: f.doc, addedNodes: [wrapper], removedNodes: [] }]);
+  assert.equal(f.timers.size, 1);
+  f.flush();
+  assert.equal(f.messages.at(-1).hasMedia, true);
+  assert.equal(f.messages.at(-1).sourceUrl, video.currentSrc);
+  f.videos.pop();
+  f.mutate([{ type: 'childList', target: f.doc, addedNodes: [], removedNodes: [wrapper] }]);
+  f.flush();
+  assert.equal(f.messages.at(-1).hasMedia, false);
+  assert.equal(f.timers.size, 0);
+});
+
+test('source edits and nested source replacements schedule a fresh state', () => {
+  const f = fixture(1), video = f.videos[0];
+  f.doc.hidden = true; video.paused = true;
+  f.flush();
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.observers[0].options.attributes, true);
+  assert.deepEqual([...f.observers[0].options.attributeFilter], ['src']);
+  const sourceNode = { tagName: 'SOURCE', src: 'https://example.com/new.mp4' };
+  video.querySelectorAll = () => [sourceNode];
+  f.mutate([{ type: 'attributes', target: sourceNode, attributeName: 'src' }]);
+  f.flush();
+  assert.ok(f.messages.at(-1).urls.includes(sourceNode.src));
+  const previous = f.messages.at(-1).videoId;
+  video.currentSrc = sourceNode.src;
+  f.mutate([{ type: 'attributes', target: video, attributeName: 'src' }]);
+  f.flush();
+  assert.notEqual(f.messages.at(-1).videoId, previous);
+  assert.equal(f.messages.at(-1).sourceUrl, sourceNode.src);
+  f.mutate([{ type: 'childList', target: video, addedNodes: [], removedNodes: [sourceNode] }]);
+  assert.equal(f.timers.size, 1);
+  f.flush();
+  const wrapper = f.container([sourceNode]);
+  f.mutate([{ type: 'childList', target: f.doc, addedNodes: [wrapper], removedNodes: [] }]);
+  assert.equal(f.timers.size, 1);
+  f.flush();
+  f.mutate([{ type: 'attributes', target: { tagName: 'IMG' }, attributeName: 'src' }]);
+  assert.equal(f.timers.size, 0);
+});
+
+test('default speed initializes once and never overwrites a rate chosen while paused before first play', () => {
+  const f = fixture(), v = f.videos[0];
+  v.paused = true;
+  assert.equal(f.api.snapshot().playing, false);
+  // Manual slider choice before the first play while the video is still paused.
+  assert.equal(f.command('setPlaybackRate', { rate: 1.6 }), true);
+  assert.equal(v.playbackRate, 1.6);
+  // A later default-speed request (for example on the first playing signal) is a no-op.
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 1.6);
+  assert.equal(v.defaultPlaybackRate, 1.6);
+  v.play(); f.event('play', v); f.event('playing', v);
+  assert.equal(v.playbackRate, 1.6, 'resuming after pre-play speed choice keeps the explicit rate');
+});
+
+test('default speed applies once, keeps boost independent, and resets on a new source', () => {
+  const f = fixture(), v = f.videos[0];
+  const firstId = f.api.snapshot().videoId;
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 2);
+
+  // A default request arriving during a hold-boost must not disturb the boost or its saved rate.
+  assert.equal(f.command('beginBoost', { rate: 3 }), true);
+  assert.equal(v.playbackRate, 3);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 1.5 }), true);
+  assert.equal(v.playbackRate, 3, 'default speed is not applied over a live boost');
+  f.event('timeupdate', v);
+  f.command('endBoost');
+  assert.equal(v.playbackRate, 2, 'boost release restores the initialized default rate');
+
+  v.pause(); v.play(); f.event('play', v);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 2);
+
+  // Manual choice and exit/re-enter fullscreen keep the same media state.
+  assert.equal(f.command('setPlaybackRate', { rate: 1.3 }), true);
+  f.doc.fullscreenElement = v;
+  assert.equal(f.command('nativeControls'), true);
+  f.doc.fullscreenElement = null;
+  f.event('fullscreenchange', f.doc);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 1.3, 'fullscreen round trip never re-applies default over manual choice');
+
+  // Changing the media source creates a fresh media identity and restores the default speed.
+  v.currentSrc = 'https://example.com/next.mp4';
+  const nextId = f.api.snapshot().videoId;
+  assert.notEqual(nextId, firstId);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 2, 'a new media source starts at the default speed again');
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 0 }), false, 'out-of-range rate rejected');
+});
+
+test('failed default playback rate is not marked applied and retries on later requests', () => {
+  for (const mode of ['throw', 'ignore', 'truncate']) {
+    const f = fixture(), v = f.videos[0];
+    let currentRate = 1, failuresLeft = 2;
+    Object.defineProperty(v, 'playbackRate', {
+      get() { return currentRate; },
+      set(value) {
+        if (failuresLeft-- > 0) {
+          if (mode === 'throw') throw new Error('site rejected playbackRate');
+          if (mode === 'ignore') return;
+          currentRate = 1.1; return;
+        }
+        if (value !== currentRate) { currentRate = value; f.event('ratechange', v); }
+      },
+    });
+    assert.equal(f.command('applyDefaultPlaybackRate', { rate: 1.8 }), false, `${mode} #1`);
+    assert.notEqual(v.playbackRate, 1.8, `${mode} #1 did not apply target rate`);
+    assert.equal(f.command('applyDefaultPlaybackRate', { rate: 1.8 }), false, `${mode} #2`);
+    assert.notEqual(v.playbackRate, 1.8, `${mode} #2 did not apply target rate`);
+    // Exception path must not break bridge acks or later media event listeners.
+    f.win.mybrowserMediaProbe.onmessage({ data: JSON.stringify({ type: 'applyDefaultPlaybackRate', id: 77,
+      frameId: f.api.snapshot().frameId, videoId: f.api.snapshot().videoId, rate: 1.8 }) });
+    const ack = f.messages.filter(m => m.type === 'ack').pop();
+    assert.equal(ack.id, 77);
+    assert.equal(ack.ok, true);
+    assert.equal(v.playbackRate, 1.8, `${mode} succeeds on third attempt`);
+    f.event('ratechange', v);
+    assert.equal(v.playbackRate, 1.8);
+
+    // Once applied, further default requests never override the initialized rate.
+    assert.equal(f.command('applyDefaultPlaybackRate', { rate: 1.4 }), true);
+    assert.equal(v.playbackRate, 1.8);
+  }
+});
+
+test('default retries and late commands never overwrite manual speed or active boost', () => {
+  const f = fixture(), v = f.videos[0];
+  let currentRate = 1, failNext = true;
+  Object.defineProperty(v, 'playbackRate', {
+    get() { return currentRate; },
+    set(value) {
+      if (failNext) { failNext = false; throw new Error('transient failure'); }
+      if (value !== currentRate) { currentRate = value; f.event('ratechange', v); }
+    },
+  });
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), false);
+  assert.equal(v.playbackRate, 1);
+
+  // Manual choice after a failed default: default retries are a no-op success.
+  assert.equal(f.command('setPlaybackRate', { rate: 1.5 }), true);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 1.5);
+  assert.equal(v.defaultPlaybackRate, 1.5);
+
+  // New source clears manual state; manual boost before first default is untouched.
+  v.currentSrc = 'https://example.com/second.mp4';
+  f.event('loadedmetadata', v);
+  assert.equal(v.playbackRate, 1);
+  assert.equal(f.command('beginBoost', { rate: 3 }), true);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 3);
+  f.command('endBoost');
+  assert.equal(v.playbackRate, 1, 'boost restores original speed, not unapplied default');
+
+  // New source after failure can apply default normally.
+  v.currentSrc = 'https://example.com/third.mp4';
+  f.event('loadedmetadata', v);
+  assert.equal(f.command('applyDefaultPlaybackRate', { rate: 2 }), true);
+  assert.equal(v.playbackRate, 2);
+});
+
+// Operation counts compare identical fixtures against either source or generated assets.
+if (process.env.PURE_MEDIA_COUNTS) {
+  for (const size of [0, 1, 16, 64]) {
+    const f = fixture(size);
+    f.api.snapshot();
+    console.log('media snapshot counts', JSON.stringify({ candidates: size, ...f.counts }));
+  }
+  const f = fixture(0);
+  f.flush();
+  for (let i = 0; i < 20; i++) {
+    f.mutate([{ type: 'childList', target: f.doc, addedNodes: [f.container()], removedNodes: [] }]);
+    f.flush();
+  }
+  console.log('media-free 20 updates', JSON.stringify({ ...f.counts, messages: f.messages.length }));
+}

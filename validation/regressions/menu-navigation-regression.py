@@ -42,13 +42,13 @@ def record(name):
 
 def foreground():
     activity = ux.adb('shell', 'dumpsys', 'activity', 'activities')
-    assert re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*com\.mybrowser/[^\n]*MainActivity', activity), \
+    assert re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*com\.purebrowser/[^\n]*MainActivity', activity), \
         'Browser left the foreground during menu navigation'
 
 
 def window_count():
     windows = ux.adb('shell', 'dumpsys', 'window', 'windows')
-    return len(re.findall(r'Window #\d+ Window\{[^}\n]*com\.mybrowser/com\.mybrowser\.MainActivity', windows))
+    return len(re.findall(r'Window #\d+ Window\{[^}\n]*com\.purebrowser/com\.purebrowser\.MainActivity', windows))
 
 
 def browser():
@@ -77,8 +77,8 @@ def menu():
 
 
 def settings():
-    ux.expect('通用')
-    ux.expect('媒体播放')
+    # Returning retains the category-list scroll position, so verify the route, not a top row.
+    ux.expect('settings_root')
     foreground()
     assert window_count() == 2, 'Settings must own exactly one dialog above the browser'
 
@@ -126,7 +126,7 @@ def tap_point(node):
 def sequence(events):
     encoded = base64.b64encode(json.dumps(events).encode()).decode()
     run = subprocess.run(ux.ADB + ['shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                                  '/system/bin', 'com.mybrowser.validation.FastUiDump', 'sequence', encoded],
+                                  '/system/bin', 'com.purebrowser.validation.FastUiDump', 'sequence', encoded],
                          text=True, encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20)
     receipt = re.search(r'Sequence completed in (\d+) ms', run.stdout)
     if run.returncode != 0 or receipt is None:
@@ -178,7 +178,7 @@ try:
     browser()
     record('a prior exit attempt is disarmed by opening and closing the menu')
 
-    for label in ('书签', '历史记录', '下载', '网站设置', '开发者工具'):
+    for label in ('书签', '历史记录', '下载'):
         ux.menu_item(label)
         time.sleep(.35)
         foreground()
@@ -193,6 +193,25 @@ try:
         browser()
         record(label + ' returns to menu, then browser, without retaining another window')
 
+    ux.menu_item('网站设置')
+    assert window_count() == 2, 'Website information retained a window behind site settings'
+    back(); menu()
+    back(); browser()
+    record('Menu site settings preserves menu ancestry and returns to browser without an extra window')
+
+    ux.menu_item('更多工具')
+    ux.tap('开发者工具')
+    ux.expect('开发者工具')
+    assert window_count() == 2, 'Developer tools must reuse the menu dialog'
+    back()
+    ux.expect('更多工具')
+    assert window_count() == 2, 'More tools retained a duplicate window'
+    back()
+    menu()
+    back()
+    browser()
+    record('developer tools → More tools → menu → browser returns one level at a time')
+
     ux.open_settings('关于与更新')
     ux.expect('Pure 浏览器')
     root, _ = ux.nodes()
@@ -205,10 +224,10 @@ try:
     browser()
     record('About contains version information; developer tools are available only in the menu')
 
-    ux.open_settings('通用')
+    ux.open_settings('搜索与语言')
     ux.tap('搜索引擎')
     back()
-    ux.expect('启动时恢复上次网页')
+    ux.expect('搜索引擎')
     back()
     settings()
     back()
@@ -238,20 +257,18 @@ try:
     ux.tap('菜单')
     root = menu()
     assert ux.match(root, '播放速度') is None, 'Page playback speed is still in the menu'
-    assert ux.match(root, 'Drag handle') is None, 'Fixed menu must not have a drag handle'
-    close = [node for node in root.iter('node') if ux.visible(node)
-             and node.get('content-desc') in ux.labels('关闭') and ux.bounds(node)[2] - ux.bounds(node)[0] < 200]
-    assert close, 'Menu close button is missing'
-    ux.tap_node(close[0])
+    for resource in ('menu_exit_short', 'menu_more_tools', 'menu_settings'):
+        assert any(ux.match(root, label) is not None for label in ux.resource_labels(resource)), resource
+    ux.close_menu()
     browser()
-    record('fixed menu has a close button and no page playback speed action or drag handle')
+    record('menu keeps Exit, More tools and Settings in its footer and closes back to the browser')
 
     # Each cycle starts from an observed settings root. Rapid Back can land before
     # the remounted menu has registered its callback; in that case close that one
     # remaining menu explicitly. It must never reach exit or leave an invisible window.
     for index in range(args.cycles):
         ux.open_settings()
-        ux.expect('通用')
+        ux.expect('搜索与语言')
         delay = (30, 80, 160, 300)[index % 4]
         sequence([['key', 4], ['wait', delay], ['key', 4]])
         time.sleep(.5)
@@ -284,7 +301,7 @@ try:
         browser()
     record('tapping Settings and immediately returning at 0/15/50/100 ms leaves a usable menu')
 
-    ux.open_settings('通用')
+    ux.open_settings('搜索与语言')
     ux.tap('搜索引擎')
     page_probe = prefix + '-page'
     ux.launch('http://127.0.0.1:8875/browser-ux.html?from=menu&touchProbe=' + page_probe)

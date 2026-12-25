@@ -1,5 +1,4 @@
-//! Native helpers for PSL registrable-domain lookup, Netscape bookmark HTML parsing,
-//! and bounded source-code syntax highlighting.
+//! Native helpers for Netscape bookmark HTML parsing and bounded source-code syntax highlighting.
 
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
@@ -9,25 +8,7 @@ mod bookmarks;
 mod source;
 
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_core_UrlUtils_nativeRegistrableDomain(
-    mut env: JNIEnv,
-    _class: JClass,
-    host: JString,
-) -> jstring {
-    let host: String = match env.get_string(&host) {
-        Ok(value) => value.into(),
-        Err(_) => return std::ptr::null_mut(),
-    };
-    let Some(domain) = site_identity::registrable_domain(&host) else {
-        return std::ptr::null_mut();
-    };
-    env.new_string(domain)
-        .map(|s| s.into_raw())
-        .unwrap_or(std::ptr::null_mut())
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_mybrowser_data_BookmarkHtml_nativeParse(
+pub extern "system" fn Java_com_purebrowser_data_BookmarkHtml_nativeParse(
     mut env: JNIEnv,
     _class: JClass,
     input: JString,
@@ -36,8 +17,9 @@ pub extern "system" fn Java_com_mybrowser_data_BookmarkHtml_nativeParse(
         Ok(value) => value.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    // The size limit lives in bookmarks::parse: this entry point receives whole bookmark
-    // documents (not single URLs), so the app-side cap and the parser's cap must agree.
+    // The size limit lives in bookmarks::parse and counts UTF-8 bytes: this entry point
+    // receives whole bookmark documents, the app reader caps the file at BookmarkHtml.MAX_BYTES
+    // bytes before decoding it, and there is no separate UTF-16 gate.
     let Ok(parsed) = bookmarks::parse(&input) else {
         return std::ptr::null_mut();
     };
@@ -59,7 +41,7 @@ pub(crate) fn is_valid_http_url(value: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    if authority.is_empty() {
+    if authority.is_empty() || authority.contains('\\') {
         return false;
     }
     let without_user = authority.rsplit('@').next().unwrap_or(authority);
@@ -188,5 +170,6 @@ mod tests {
         assert!(!is_valid_http_url("https://../"));
         assert!(!is_valid_http_url("https://a[b]/"));
         assert!(!is_valid_http_url("http://[1.2.3.4::]/"));
+        assert!(!is_valid_http_url("https://user\\bad@example.com/"));
     }
 }

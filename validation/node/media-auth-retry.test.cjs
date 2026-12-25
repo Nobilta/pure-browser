@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const source = fs.readFileSync(path.join(__dirname, '../../app/src/main/java/com/mybrowser/MainActivity.kt'), 'utf8');
+const source = fs.readFileSync(path.join(__dirname, '../../app/src/main/java/com/purebrowser/MainActivity.kt'), 'utf8');
 const script = source.split('private fun retryMediaElement(')[1].match(/val script = """([\s\S]*?)"""/)[1];
 const url = 'https://media.test/video.mp4';
 

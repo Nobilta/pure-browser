@@ -3,8 +3,9 @@
 //! This is the Rust half: parsing, indexing, and wildcard matching. The Kotlin side feeds
 //! it URLs from the WebView callbacks and gets back "block" / "allow" decisions.
 //!
-//! The Kotlin class is `com.mybrowser.filter.NativeFilter`. Each instance owns a `Matcher`
-//! via an opaque handle (the pointer cast to `jlong`). Thread-safe for reads once loaded,
+//! The Kotlin class is `com.purebrowser.filter.NativeFilter`. Each instance owns a
+//! `FilterEngine` via an opaque handle (the pointer cast to `jlong`). The engine contains the
+//! network `Matcher`, cosmetic matcher and document cache. Reads are thread-safe once loaded,
 //! but `addList` must finish before any `shouldBlock` calls happen.
 
 pub mod cosmetic;
@@ -19,6 +20,43 @@ use jni::JNIEnv;
 use matcher::Matcher;
 use rule::ResourceType;
 
+// Share the same PSL/IDNA code and tables with the browser's site identity queries.
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_core_UrlUtils_nativeRegistrableDomain(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+) -> jstring {
+    let host: String = match env.get_string(&host) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let Some(domain) = site_identity::registrable_domain(&host) else {
+        return std::ptr::null_mut();
+    };
+    env.new_string(domain)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_core_UrlUtils_nativeCanonicalHost(
+    mut env: JNIEnv,
+    _class: JClass,
+    host: JString,
+) -> jstring {
+    let host: String = match env.get_string(&host) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let Some(canonical) = site_identity::canonical_host(&host) else {
+        return std::ptr::null_mut();
+    };
+    env.new_string(canonical.as_ref())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 #[derive(Default)]
 struct FilterEngine {
     network: Matcher,
@@ -28,9 +66,9 @@ struct FilterEngine {
     refused: usize,
 }
 
-/// Create a new empty engine. Returns an opaque handle (Matcher pointer as jlong).
+/// Create a new empty engine. Returns an opaque handle (FilterEngine pointer as jlong).
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeNew(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeNew(
     _env: JNIEnv,
     _class: JClass,
 ) -> jlong {
@@ -40,7 +78,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeNew(
 
 /// Free the engine. The handle becomes invalid.
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeFree(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeFree(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -52,14 +90,14 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeFree(
     }
 }
 
-/// Largest filter list accepted from the app. The bundled lists are ~4 MiB in total and the
+/// Largest filter list accepted from the app. The five base subscription fixtures are ~4 MiB in total and the
 /// app caps each download at 8 MiB; this only refuses a payload that is already pathological.
 const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parse `text` as an EasyList-syntax filter list and add its network rules.
 /// Returns the total rule count after loading, or -1 on failure.
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeAddList(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeAddList(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -69,10 +107,11 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeAddList(
         return -1;
     }
 
-    let text: String = match env.get_string(&text) {
-        Ok(s) => s.into(),
+    let chars = match env.get_string(&text) {
+        Ok(s) => s,
         Err(_) => return -1,
     };
+    let text: std::borrow::Cow<'_, str> = (&chars).into();
     if text.len() > MAX_LIST_BYTES {
         return -1;
     }
@@ -81,7 +120,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeAddList(
     let loaded = engine.network.load(&text);
     engine.unsupported += loaded.skipped_unsupported;
     engine.refused += loaded.refused_by_limit;
-    engine.cosmetic.load(&text);
+    engine.refused += engine.cosmetic.load(&text);
     engine.network.rule_count().min(jint::MAX as usize) as jint
 }
 
@@ -89,15 +128,16 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeAddList(
 /// matchers. Validation uses this so the Kotlin side does not keep a second copy of the
 /// EasyList line grammar. Packed as `network << 32 | cosmetic`; -1 means no usable rules.
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeListStats(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeListStats(
     mut env: JNIEnv,
     _class: JClass,
     text: JString,
 ) -> jlong {
-    let text: String = match env.get_string(&text) {
-        Ok(s) => s.into(),
+    let chars = match env.get_string(&text) {
+        Ok(s) => s,
         Err(_) => return -1,
     };
+    let text: std::borrow::Cow<'_, str> = (&chars).into();
     if text.len() > MAX_LIST_BYTES {
         return -1;
     }
@@ -110,7 +150,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeListStats(
 
 /// True if this request should be blocked.
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeShouldBlock(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeShouldBlock(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -122,14 +162,16 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeShouldBlock(
         return 0;
     }
 
-    let request_url: String = match env.get_string(&request_url) {
-        Ok(s) => s.into(),
+    let request_chars = match env.get_string(&request_url) {
+        Ok(s) => s,
         Err(_) => return 0,
     };
-    let document_url: String = match env.get_string(&document_url) {
-        Ok(s) => s.into(),
+    let document_chars = match env.get_string(&document_url) {
+        Ok(s) => s,
         Err(_) => return 0,
     };
+    let request_url: std::borrow::Cow<'_, str> = (&request_chars).into();
+    let document_url: std::borrow::Cow<'_, str> = (&document_chars).into();
     if request_url.len() > 32 * 1024 || document_url.len() > 32 * 1024 {
         return 0;
     }
@@ -169,7 +211,7 @@ fn resource_from_ordinal(value: jint) -> ResourceType {
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeRefusedCount(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeRefusedCount(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -182,7 +224,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeRefusedCount
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeUnsupportedCount(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeUnsupportedCount(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -195,7 +237,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeUnsupportedC
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeExplainList(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeExplainList(
     mut env: JNIEnv,
     _class: JClass,
     text: JString,
@@ -232,7 +274,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeExplainList(
 
 /// Return the number of network rules currently loaded.
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeRuleCount(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeRuleCount(
     _env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -245,20 +287,7 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeRuleCount(
 }
 
 #[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeCosmeticRuleCount(
-    _env: JNIEnv,
-    _class: JClass,
-    handle: jlong,
-) -> jint {
-    if handle == 0 {
-        return 0;
-    }
-    let engine = unsafe { &*(handle as *const FilterEngine) };
-    engine.cosmetic.rule_count().min(jint::MAX as usize) as jint
-}
-
-#[no_mangle]
-pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeCosmeticCss(
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticCss(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
@@ -272,6 +301,9 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeCosmeticCss(
         Err(_) => return std::ptr::null_mut(),
     };
     let engine = unsafe { &*(handle as *const FilterEngine) };
+    if url.len() > cosmetic::MAX_COSMETIC_URL_BYTES {
+        return std::ptr::null_mut();
+    }
     let policy = engine.network.page_policy(&url);
     // `$document` disables filtering for the whole page, including cosmetic injection.
     let css: std::sync::Arc<str> = if policy.document {
@@ -284,4 +316,10 @@ pub extern "system" fn Java_com_mybrowser_filter_NativeFilter_nativeCosmeticCss(
     env.new_string(css.as_ref())
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
+}
+
+/// Keep CRLF as a single break and also support lists saved with bare CR.
+fn filter_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.split_terminator('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'))
 }

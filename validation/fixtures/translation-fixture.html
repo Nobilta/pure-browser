@@ -14,6 +14,7 @@ button { padding: 10px; margin: 3px; }
 <button onclick="document.querySelector('#later').scrollIntoView()">Scroll down</button>
 <button onclick="window.scrollTo(0,0)">Scroll top</button>
 <button onclick="location.search = '?page=' + encodeURIComponent(page) + '&visit=next'">Next document</button>
+<button onclick="changeAddress()">Change address</button>
 </nav>
 <article>
 <p id="first">The first paragraph is ready for translation.</p>
@@ -25,10 +26,17 @@ button { padding: 10px; margin: 3px; }
 const page = new URL(location.href).searchParams.get('page');
 const token = String(Math.random());
 document.title = 'Translation ' + page;
+let additions = 0, addressChanges = 0;
 function add() {
-  const p = document.createElement('p'); p.id = 'dynamic';
-  p.textContent = 'A newly inserted paragraph needs translation.';
-  document.querySelector('#added').append(p);
+  const p = document.querySelector('#dynamic') || document.createElement('p'); p.id = 'dynamic';
+  p.textContent = 'A newly inserted paragraph ' + (++additions) + ' needs translation.';
+  if (!p.parentNode) document.querySelector('#added').append(p);
+}
+function changeAddress() {
+  addressChanges++;
+  if (addressChanges === 1) history.pushState({}, '', '?page=' + encodeURIComponent(page) + '&route=push');
+  else if (addressChanges === 2) history.replaceState({}, '', '?page=' + encodeURIComponent(page) + '&route=replace');
+  else location.hash = 'same-document';
 }
 function change() { document.querySelector('#first').textContent = 'The first paragraph has changed.'; }
 function translations() {
@@ -38,7 +46,7 @@ function translations() {
 setInterval(() => fetch('/state', { method:'POST', headers:{'Content-Type':'application/json'},
   body:JSON.stringify({page,token,ready:document.readyState,first:document.querySelector('#first').textContent,
     dynamic:document.querySelector('#dynamic')?.textContent || '',later:document.querySelector('#later').textContent,
-    comparison:translations(),scroll:scrollY,viewportWidth:innerWidth,
+    comparison:translations(),scroll:scrollY,viewportWidth:innerWidth,url:location.href,
     controls:Object.fromEntries(Array.from(document.querySelectorAll('nav button')).map(button =>
       [button.textContent,button.getBoundingClientRect().toJSON()]))}) }).catch(() => {}), 200);
 </script>

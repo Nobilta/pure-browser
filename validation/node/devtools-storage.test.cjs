@@ -6,9 +6,10 @@ const path = require('node:path');
 const vm = require('node:vm');
 const { JSDOM } = require('jsdom');
 
-const root = path.join(__dirname, '../../app/src/main/java/com/mybrowser/devtools');
+const root = path.join(__dirname, '../../app/src/main/java/com/purebrowser/devtools');
 const source = fs.readFileSync(path.join(root, 'StorageReader.kt'), 'utf8');
 const template = source.match(/private fun listScript[\s\S]*?"""([\s\S]*?)"""\.trimIndent\(\)/)[1];
+const valueTemplate = source.match(/private fun valueScript[\s\S]*?"""([\s\S]*?)"""\.trimIndent\(\)/)[1];
 const budgets = fs.readFileSync(path.join(root, 'DevToolsBudgets.kt'), 'utf8');
 function budget(name) {
   return vm.runInNewContext(budgets.match(new RegExp('const val ' + name + ' = ([^\\n]+)'))[1]);
@@ -31,8 +32,37 @@ function fixture(t) {
     }).replace(/\$offset/g, String(offset));
     return JSON.parse(dom.window.eval(script));
   }
-  return { storage: dom.window.localStorage, list };
+  function value(name, offset = 0, expectedTotal = null) {
+    const script = valueTemplate.replace(/\$\{([^}]+)\}/g, (_, expression) => {
+      if (expression.startsWith('DevToolsBudgets.')) return budget(expression.split('.')[1]);
+      if (expression === 'JSONObject.quote(name)') return JSON.stringify(name);
+      if (expression === 'kind.js') return 'localStorage';
+      throw new Error('Unrecognized Kotlin template expression: ' + expression);
+    }).replace(/\$offset/g, String(offset)).replace(/\$expectedTotal/g, String(expectedTotal));
+    return JSON.parse(dom.window.eval(script));
+  }
+  return { storage: dom.window.localStorage, list, value };
 }
+
+test('changed storage lengths restart from the current value instead of retaining an old prefix', t => {
+  const { storage, value } = fixture(t);
+  const size = budget('STORAGE_VALUE_READ_CHARS');
+  storage.setItem('changing', 'old'.repeat(size));
+  const first = value('changing');
+  assert.equal(first.value.length, size);
+  const next = value('changing', size, first.totalChars);
+  assert.equal(next.offset, size);
+  assert.equal(next.totalChars, first.totalChars);
+  for (const current of ['new', '', 'new'.repeat(size + 1)]) {
+    storage.setItem('changing', current);
+    const page = value('changing', size, first.totalChars);
+    assert.equal(page.offset, 0);
+    assert.equal(page.totalChars, current.length);
+    assert.equal(page.value, current.slice(0, size));
+  }
+  storage.removeItem('changing');
+  assert.equal(value('changing', size, first.totalChars).missing, true);
+});
 
 test('storage pages budget whole keys and values together without changing edit identity', t => {
   const { storage, list } = fixture(t);

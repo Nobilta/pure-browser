@@ -12,15 +12,15 @@ fn engine(rules: &[&str]) -> Engine {
 const DOC: &str = "https://news.example.org/index.html";
 
 #[test]
-fn bundled_supplements_preserve_login_media_and_download_requests() {
+fn preset_supplements_preserve_login_media_and_download_requests() {
     let sources = [
-        include_str!("../../../app/src/main/assets/filters/easylist.txt"),
-        include_str!("../../../app/src/main/assets/filters/easyprivacy.txt"),
-        include_str!("../../../app/src/main/assets/filters/easylist-china.txt"),
-        include_str!("../../../app/src/main/assets/filters/cjx-annoyance.txt"),
-        include_str!("../../../app/src/main/assets/filters/adguard-mobile-ads.txt"),
-        include_str!("../../../app/src/main/assets/filters/adguard-mobile-app-banners.txt"),
-        include_str!("../../../app/src/main/assets/filters/easylist-cookie.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/easylist.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/easyprivacy.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/easylist-china.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/cjx-annoyance.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/adguard-mobile-ads.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/adguard-mobile-app-banners.txt"),
+        include_str!("../../../validation/fixtures/filter-lists/easylist-cookie.txt"),
     ];
     let mut e = Engine::new();
     for (index, source) in sources.iter().enumerate() {
@@ -30,15 +30,46 @@ fn bundled_supplements_preserve_login_media_and_download_requests() {
         }
         assert_eq!(e.stats().refused_by_limit, 0);
         for (url, page, kind) in [
-            ("https://passport.baidu.com/v2/api/?login", "https://www.baidu.com/", ResourceType::XmlHttpRequest),
-            ("https://passport.bilibili.com/x/passport-login/web/login", "https://www.bilibili.com/", ResourceType::XmlHttpRequest),
-            ("https://www.zhihu.com/api/v3/oauth/sign_in", "https://www.zhihu.com/", ResourceType::XmlHttpRequest),
-            ("https://m.youtube.com/youtubei/v1/player", "https://m.youtube.com/", ResourceType::XmlHttpRequest),
-            ("https://media.example.org/live/index.m3u8?token=abc", "https://www.bilibili.com/", ResourceType::Media),
-            ("https://media.example.org/live/segment-001.ts", "https://www.bilibili.com/", ResourceType::Media),
-            ("https://github.com/Nobilta/pure-browser/releases/download/v0.23.0/PureBrowser-v0.23.0-release.apk", DOC, ResourceType::Other),
+            (
+                "https://passport.baidu.com/v2/api/?login",
+                "https://www.baidu.com/",
+                ResourceType::XmlHttpRequest,
+            ),
+            (
+                "https://passport.bilibili.com/x/passport-login/web/login",
+                "https://www.bilibili.com/",
+                ResourceType::XmlHttpRequest,
+            ),
+            (
+                "https://www.zhihu.com/api/v3/oauth/sign_in",
+                "https://www.zhihu.com/",
+                ResourceType::XmlHttpRequest,
+            ),
+            (
+                "https://m.youtube.com/youtubei/v1/player",
+                "https://m.youtube.com/",
+                ResourceType::XmlHttpRequest,
+            ),
+            (
+                "https://media.example.org/live/index.m3u8?token=abc",
+                "https://www.bilibili.com/",
+                ResourceType::Media,
+            ),
+            (
+                "https://media.example.org/live/segment-001.ts",
+                "https://www.bilibili.com/",
+                ResourceType::Media,
+            ),
+            (
+                "https://github.com/Nobilta/pure-browser/releases/download/v0.23.0/PureBrowser-v0.23.0-release.apk",
+                DOC,
+                ResourceType::Other,
+            ),
         ] {
-            assert!(!e.should_block(url, page, kind), "source {index} blocked {url}");
+            assert!(
+                !e.should_block(url, page, kind),
+                "source {index} blocked {url}"
+            );
         }
     }
     let cjx = engine(&[sources[3]]);
@@ -214,16 +245,16 @@ fn port_in_url_does_not_defeat_host_comparison() {
 #[test]
 fn cosmetic_and_unsupported_lines_are_counted_not_loaded() {
     let mut e = Engine::new();
+    e.add_list("! comment\n[Adblock Plus 2.0]\n\nexample.com##.ad-banner\n");
     e.add_list(
-        "! comment\n\
-         [Adblock Plus 2.0]\n\
-         \n\
-         example.com##.ad-banner\n\
-         ##.global-ad\n\
+        "##.global-ad\n\
          ||real.com/block\n\
          ||x.com^$csp=script-src none\n",
     );
     let s = e.stats();
+    assert_eq!(s.total_lines, 7);
+    assert_eq!(s.skipped_comment, 2);
+    assert_eq!(s.skipped_blank, 1);
     assert_eq!(s.network_rules, 1);
     assert_eq!(s.cosmetic_skipped, 2);
     assert_eq!(s.unsupported_skipped, 1);
@@ -234,7 +265,7 @@ fn cosmetic_and_unsupported_lines_are_counted_not_loaded() {
 fn cosmetic_rule_with_dollar_in_selector_is_not_misparsed() {
     // Cosmetic detection must run before `$` option splitting.
     assert_eq!(
-        Rule::parse("example.com##div[data-x=\"$\"]"),
+        Engine::parse_line("example.com##div[data-x=\"$\"]"),
         Err(SkipReason::Cosmetic)
     );
 }
@@ -432,16 +463,16 @@ fn generichide_is_not_a_network_exception() {
 }
 
 #[test]
-fn packaged_lists_and_local_subscription_work_together() {
+fn preset_fixtures_and_local_subscription_work_together() {
     let mut e = Engine::new();
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easylist.txt"
+        "../../../validation/fixtures/filter-lists/easylist.txt"
     ));
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easyprivacy.txt"
+        "../../../validation/fixtures/filter-lists/easyprivacy.txt"
     ));
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easylist-china.txt"
+        "../../../validation/fixtures/filter-lists/easylist-china.txt"
     ));
     e.add_list("||127.0.0.1:8875/filter-marker.js");
     let page = "http://127.0.0.1:8875/feature-fixture.html";
@@ -534,13 +565,13 @@ fn host_length_does_not_multiply_domain_probe_cost() {
     use std::time::Instant;
     let mut e = Engine::new();
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easylist.txt"
+        "../../../validation/fixtures/filter-lists/easylist.txt"
     ));
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easyprivacy.txt"
+        "../../../validation/fixtures/filter-lists/easyprivacy.txt"
     ));
     e.add_list(include_str!(
-        "../../../app/src/main/assets/filters/easylist-china.txt"
+        "../../../validation/fixtures/filter-lists/easylist-china.txt"
     ));
 
     let measure = |labels: usize| {
@@ -643,4 +674,17 @@ fn list_stats_accepts_supported_options_on_keyword_and_wildcard_rules() {
     );
     assert_eq!(adblock::engine::list_stats("ads$unknown-option"), None);
     assert_eq!(adblock::engine::list_stats("Service Unavailable"), None);
+}
+
+#[test]
+fn option_names_are_case_insensitive_without_lowercasing_case_sensitive_patterns() {
+    let e = engine(&["/CaseSensitive$SCRIPT,MATCH-CASE,DOMAIN=EXAMPLE.ORG|~SKIP.EXAMPLE.ORG"]);
+    assert!(e.should_block("https://ads.test/CaseSensitive", DOC, ResourceType::Script));
+    assert!(!e.should_block("https://ads.test/casesensitive", DOC, ResourceType::Script));
+    assert!(!e.should_block("https://ads.test/CaseSensitive", DOC, ResourceType::Image));
+    assert!(!e.should_block(
+        "https://ads.test/CaseSensitive",
+        "https://skip.example.org/",
+        ResourceType::Script
+    ));
 }

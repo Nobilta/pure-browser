@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  The explicit base config is the platform default this app already relied on: system
+  trust anchors only, with cleartext allowed because a browser must load http:// pages.
+  debug-overrides only applies while android:debuggable is true, so debug builds can
+  verify the local HTTPS password fixture with a user-installed test CA. Release builds
+  still reject that CA; certificate chain and hostname validation are unchanged.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <debug-overrides>
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </debug-overrides>
+</network-security-config>

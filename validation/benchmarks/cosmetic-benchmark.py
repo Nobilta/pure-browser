@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure current Rust CSS queries on the bundled lists without historical Git refs.
+"""Measure current Rust CSS queries on the fixed subscription fixtures without historical Git refs.
 
 This host microbenchmark excludes JNI copying, WebView/DOM work, networking,
 startup and device thermals. Its timings are not page-load measurements.
@@ -18,7 +18,7 @@ OUT = ROOT / 'validation/results/cosmetic-benchmark'
 
 def main():
     OUT.mkdir(parents=True, exist_ok=True)
-    payloads = [ROOT / 'app/src/main/assets/filters' / name for name in
+    payloads = [ROOT / 'validation/fixtures/filter-lists' / name for name in
                 ['easylist.txt', 'easyprivacy.txt', 'easylist-china.txt',
                  'cjx-annoyance.txt', 'adguard-mobile-ads.txt']]
     hosts = ['https://' + host + '/' for host in

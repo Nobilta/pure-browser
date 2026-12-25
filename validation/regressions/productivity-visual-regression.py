@@ -5,7 +5,6 @@ import importlib.util
 import json
 from pathlib import Path
 import struct
-import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,10 +26,7 @@ def snapshot(name, expected):
     values = {value for node in root.iter('node') if ux.visible(node)
               for value in (node.get('text'), node.get('content-desc'))}
     assert all(value in values for value in expected), (name, expected)
-    stem = output / ('api' + sdk + '-productivity-visual-' + name)
-    stem.with_suffix('.xml').write_text(raw, encoding="utf-8")
-    png = subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p'])
-    stem.with_suffix('.png').write_bytes(png)
+    _, png = ux.snapshot((output / ('api' + sdk + '-productivity-visual-' + name)).with_suffix(''), state=(root, raw))
     checks.append(name)
     print('PASS:', name, flush=True)
     return struct.unpack('>II', png[16:24])
@@ -69,7 +65,7 @@ try:
         x1,y1,x2,y2 = ux.bounds(node)
         ux.adb('shell','input','tap',str((x1+x2)//2),str((y1+y2)//2))
         time.sleep(.6)
-        snapshot(locale + '-tabs', [expected['tabs_search'], expected['tabs_actions']])
+        snapshot(locale + '-tabs', [expected['tabs_search'], expected['ui_clear']])
         back()
         for label, title, search in (('Bookmarks','bookmarks_title','bookmarks_search'), ('History','history_title','history_search')):
             ux.menu_item(label)

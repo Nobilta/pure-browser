@@ -13,7 +13,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--serial", required=True)
-parser.add_argument("--package", default="com.mybrowser")
+parser.add_argument("--package", default="com.purebrowser")
 args = parser.parse_args()
 ux.ADB = ["adb", "-s", args.serial]
 ux.PACKAGE = args.package

@@ -18,7 +18,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--serial', required=True)
-parser.add_argument('--section', choices=['all', 'browser', 'library'], default='all')
+parser.add_argument('--section', choices=['all', 'browser', 'library', 'find'], default='all')
 args = parser.parse_args()
 assert args.serial.startswith('emulator-'), 'This regression seeds fixture records on emulators only'
 ux.ADB = ['adb', '-s', args.serial]
@@ -36,10 +36,7 @@ def record(name):
 
 
 def screenshot(name):
-    _, raw = ux.nodes()
-    prefix = output / ('api' + sdk + '-productivity-' + name)
-    prefix.with_suffix('.xml').write_text(raw, encoding="utf-8")
-    prefix.with_suffix('.png').write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))
+    ux.snapshot((output / ('api' + sdk + '-productivity-' + name)).with_suffix(''))
 
 
 def back():
@@ -83,7 +80,7 @@ def edit(text, index=0):
 
 def select_all():
     ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '/system/bin',
-           'com.mybrowser.validation.FastUiDump', 'selectAll')
+           'com.purebrowser.validation.FastUiDump', 'selectAll')
 
 
 def tabs():
@@ -101,10 +98,15 @@ def requests_for(page):
             and parse_qs(urlparse(event['path']).query).get('page') == [page]]
 
 
-def close_background():
-    root, _ = ux.nodes()
-    parents = {child: parent for parent in root.iter() for child in parent}
-    assert parents[ux.match(root, 'Back')].get('enabled') == 'false', 'Fresh tab inherited back history'
+def close_background(via_back=False):
+    if via_back:
+        # Back is enabled for a fresh child tab so it can return to its opener. It must close
+        # that tab in one action, rather than navigate through history copied from the opener.
+        ux.tap('Back')
+        tabs()
+        ux.expect('Tabs (1)')
+        back()
+        return
     tabs()
     screenshot('before-close')
     edit('page=background')
@@ -115,38 +117,72 @@ def close_background():
 
 
 def seed_libraries():
-    print(ux.adb('root'), flush=True)
-    ux.adb('wait-for-device')
-    ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
-    db = '/data/user/0/' + ux.PACKAGE + '/databases/browser.db'
-    owner = ux.adb('shell', 'stat', '-c', '%u:%g', db)
-    with tempfile.TemporaryDirectory() as folder:
-        local = Path(folder) / 'browser.db'
-        ux.adb('pull', db, str(local))
+    was_root = ux.adb('shell', 'id', '-u').strip() == '0'
+    if not was_root:
+        print(ux.adb('root'), flush=True)
+        ux.adb('wait-for-device')
+    try:
+        ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
+        db = '/data/user/0/' + ux.PACKAGE + '/databases/browser.db'
+        owner = ux.adb('shell', 'stat', '-c', '%u:%g', db)
+        with tempfile.TemporaryDirectory() as folder:
+            local = Path(folder) / 'browser.db'
+            ux.adb('pull', db, str(local))
+            for suffix in ('-wal', '-shm'):
+                subprocess.run(ux.ADB + ['pull', db + suffix, str(local) + suffix], capture_output=True)
+            with sqlite3.connect(local) as conn:
+                conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
+                conn.execute("DELETE FROM bookmarks WHERE url LIKE 'https://productivity.test/%'")
+                conn.execute("DELETE FROM history WHERE url LIKE 'https://productivity.test/%'")
+                now = int(time.time()*1000)
+                # Match normal bookmark insertion: new rows precede existing folder
+                # entries. Creation time alone no longer controls the root list order.
+                first_position = conn.execute('SELECT COALESCE(MIN(position), 0) - 1 FROM bookmarks WHERE folder_id = 0').fetchone()[0]
+                for i in range(123):
+                    title = 'Archive Needle' if i == 0 else f'Library {i:03d}'
+                    url = f'https://productivity.test/{i}'
+                    conn.execute('INSERT INTO bookmarks(title,url,created_at,position,host) VALUES(?,?,?,?,?)',
+                                 (title,url,now+i,first_position-i,'productivity.test'))
+                    conn.execute('INSERT INTO history(title,url,visit_time,visit_count,host) VALUES(?,?,?,1,?)',
+                                 (title,url,now+i,'productivity.test'))
+            conn.close()
+            ux.adb('push', str(local), db)
         for suffix in ('-wal', '-shm'):
-            subprocess.run(ux.ADB + ['pull', db + suffix, str(local) + suffix], capture_output=True)
-        with sqlite3.connect(local) as conn:
-            conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
-            conn.execute("DELETE FROM bookmarks WHERE url LIKE 'https://productivity.test/%'")
-            conn.execute("DELETE FROM history WHERE url LIKE 'https://productivity.test/%'")
-            now = int(time.time()*1000)
-            # Match normal bookmark insertion: new rows precede existing folder
-            # entries. Creation time alone no longer controls the root list order.
-            first_position = conn.execute('SELECT COALESCE(MIN(position), 0) - 1 FROM bookmarks WHERE folder_id = 0').fetchone()[0]
-            for i in range(123):
-                title = 'Archive Needle' if i == 0 else f'Library {i:03d}'
-                url = f'https://productivity.test/{i}'
-                conn.execute('INSERT INTO bookmarks(title,url,created_at,position,host) VALUES(?,?,?,?,?)',
-                             (title,url,now+i,first_position-i,'productivity.test'))
-                conn.execute('INSERT INTO history(title,url,visit_time,visit_count,host) VALUES(?,?,?,1,?)',
-                             (title,url,now+i,'productivity.test'))
-        conn.close()
-        ux.adb('push', str(local), db)
-    for suffix in ('-wal', '-shm'):
-        ux.adb('shell', 'rm', '-f', db + suffix)
-    ux.adb('shell', 'chown', owner, db)
-    ux.adb('shell', 'restorecon', db)
+            ux.adb('shell', 'rm', '-f', db + suffix)
+        ux.adb('shell', 'chown', owner, db)
+        ux.adb('shell', 'restorecon', db)
+    finally:
+        if not was_root:
+            subprocess.run(ux.ADB + ['unroot'], capture_output=True)
+            subprocess.run(ux.ADB + ['wait-for-device'], capture_output=True)
     ux.launch(base)
+
+
+def find_checks():
+    ux.launch('http://127.0.0.1:8875/browser-ux.html')
+    ux.expect('Pure UX First Page')
+    ux.menu_item(ux._translations[0]['menu_find'])
+    labels = ux.resource_labels('ui_find_in_page')
+    root, _ = ux.nodes()
+    fields = [n for n in root.iter('node') if n.get('class') == 'android.widget.EditText']
+    assert len(fields) == 1 and fields[0].get('focused') == 'true'
+    assert any(n.get('content-desc') in labels for n in root.iter('node'))
+    assert not any(n.get('text') in labels for n in root.iter('node'))
+    ux.set_text('Section')
+    ux.expect('1/20')
+    ux.tap('Next', wait_for='2/20')
+    ux.tap('Previous', wait_for='1/20')
+    ux.tap_node(fields[0])
+    ux.set_text('qa-no-matching-section')
+    ux.expect(ux._translations[0]['ui_find_no_results'])
+    root, _ = ux.nodes()
+    for name in ('Previous', 'Next'):
+        matches = [n for n in root.iter('node') if n.get('enabled') == 'false' and ux.match(n, name) is not None]
+        assert matches, name + ' must be disabled without matches'
+    screenshot('find-empty')
+    ux.tap('Close')
+    ux.expect(ux._translations[0]['ui_find_in_page'], present=False)
+    record('Find focuses one accessible field, omits its visual caption, counts and steps through matches, and closes')
 
 
 def browser_checks():
@@ -155,9 +191,20 @@ def browser_checks():
     ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
     ux.launch(base)
     tabs()
-    ux.tap('Tab actions')
-    ux.tap('Close all')
-    ux.tap('Confirm')
+    root, _ = ux.nodes()
+    # The full-window scrim keeps its accessible Close action; only the header icon is removed.
+    for node in root.iter('node'):
+        if node.get('content-desc') in ux.resource_labels('ui_close'):
+            left, _, right, _ = ux.bounds(node)
+            assert right - left > ux.bounds(next(root.iter('node')))[2] // 2
+    # The header action is the only entry that closes every tab; the cards have no long-press menu.
+    ux.tap(ux._translations[0]['ui_clear'])
+    ux.expect('Search tabs', present=False)
+    ux.expect('Confirm', present=False)
+    tabs()
+    ux.expect('Tabs (1)')
+    back()
+    record('tab header closes all tabs directly and returns to a fresh tab without confirmation')
     ux.launch(base)
     long_press('Background destination')
     ux.expect('Open in background')
@@ -175,7 +222,7 @@ def browser_checks():
     ux.tap('127.0.0.1')
     ux.expect('Productivity background')
     assert requests_for('background'), 'Selected background tab did not navigate'
-    close_background()
+    close_background(via_back=True)
     ux.expect('Productivity First')
     tabs()
     ux.expect('Tabs (1)')
@@ -228,6 +275,10 @@ def browser_checks():
         ux.expect('Save a new copy?')
         ux.expect('Download manager', present=False)
         ux.tap('Cancel')
+    # Cancelling two consecutive confirmations from this origin opens a separate prompt.
+    labels = ux.resource_strings('values')
+    ux.expect(labels['download_block_title'])
+    ux.tap(labels['download_block_not_now'], wait_for=labels['download_block_title'], present=False)
     record('repeated image saves offer a copy in place, including after cancellation')
     long_press('Background destination')
     ux.tap('Share link')
@@ -236,20 +287,6 @@ def browser_checks():
     screenshot('share')
     back()
     record('share opens the Android chooser without sending a message')
-    long_press('Background destination')
-    ux.tap('Open in background')
-    tabs()
-    ux.tap('Tab actions')
-    ux.tap('Close other tabs')
-    ux.tap('Cancel')
-    ux.expect('Tabs (2)')
-    ux.tap('Tab actions')
-    ux.tap('Close other tabs')
-    ux.tap('Confirm')
-    ux.expect('Tabs (1)')
-    screenshot('tabs')
-    back()
-    record('bulk tab closure supports cancel and confirmation')
     ux.tap('Menu')
     screenshot('menu')
     back()
@@ -297,8 +334,12 @@ def library_checks():
     edit('Needle')
     back()
     ux.expect('Archive Needle')
-    ux.tap('Clear history')
-    ux.expect(ux._translations[0]['history_clear_confirm'])
+    # The header action and the search-field icon are both labelled "Clear".
+    labels = ux.resource_strings('values')
+    root, _ = ux.nodes()
+    ux.tap_node(next(n for n in root.iter('node') if ux.visible(n) and n.get('text') == labels['ui_clear']))
+    ux.expect(labels['history_clear'])
+    ux.expect(labels['history_clear_confirm'])
     ux.tap('Cancel')
     screenshot('history-search')
     record('history is grouped by date, searches old records, and confirms clear-all')
@@ -314,6 +355,8 @@ def library_checks():
 
 try:
     ux.adb('reverse', 'tcp:8875', 'tcp:8875')
+    if args.section in ('all', 'browser', 'find'):
+        find_checks()
     if args.section in ('all', 'browser'):
         browser_checks()
     if args.section in ('all', 'library'):

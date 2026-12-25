@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 import xml.etree.ElementTree as ET
@@ -23,8 +24,7 @@ args = parser.parse_args()
 assert args.serial.startswith('emulator-'), 'Fixture data is restricted to emulators'
 ux.ADB = ['adb', '-s', args.serial]
 assert ux.adb('shell', 'getprop', 'ro.kernel.qemu') == '1'
-print(ux.adb('root'), flush=True)
-ux.adb('wait-for-device')
+was_root = ux.adb('shell', 'id', '-u').strip() == '0'
 sdk = ux.adb('shell', 'getprop', 'ro.build.version.sdk')
 output = ROOT / 'results'
 output.mkdir(exist_ok=True)
@@ -33,6 +33,21 @@ prefs = data + '/shared_prefs/browser_settings.xml'
 base = 'http://127.0.0.1:8875/productivity-fixture.html'
 checks = []
 failure = None
+original = None
+owner = None
+original_bookmarks = original_icons = None
+apk_sha256 = None
+old_font = old_rotation = old_auto = None
+root_requested = False
+reverse_created = False
+touched = False
+fixture_paths = []
+
+
+def reserve_device_fixture(path):
+    snapshot = ux.snapshot_device_file(path, accessible_root='/sdcard/Download')
+    assert not snapshot.exists, 'Refusing to overwrite an existing fixture file: ' + path
+    return path
 
 
 def record(name):
@@ -41,10 +56,7 @@ def record(name):
 
 
 def screenshot(name):
-    _, raw = ux.nodes()
-    prefix = output / ('api' + sdk + '-home-shortcut-' + name)
-    prefix.with_suffix('.xml').write_text(raw, encoding="utf-8")
-    prefix.with_suffix('.png').write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))
+    ux.snapshot((output / ('api' + sdk + '-home-shortcut-' + name)).with_suffix(''))
 
 
 def back():
@@ -75,7 +87,7 @@ def edit(value, index, hide_keyboard=True):
     ux.adb('shell', 'input', 'tap', str((x1+x2)//2), str((y1+y2)//2))
     ux.adb('shell', 'input', 'keyevent', 'KEYCODE_MOVE_END')
     ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '/system/bin',
-           'com.mybrowser.validation.FastUiDump', 'selectAll')
+           'com.purebrowser.validation.FastUiDump', 'selectAll')
     ux.adb('shell', 'input', 'keyevent', 'KEYCODE_DEL')
     ux.adb('shell', 'input', 'text', value.replace(' ', '%s'))
     time.sleep(.3)
@@ -91,7 +103,8 @@ def records():
 
 
 def icon_files():
-    return set(ux.adb('shell', 'ls', data + '/files/homepage_icons').splitlines())
+    directory = data + '/files/homepage_icons'
+    return set(ux.adb('shell', 'sh', '-c', f'if [ -d {directory} ]; then ls {directory}; fi').splitlines())
 
 
 def push_preferences(raw):
@@ -124,23 +137,38 @@ def png_chunk(kind, payload):
     return struct.pack('!I', len(payload)) + kind + payload + struct.pack('!I', zlib.crc32(kind + payload))
 
 
-ux.adb('reverse', 'tcp:8875', 'tcp:8875')
-ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
-original = ux.adb('shell', 'cat', prefs).encode()
-owner = ux.adb('shell', 'stat', '-c', '%u:%g', prefs)
-original_bookmarks = bookmarks()
-original_icons = icon_files()
-apk_path = ux.adb('shell', 'pm', 'path', ux.PACKAGE).splitlines()[0].removeprefix('package:')
-apk_sha256 = ux.adb('shell', 'sha256sum', apk_path).split()[0]
-old_font = ux.adb('shell', 'settings', 'get', 'system', 'font_scale')
-old_rotation = ux.adb('shell', 'settings', 'get', 'system', 'user_rotation')
-old_auto = ux.adb('shell', 'settings', 'get', 'system', 'accelerometer_rotation')
+def restore_setting(name, value):
+    if value == 'null':
+        ux.adb('shell', 'settings', 'delete', 'system', name)
+    else:
+        ux.adb('shell', 'settings', 'put', 'system', name, value)
+
+
 fixture_records = [
     {'id': 'shortcut-fixture-one', 'title': 'Shortcut One', 'url': base, 'createdAt': 1000},
     {'id': 'shortcut-fixture-two', 'title': 'Shortcut Two', 'url': base + '?page=second', 'createdAt': 2000},
 ]
 try:
-    root = ET.fromstring(original)
+    if not was_root:
+        root_requested = True
+        print(ux.adb('root'), flush=True)
+        ux.adb('wait-for-device')
+    assert 'uid=0' in ux.adb('shell', 'id'), 'This stage requires adb root'
+    original = ux.snapshot_device_file(prefs, accessible_root=data)
+    owner = ux.adb('shell', 'stat', '-c', '%u:%g', data)
+    original_bookmarks = bookmarks()
+    original_icons = icon_files()
+    apk_path = ux.adb('shell', 'pm', 'path', ux.PACKAGE).splitlines()[0].removeprefix('package:')
+    apk_sha256 = ux.adb('shell', 'sha256sum', apk_path).split()[0]
+    old_font = ux.adb('shell', 'settings', 'get', 'system', 'font_scale')
+    old_rotation = ux.adb('shell', 'settings', 'get', 'system', 'user_rotation')
+    old_auto = ux.adb('shell', 'settings', 'get', 'system', 'accelerometer_rotation')
+    fixture_paths = [reserve_device_fixture('/sdcard/Download/' + name)
+                     for name in ('shortcut-editor-fixture.png', 'shortcut-editor-invalid.png')]
+    reverse_created = ux.acquire_reverse(8875)
+    touched = True
+    ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
+    root = ET.fromstring(original.data or b'<map/>')
     for name in ('homepage_shortcuts', 'homepage_mode', 'restore_last_session'):
         existing = root.find("*[@name='" + name + "']")
         if existing is not None:
@@ -154,10 +182,10 @@ try:
         image.write_bytes(b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('!IIBBBBB', 2400, 1600, 8, 2, 0, 0, 0)) +
             png_chunk(b'IDAT', zlib.compress(b''.join(b'\0' + bytes([24, 152, 112] if y < 800 else [245, 187, 48]) * 2400
                                                     for y in range(1600)))) + png_chunk(b'IEND', b''))
-        ux.adb('push', str(image), '/sdcard/Download/' + image.name)
+        ux.push_download_document(image, image.name)
         bad = Path(folder) / 'shortcut-editor-invalid.png'
         bad.write_bytes(b'This is not an image')
-        ux.adb('push', str(bad), '/sdcard/Download/' + bad.name)
+        ux.push_download_document(bad, bad.name)
 
     ux.adb('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0')
     ux.adb('shell', 'settings', 'put', 'system', 'user_rotation', '0')
@@ -256,21 +284,42 @@ try:
     record('confirmed removal deletes only the selected tile and preserves all bookmarks')
 except Exception as error:
     failure = repr(error)
-    screenshot('failure')
     raise
 finally:
-    ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
-    for name in icon_files() - original_icons:
-        ux.adb('shell', 'rm', '-f', data + '/files/homepage_icons/' + name)
-    push_preferences(original)
-    for value, name in ((old_font, 'font_scale'), (old_rotation, 'user_rotation'), (old_auto, 'accelerometer_rotation')):
-        if value == 'null':
-            ux.adb('shell', 'settings', 'delete', 'system', name)
-        else:
-            ux.adb('shell', 'settings', 'put', 'system', name, value)
-    for name in ('shortcut-editor-fixture.png', 'shortcut-editor-invalid.png'):
-        ux.adb('shell', 'rm', '-f', '/sdcard/Download/' + name)
+    primary = sys.exc_info()[0] is not None
+    steps = []
+    if primary and touched:
+        steps.append(('failure-screenshot', lambda: screenshot('failure')))
+    if touched:
+        steps.extend([
+            ('stop', lambda: ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)),
+            ('icons', lambda: [ux.adb('shell', 'rm', '-f', data + '/files/homepage_icons/' + name)
+                               for name in icon_files() - original_icons]),
+            ('preferences', lambda: ux.restore_device_file(
+                original, push_preferences, lambda: ux.adb('shell', 'rm', '-f', prefs))),
+        ])
+        for value, name in ((old_font, 'font_scale'), (old_rotation, 'user_rotation'),
+                            (old_auto, 'accelerometer_rotation')):
+            steps.append(('setting:' + name,
+                          lambda value=value, name=name: restore_setting(name, value)))
+        for path in fixture_paths:
+            steps.append(('fixture:' + path,
+                          lambda path=path: ux.adb('shell', 'rm', '-f', path)))
+    if reverse_created:
+        steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8875')))
+    if root_requested:
+        def restore_root():
+            subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=30)
+            subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=30)
+        steps.append(('adbd', restore_root))
+    cleanup_errors = ux.run_cleanup(steps)
+    passed = not primary and failure is None and not cleanup_errors
     (output / ('api' + sdk + '-home-shortcut.json')).write_text(json.dumps({
         'timestamp': datetime.now(timezone.utc).isoformat(), 'serial': args.serial, 'sdk': int(sdk),
-        'apk_sha256': apk_sha256, 'checks': checks, 'error': failure,
+        'apk_sha256': apk_sha256, 'checks': checks, 'error': failure, 'passed': passed,
+        'cleanupErrors': cleanup_errors,
     }, indent=2), encoding="utf-8")
+    if cleanup_errors:
+        print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
+    if cleanup_errors and not primary:
+        raise AssertionError('Resource cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))

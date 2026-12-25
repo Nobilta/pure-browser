@@ -8,15 +8,15 @@ destination="$1"
 # cygpath -m produces the one form both accept. POSIX hosts pass their paths through untouched.
 to_native_path() {
     if command -v cygpath >/dev/null 2>&1; then
-        cygpath -m "$1"
+        cygpath -m "$1" | tr -d '\r'
     else
         printf '%s' "$1"
     fi
 }
 export CARGO_TARGET_DIR="$(to_native_path "$rust_root/target/host-tests")"
 
-# System.loadLibrary("mybrowser_adblock") maps to libmybrowser_adblock.{dylib,so} on macOS and
-# Linux, but to mybrowser_adblock.dll on Windows, where cargo also drops the lib prefix.
+# System.loadLibrary("browser_native") maps to libbrowser_native.{dylib,so} on macOS and
+# Linux, but to browser_native.dll on Windows, where cargo also drops the lib prefix.
 case "$(uname -s)" in
     Darwin) extension=dylib; prefix=lib ;;
     Linux) extension=so; prefix=lib ;;
@@ -27,8 +27,7 @@ esac
 # --locked keeps the host-test dependency graph identical to the one recorded in Cargo.lock,
 # which the release path already enforces; without it a host test can resolve differently from
 # the library that actually ships.
-cargo build --locked --manifest-path "$(to_native_path "$rust_root/Cargo.toml")" -p adblock -p url_utils
+cargo build --locked --manifest-path "$(to_native_path "$rust_root/Cargo.toml")" -p browser_native
 
 mkdir -p "$destination"
-cp "$CARGO_TARGET_DIR/debug/${prefix}adblock.$extension" "$destination/${prefix}mybrowser_adblock.$extension"
-cp "$CARGO_TARGET_DIR/debug/${prefix}url_utils.$extension" "$destination/${prefix}mybrowser_url_utils.$extension"
+cp "$CARGO_TARGET_DIR/debug/${prefix}browser_native.$extension" "$destination/${prefix}browser_native.$extension"

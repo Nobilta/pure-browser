@@ -5,7 +5,6 @@ import importlib.util
 import json
 import re
 from pathlib import Path
-import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +13,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--serial", required=True)
-parser.add_argument("--package", default="com.mybrowser")
+parser.add_argument("--package", default="com.purebrowser")
 # Edge-gesture round trips alternate direction, so two cycles cover both directions once.
 # Pass a larger value for a stress run; the suite runner lowers this for the release matrix.
 parser.add_argument("--cycles", type=int, default=2)
@@ -32,7 +31,7 @@ result = {"serial": args.serial, "sdk": sdk, "case": case,
           "checks": [], "skipped": [], "error": None}
 original = {name: ux.adb("shell", "settings", "get", "system", name)
             for name in ("accelerometer_rotation", "user_rotation", "font_scale")}
-categories = ("通用", "外观", "隐私与数据", "内容与工具", "下载设置", "媒体播放", "关于与更新")
+categories = ("外观与操作", "搜索与语言", "隐私与数据", "备份与恢复", "广告过滤", "媒体播放", "下载设置", "关于与更新")
 
 
 def record(name):
@@ -41,10 +40,7 @@ def record(name):
 
 
 def screenshot(name):
-    _, raw = ux.nodes()
-    (output / (case + "-" + name + ".xml")).write_text(raw, encoding="utf-8")
-    data = subprocess.check_output(ux.ADB + ["exec-out", "screencap", "-p"], timeout=20)
-    (output / (case + "-" + name + ".png")).write_bytes(data)
+    ux.snapshot(output / (case + '-' + name))
 
 
 def back():
@@ -88,7 +84,7 @@ def browser_root():
     windows, _ = ux.window_nodes()
     assert not any(node.get("resource-id") in ("settings_root", "settings_detail")
                    for node in windows.iter("node")), "Retired settings content remains over the browser"
-    count = len(re.findall(r"Window #\d+ Window\{[^}\n]*" + re.escape(ux.PACKAGE) + r"/com\.mybrowser\.MainActivity",
+    count = len(re.findall(r"Window #\d+ Window\{[^}\n]*" + re.escape(ux.PACKAGE) + r"/com\.purebrowser\.MainActivity",
                            ux.adb("shell", "dumpsys", "window", "windows")))
     assert count == 1, "A retired dialog still owns browser input"
     activity = ux.adb("shell", "dumpsys", "activity", "activities")
@@ -145,10 +141,12 @@ try:
         settings_root()
     record("every portrait category returns to settings with system or toolbar Back")
 
-    category("通用")
+    category("搜索与语言")
     ux.tap("搜索引擎")
     toolbar_back()
-    ux.expect("启动时恢复上次网页")
+    ux.expect("搜索引擎")
+    back()
+    category("外观与操作")
     ux.tap("主页")
     back()
     ux.expect("启动时恢复上次网页")
@@ -156,20 +154,17 @@ try:
     settings_root()
     record("search and homepage pickers return to their browsing category")
 
-    category("外观")
+    category("外观与操作")
     ux.tap("应用主题")
     back()
     ux.expect("应用主题")
     back()
     settings_root()
-    category("内容与工具")
-    ux.tap("自定义广告过滤规则")
-    ux.expect("广告过滤设置")
-    back()
-    ux.expect("自定义广告过滤规则")
+    category("广告过滤")
+    ux.expect("自动更新规则")
     back()
     settings_root()
-    record("theme picker and filter management preserve their parent category")
+    record("theme picker returns to appearance and filter management returns to settings")
 
     category("媒体播放")
     ux.adb("shell", "input", "keyevent", "3")
@@ -179,7 +174,7 @@ try:
     settings_root()
     record("returning from the background preserves the category Back handler")
 
-    category("通用")
+    category("搜索与语言")
     ux.tap("搜索引擎")
     ux.adb("shell", "settings", "put", "system", "font_scale", "1.3")
     time.sleep(1.5)
@@ -187,7 +182,7 @@ try:
     # outlast the normal four-second control wait on a loaded emulator.
     ux.expect("Google", timeout=15)
     back()
-    ux.expect("启动时恢复上次网页")
+    ux.expect("搜索引擎")
     back()
     settings_root()
     screenshot("restored-root")
@@ -196,10 +191,10 @@ try:
     record("Activity recreation retains picker and category Back navigation")
 
     if result["navigationMode"] == "2":
-        category("通用")
+        category("搜索与语言")
         ux.tap("搜索引擎")
         gesture_back()
-        ux.expect("启动时恢复上次网页")
+        ux.expect("搜索引擎")
         gesture_back(right=True)
         settings_root()
         gesture_back()
@@ -236,7 +231,7 @@ try:
     category("下载设置")
     back()
     settings_root()
-    category("外观")
+    category("外观与操作")
     toolbar_back(detail=False)
     settings_root()
     record("landscape system and both toolbar Back buttons return to the root")

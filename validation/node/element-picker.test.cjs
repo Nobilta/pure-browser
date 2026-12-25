@@ -1,9 +1,10 @@
+const { readAsset } = require('./assets.cjs');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/element-picker.js'), 'utf8');
+const source = readAsset('element-picker.js');
 
 /**
  * A page just real enough to start the picker and deliver one touch.
@@ -21,7 +22,20 @@ function fixture() {
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 10, height: 10, right: 10, bottom: 10 }),
     matches: () => false, closest: () => null, parentElement: null, children: [],
     // Tracked by id so a test can read the overlay and the preview sheet the picker creates.
-    appendChild(child) { this.children.push(child); if (child.id) nodes[child.id] = child; return child; },
+    appendChild(child) {
+      child.parentNode?.removeChild(child);
+      this.children.push(child);
+      child.parentNode = this;
+      if (child.id) nodes[child.id] = child;
+      return child;
+    },
+    removeChild(child) {
+      this.children = this.children.filter(node => node !== child);
+      child.parentNode = null;
+      if (nodes[child.id] === child) delete nodes[child.id];
+      return child;
+    },
+    remove() { this.parentNode?.removeChild(this); },
   });
   const body = element('', 'BODY');
   const target = element('hero', 'SPAN');
@@ -207,6 +221,23 @@ test('a blank tap with nothing chosen selects nothing and reports nothing', () =
   assert.equal(posts.filter((payload) => payload.type === 'pick').length, 0);
 });
 
+test('preview scrolling only repaints and stopping removes all picker nodes', () => {
+  const { api, events, posts, nodes } = fixture();
+  api.start({});
+  const event = { cancelable: true, stopPropagation() {}, preventDefault() {},
+    touches: [{ clientX: 5, clientY: 5 }], changedTouches: [{ clientX: 5, clientY: 5 }] };
+  events.touchstart.forEach(handler => handler(event));
+  events.touchend.forEach(handler => handler(event));
+  assert.ok(nodes.__purePickerPreview.textContent.includes('display:none!important'));
+  const count = posts.length;
+  events.scroll.forEach(handler => handler());
+  events.resize.forEach(handler => handler());
+  assert.equal(posts.length, count, 'scroll/resize does not change the selected element');
+  assert.ok(nodes.__purePickerPreview.textContent.includes('display:none!important'));
+  api.stop();
+  assert.deepEqual(Object.keys(nodes), [], 'the preview stylesheet must leave with the picker');
+});
+
 test('inspection highlights the actual node without hiding any match and can inspect body', () => {
   const { api, events, target, body, nodes } = fixture();
   api.start({ inspect: true });
@@ -220,4 +251,5 @@ test('inspection highlights the actual node without hiding any match and can ins
   assert.equal(api.selectedNode(), body);
   api.stop();
   assert.equal(api.selectedNode(), null);
+  assert.deepEqual(Object.keys(nodes), [], 'picker nodes must leave the page on stop');
 });

@@ -1,4 +1,4 @@
-//! Reproducible host microbenchmark using the exact bundled subscription snapshots.
+//! Reproducible host microbenchmark using the fixed subscription fixtures.
 //! Run with `cargo run --release -p adblock --example benchmark -- 20`.
 use adblock::{engine::Engine, rule::ResourceType};
 use std::{hint::black_box, path::Path, time::Instant};
@@ -9,7 +9,40 @@ fn main() {
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(20)
         .clamp(1, 10_000);
-    let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/assets/filters");
+    let assets =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../validation/fixtures/filter-lists");
+    if std::env::args().nth(2).as_deref() == Some("stats") {
+        let lists: Vec<_> = [
+            "easylist.txt",
+            "easyprivacy.txt",
+            "easylist-china.txt",
+            "cjx-annoyance.txt",
+            "adguard-mobile-ads.txt",
+        ]
+        .map(|name| std::fs::read_to_string(assets.join(name)).expect("filter fixture"))
+        .into();
+        let expected: Vec<_> = lists
+            .iter()
+            .map(|list| adblock::engine::list_stats(list))
+            .collect();
+        let mut samples = Vec::with_capacity(rounds);
+        for _ in 0..rounds {
+            let started = Instant::now();
+            for (list, count) in lists.iter().zip(&expected) {
+                assert_eq!(
+                    black_box(adblock::engine::list_stats(black_box(list))),
+                    *count
+                );
+            }
+            samples.push(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "rounds={rounds} median_ms={:.3} counts={expected:?}",
+            samples[rounds / 2]
+        );
+        return;
+    }
     let started = Instant::now();
     let mut engine = Engine::new();
     for name in [
@@ -19,7 +52,7 @@ fn main() {
         "cjx-annoyance.txt",
         "adguard-mobile-ads.txt",
     ] {
-        engine.add_list(&std::fs::read_to_string(assets.join(name)).expect("bundled list"));
+        engine.add_list(&std::fs::read_to_string(assets.join(name)).expect("filter fixture"));
     }
     let load_ms = started.elapsed().as_secs_f64() * 1000.0;
     let long_url = format!(

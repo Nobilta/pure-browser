@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent
 APK_PATH = ROOT.parents[1] / 'app/build/outputs/apk/release/app-release.apk'
 EVENTS = defaultdict(lambda: deque(maxlen=600))
 LOCK = threading.Lock()
+RESIDENT_LOAD = threading.Condition(LOCK)
 FILTER_MODE = 'valid'
 
 def png_chunk(kind, payload):
@@ -37,6 +38,12 @@ class Handler(SimpleHTTPRequestHandler):
 
     def log_message(self, *args):
         pass
+
+    def end_headers(self):
+        # SimpleHTTPRequestHandler serves HTTP/1.0 and closes every exchange. Make
+        # that lifecycle explicit for pooled clients reached through adb reverse.
+        self.send_header('Connection', 'close')
+        super().end_headers()
 
     def do_POST(self):
         global FILTER_MODE
@@ -55,12 +62,46 @@ class Handler(SimpleHTTPRequestHandler):
         value = json.loads(self.rfile.read(length))
         value['receivedAt'] = time.time()
         case = parse_qs(parsed.query).get('case', ['default'])[0][:80]
-        with LOCK:
+        with RESIDENT_LOAD:
             EVENTS[case].append(value)
+            if value.get('name') == 'release-resident-load':
+                RESIDENT_LOAD.notify_all()
         self.send_response(204); self.end_headers()
 
     def do_GET(self):
         parsed = urlparse(self.path)
+        if parsed.path == '/__preview-start':
+            case = parse_qs(parsed.query).get('case', [''])[0]
+            with RESIDENT_LOAD:
+                started = any(event.get('name') == 'preview-start' for event in EVENTS.get(case, ()))
+            self.send_response(200)
+            self.send_header('Content-Length', '1')
+            self.end_headers()
+            self.wfile.write(b'1' if started else b'0')
+            return
+        if parsed.path == '/tab-preview-fixture.html' and parse_qs(parsed.query).get('page') == ['C']:
+            case = parse_qs(parsed.query).get('case', [''])[0]
+            with RESIDENT_LOAD:
+                EVENTS[case].append({'name': 'preview-start', 'receivedAt': time.time()})
+            time.sleep(4)
+        if parsed.path == '/__resident-asset':
+            query = parse_qs(parsed.query)
+            case, name = query['case'][0], query['name'][0]
+            with RESIDENT_LOAD:
+                EVENTS[case].append({'name': name + '-requested', 'receivedAt': time.time()})
+                released = RESIDENT_LOAD.wait_for(lambda: any(
+                    e.get('name') == 'release-resident-load' and e.get('tab') == name
+                    for e in EVENTS[case]), timeout=35)
+            if not released:
+                self.send_error(504)
+                return
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/png')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(IMAGE)))
+            self.end_headers()
+            self.wfile.write(IMAGE)
+            return
         if parsed.path.startswith('/cast-referer/'):
             case = parse_qs(parsed.query).get('case', ['default'])[0][:80]
             expected = 'http://127.0.0.1:8875/cast-referrer-fixture.html?case=' + case
@@ -128,6 +169,11 @@ class Handler(SimpleHTTPRequestHandler):
                 self.send_header('Content-Length', '0'); self.end_headers(); return
             name = parsed.path.rsplit('/', 1)[-1].removesuffix('.mp4')
             file = ROOT.parent / 'results' / (name + '.mp4') if name in ('large', 'boundary', 'over-limit') else ROOT / 'player-sample.mp4'
+            if not file.is_file():
+                hint = ('run validation/fixtures/create-large-media-fixtures.py first'
+                        if name in ('large', 'boundary', 'over-limit') else 'default media fixture is missing')
+                self.send_error(404, f'Missing media fixture {file.name}: {hint}')
+                return
             size = file.stat().st_size
             match = re.fullmatch(r'bytes=(\d+)-(\d*)', self.headers.get('Range', ''))
             start, end = (int(match[1]), min(int(match[2]) if match[2] else size - 1, size - 1)) if match else (0, size - 1)
@@ -248,12 +294,13 @@ class Handler(SimpleHTTPRequestHandler):
             start, end = (int(match[1]), min(int(match[2]) if match[2] else size - 1, size - 1)) if match else (0, size - 1)
             if start > end or start >= size:
                 self.send_response(416); self.end_headers(); return
+            filename = ('pure-resume-test' if slow else 'pure-range-test') + (('-' + run) if run else '') + '.bin'
             with LOCK:
                 EVENTS['download-requests'].append({'start': start, 'end': end, 'receivedAt': time.time(),
-                    'path': parsed.path, 'ifRange': self.headers.get('If-Range')})
+                    'path': parsed.path, 'query': parsed.query, 'filename': filename,
+                    'ifRange': self.headers.get('If-Range')})
             self.send_response(206 if match else 200)
             self.send_header('Content-Type', 'application/octet-stream')
-            filename = ('pure-resume-test' if slow else 'pure-range-test') + (('-' + run) if run else '') + '.bin'
             self.send_header('Content-Disposition', 'attachment; filename="' + filename + '"')
             self.send_header('Content-Length', str(end - start + 1))
             self.send_header('Accept-Ranges', 'bytes')
@@ -293,9 +340,26 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
             self.send_header('Content-Length', str(end-start+1))
             self.end_headers()
-            with file.open('rb') as stream:
-                stream.seek(start); self.wfile.write(stream.read(end-start+1))
+            slow = parse_qs(parsed.query).get('seekSlow') == ['1']
+            try:
+                with file.open('rb') as stream:
+                    stream.seek(start)
+                    left = end-start+1
+                    while left > 0:
+                        data = stream.read(min(left, 16384 if slow else left))
+                        if not data: break
+                        if slow: time.sleep(.5)
+                        self.wfile.write(data)
+                        self.wfile.flush()
+                        left -= len(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
             return
+        # Pull-to-refresh checks hold the main document response to exercise an in-flight load.
+        if parsed.path == '/pull-refresh-fixture.html':
+            delay = parse_qs(parsed.query).get('delay', ['0'])[0]
+            if delay.isdigit() and 0 < int(delay) <= 10:
+                time.sleep(int(delay))
         super().do_GET()
 
 if __name__ == '__main__':
@@ -306,14 +370,5 @@ if __name__ == '__main__':
     APK_PATH = parser.parse_args().apk.resolve()
     secondary = ThreadingHTTPServer(('127.0.0.1', 8876), Handler)
     threading.Thread(target=secondary.serve_forever, daemon=True).start()
-    cert = ROOT.parent / 'results/referrer-tls-cert.pem'
-    key = ROOT.parent / 'results/referrer-tls-key.pem'
-    if cert.exists() and key.exists():
-        import ssl
-        tls = ThreadingHTTPServer(('127.0.0.1', 8877), Handler)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(cert, key)
-        tls.socket = context.wrap_socket(tls.socket, server_side=True)
-        threading.Thread(target=tls.serve_forever, daemon=True).start()
     print('Fixtures available on loopback ports 8875 and 8876', flush=True)
     ThreadingHTTPServer(('127.0.0.1', 8875), Handler).serve_forever()

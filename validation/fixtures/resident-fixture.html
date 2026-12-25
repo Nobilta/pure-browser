@@ -21,5 +21,12 @@ article.innerHTML=Array.from({length:90},(_,i)=>'<p>Article paragraph '+i+' — 
 prepare.onclick=()=>{draft.value='Unsubmitted '+name;spa++;history.pushState({spa},'',location.pathname+location.search+'#step'+spa);report()};
 document.getElementById('scroll').onclick=()=>{scrollTo(0,1050);report()};play.onclick=()=>movie.play();
 function report(painted=false){const targets={};for(const id of ['popup','link','next','close'])targets[id]=document.getElementById(id).getBoundingClientRect().toJSON();fetch('/__state?case='+key,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name,token,started,visible:!document.hidden,painted:painted===true,draft:draft.value,spa,state:history.state,scroll:scrollY,paused:movie.paused,time:movie.currentTime,ready:document.readyState,url:location.href,viewportWidth:innerWidth,...targets})}).catch(()=>{})}
+if (params.has('hold')) {
+  const pending = new Image();
+  addEventListener('load', () => navigator.sendBeacon('/__state?case='+key,
+    JSON.stringify({name:name+'-loaded', token, ready:document.readyState, visible:!document.hidden})));
+  pending.src = '/__resident-asset?' + new URLSearchParams({case:key, name});
+  document.body.append(pending);
+}
 setInterval(report,650);document.addEventListener('visibilitychange',()=>{report();if(!document.hidden)requestAnimationFrame(()=>requestAnimationFrame(()=>report(true)))});movie.addEventListener('pause',report);report();requestAnimationFrame(()=>requestAnimationFrame(()=>report(true)));
 </script></html>

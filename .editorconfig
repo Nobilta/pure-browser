@@ -24,7 +24,7 @@ trim_trailing_whitespace = false
 end_of_line = crlf
 
 # Upstream blocking rules keep trailing spaces; their published hashes include them.
-[app/src/main/assets/filters/*.txt]
+[validation/fixtures/filter-lists/*.txt]
 trim_trailing_whitespace = false
 
 [*.{png,jpg,jpeg,mp4,apk,jar,jks,keystore}]

@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Verify media ownership disappears on close while the browser process stays alive."""
 import argparse
-import base64
 import importlib.util
 import json
 from pathlib import Path
@@ -66,7 +65,7 @@ def main():
         return ux.adb('shell', 'dumpsys', 'media_session')
 
     def has_session(text):
-        return re.search(r'(?m)^\s+PureBrowser\s+com\.mybrowser[/\s]', text) is not None
+        return re.search(r'(?m)^\s+PureBrowser\s+com\.purebrowser[/\s]', text) is not None
 
     def session_present():
         return wait(lambda: has_session(session_text()), message='Playing media has no Android session')
@@ -88,7 +87,7 @@ def main():
                 time.sleep(.3)
         wait(lambda: 'MediaPlaybackService' not in service_text(), message='Media foreground service survived close')
         notifications = active_notifications()
-        assert not re.search(r'\|com\.mybrowser\|2002\|', notifications), 'Active media notification survived close'
+        assert not re.search(r'\|com\.purebrowser\|2002\|', notifications), 'Active media notification survived close'
         assert ux.adb('shell', 'pidof', ux.PACKAGE) == process, 'The browser process restarted during the test'
         (args.output / (name + '-session.txt')).write_text(session_text(), encoding="utf-8")
         (args.output / (name + '-services.txt')).write_text(service_text(), encoding="utf-8")
@@ -129,7 +128,7 @@ def main():
 
     def pip_bounds():
         activity = ux.adb('shell', 'dumpsys', 'activity', 'activities')
-        bounds = re.search(r'Task\{[^\n]*com\.mybrowser[^\n]*mode=pinned[^\n]*\n\s*'
+        bounds = re.search(r'Task\{[^\n]*com\.purebrowser[^\n]*mode=pinned[^\n]*\n\s*'
                            r'mBounds=Rect\((-?\d+), (-?\d+) - (-?\d+), (-?\d+)\)', activity)
         return tuple(map(int, bounds.groups())) if bounds else None
 
@@ -138,7 +137,7 @@ def main():
         # Reveal, resolve and activate the separate System UI window's button in one
         # connection: rotated PiP accessibility bounds can still use landscape coordinates.
         receipt = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                         '/system/bin', 'com.mybrowser.validation.FastUiDump',
+                         '/system/bin', 'com.purebrowser.validation.FastUiDump',
                          'clickWindowResource', 'com.android.systemui:id/dismiss',
                          str((left + right) // 2), str((top + bottom) // 2))
         assert 'Clicked window resource: com.android.systemui:id/dismiss' in receipt
@@ -150,7 +149,7 @@ def main():
             ux.adb('reverse', 'tcp:' + port, 'tcp:' + port)
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         ux.launch(BASE + 'browser-ux.html?case=media-start')
-        setting('Allow background media', True)
+        setting(ux._translations[0]['background_playback'], True)
         process = ux.adb('shell', 'pidof', ux.PACKAGE)
         result['pid'] = process
 
@@ -225,8 +224,7 @@ def main():
             # Reused test devices may contain several tabs with this fixture's title.
             # Filter by this run's URL before closing the playing tab.
             ux.tap(ux._translations[0]['tabs_search'])
-            ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-                   'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(key.encode()).decode())
+            ux.set_text(key)
             ux.adb('shell', 'input', 'keyevent', '4')
             root, _ = ux.nodes()
             assert any(n.get('class') == 'android.widget.EditText' and n.get('text') == key

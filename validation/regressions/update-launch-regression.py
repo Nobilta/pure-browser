@@ -12,6 +12,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,7 +20,7 @@ spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 
-PACKAGE = 'com.mybrowser'
+PACKAGE = 'com.purebrowser'
 PREFS = '/data/data/%s/shared_prefs/app_updates.xml' % PACKAGE
 
 
@@ -35,6 +36,7 @@ def main():
     ux.PACKAGE = PACKAGE
     args.output.mkdir(parents=True, exist_ok=True)
     checks = []
+    result = {'checks': checks, 'passed': False}
 
     def shell(*command, tolerate_failure=False):
         try:
@@ -63,9 +65,12 @@ def main():
     def process_id():
         return shell('pidof', PACKAGE, tolerate_failure=True).strip()
 
-    def write_prefs(text, name):
+    def write_prefs(data, name):
         local = args.output / name
-        local.write_text(text, encoding="utf-8")
+        if isinstance(data, bytes):
+            local.write_bytes(data)
+        else:
+            local.write_text(data, encoding="utf-8")
         ux.adb('push', str(local), '/data/local/tmp/' + name)
         owner = shell('stat', '-c', '%u:%g', '/data/data/' + PACKAGE).strip()
         shell('cp', '/data/local/tmp/' + name, PREFS)
@@ -86,16 +91,22 @@ def main():
 
     original_night = shell('cmd', 'uimode', 'night').split(':')[-1].strip() or 'auto'
     original_prefs = None
-    rooted = False
+    was_root = 'uid=0' in shell('id', tolerate_failure=True)
+    rooted = was_root
+    root_requested = False
+    night_changed = False
+    touched = False
     try:
-        subprocess.run(ux.ADB + ['root'], text=True, encoding="utf-8", stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=60)
-        subprocess.run(ux.ADB + ['wait-for-device'], timeout=60)
-        rooted = 'uid=0' in shell('id')
+        if not was_root:
+            root_requested = True
+            subprocess.run(ux.ADB + ['root'], text=True, encoding="utf-8", stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=60)
+            subprocess.run(ux.ADB + ['wait-for-device'], timeout=60)
+            rooted = 'uid=0' in shell('id')
         assert rooted, 'This stage needs a rooted AVD (adb root); use the dedicated emulator image'
-        if shell('ls', PREFS, tolerate_failure=True).strip() == PREFS:
-            original_prefs = shell('cat', PREFS)
+        original_prefs = ux.snapshot_device_file(PREFS, accessible_root='/data/data/' + PACKAGE)
 
+        touched = True
         shell('am', 'force-stop', PACKAGE)
         write_prefs("<?xml version='1.0' encoding='utf-8'?><map />", 'app_updates.xml')
 
@@ -110,6 +121,7 @@ def main():
         # cancelled or dropped with it.
         shell('logcat', '-c', tolerate_failure=True)
         night = 'no' if original_night == 'yes' else 'yes'
+        night_changed = True
         shell('cmd', 'uimode', 'night', night)
         deadline = time.monotonic() + 25
         creates = destroys = 0
@@ -122,6 +134,7 @@ def main():
         pid_after = process_id()
         (args.output / 'after.xml').write_text(ux.nodes()[1], encoding="utf-8")
         shell('cmd', 'uimode', 'night', original_night)
+        night_changed = False
 
         assert creates and destroys, \
             'No Activity rebuild was observed in the logs: the check did not exercise the path'
@@ -130,6 +143,7 @@ def main():
         assert survived, 'The update offer disappeared after the configuration rebuild'
         record('the offer survives a configuration rebuild in the same process')
         ux.tap('Close')
+        night_changed = True
         shell('cmd', 'uimode', 'night', night)
         time.sleep(2)
         assert not prompt_present(), 'An answered offer was shown again after Activity recreation'
@@ -140,20 +154,36 @@ def main():
         assert process_id() == pid_before, 'Reopening replaced the process; session reset was not exercised'
         assert wait_for_prompt(60), 'Reopening the browser did not check and offer the release again'
         record('a new window checks again in the same process')
-        (args.output / 'result.json').write_text(json.dumps({
-            'checks': checks, 'passed': True, 'promptBefore': True, 'promptAfter': survived,
-            'pidBefore': pid_before, 'pidAfter': pid_after, 'sameProcess': pid_before == pid_after,
-        }, indent=2), encoding="utf-8")
+        result.update(passed=True, promptBefore=True, promptAfter=survived,
+                      pidBefore=pid_before, pidAfter=pid_after, sameProcess=pid_before == pid_after)
+    except Exception as error:
+        result['error'] = repr(error)
+        raise
     finally:
-        shell('am', 'force-stop', PACKAGE, tolerate_failure=True)
-        if rooted:
-            shell('cmd', 'uimode', 'night', original_night, tolerate_failure=True)
-            if original_prefs is not None:
-                write_prefs(original_prefs, 'app_updates-original.xml')
-            else:
-                shell('rm', '-f', PREFS, tolerate_failure=True)
-        (args.output / 'last-screen.png').write_bytes(
-            subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p'], timeout=20))
+        primary = sys.exc_info()[0] is not None
+        steps = [('screenshot', lambda: (args.output / 'last-screen.png').write_bytes(
+            subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p'], timeout=20)))]
+        if touched:
+            steps.append(('stop', lambda: shell('am', 'force-stop', PACKAGE)))
+        if night_changed:
+            steps.append(('night-mode', lambda: shell('cmd', 'uimode', 'night', original_night)))
+        if touched:
+            steps.append(('preferences', lambda: ux.restore_device_file(
+                original_prefs, lambda data: write_prefs(data, 'app_updates-original.xml'),
+                lambda: shell('rm', '-f', PREFS))))
+        if root_requested:
+            def restore_root():
+                subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=60)
+                subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=60)
+            steps.append(('adbd', restore_root))
+        cleanup_errors = ux.run_cleanup(steps)
+        result['cleanupErrors'] = cleanup_errors
+        if cleanup_errors:
+            result['passed'] = False
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
+        (args.output / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        if cleanup_errors and not primary:
+            raise AssertionError('Resource cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
 
 
 if __name__ == '__main__':

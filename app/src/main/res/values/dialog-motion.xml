@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- WindowManager retains the closing surface after Compose disposes the dialog. -->
+    <style name="BrowserDialogAnimation">
+        <item name="android:windowEnterAnimation">@anim/browser_dialog_enter</item>
+        <item name="android:windowExitAnimation">@anim/browser_dialog_exit</item>
+    </style>
+</resources>

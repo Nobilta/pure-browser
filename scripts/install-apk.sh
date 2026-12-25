@@ -11,10 +11,10 @@ if [[ $# -gt 1 ]]; then
     echo "只接受一个 APK 路径；用 ANDROID_SERIAL 指定设备。" >&2
     exit 2
 fi
-release_version="$(awk -F '\"' '/^[[:space:]]*versionName[[:space:]]*=/ { print $2; exit }' "$PROJECT_DIR/app/build.gradle.kts")"
+release_version="$(awk -F '\"' '/^[[:space:]]*val newVersionName[[:space:]]*=/ { print $2; exit }' "$PROJECT_DIR/app/build.gradle.kts")"
 APK="${1:-$PROJECT_DIR/PureBrowser-v${release_version}-release.apk}"
-PACKAGE="${PACKAGE:-com.mybrowser}"
-ACTIVITY="${ACTIVITY:-$PACKAGE/com.mybrowser.MainActivity}"
+PACKAGE="${PACKAGE:-com.purebrowser}"
+ACTIVITY="${ACTIVITY:-$PACKAGE/com.purebrowser.MainActivity}"
 
 if [[ ! -f "$APK" ]]; then
     echo "找不到 APK：$APK" >&2

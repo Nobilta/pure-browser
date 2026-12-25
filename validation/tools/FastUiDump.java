@@ -1,4 +1,4 @@
-package com.mybrowser.validation;
+package com.purebrowser.validation;
 
 import android.app.UiAutomation;
 import android.accessibilityservice.AccessibilityServiceInfo;
@@ -155,7 +155,19 @@ public final class FastUiDump {
                     root = playerRoot(activeRoot(automation), 0);
                 }
             }
-            if (args.length == 4 && args[0].equals("clickWindowResource")) {
+            if (args.length == 4 && args[0].equals("tapAndAwaitLabel")) {
+                // Clipboard feedback can give System UI the active window. Observe the
+                // button in its original dialog throughout the short-lived label change.
+                JSONArray labels = new JSONArray(new String(Base64.getDecoder().decode(args[1]), StandardCharsets.UTF_8));
+                tap(automation, Float.parseFloat(args[2]), Float.parseFloat(args[3]));
+                long deadline = SystemClock.uptimeMillis() + 3000;
+                while (findVisible(root, labels, 0, true) == null) {
+                    if (SystemClock.uptimeMillis() >= deadline)
+                        throw new IllegalStateException("Feedback label missing after tap: " + labels);
+                    SystemClock.sleep(50);
+                }
+                System.out.println("Feedback visible");
+            } else if (args.length == 4 && args[0].equals("clickWindowResource")) {
                 tap(automation, Float.parseFloat(args[2]), Float.parseFloat(args[3]));
                 AccessibilityNodeInfo target = null;
                 JSONArray labels = new JSONArray().put(args[1]);
@@ -172,18 +184,21 @@ public final class FastUiDump {
                 if (!target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
                     throw new IllegalStateException("Window button action rejected: " + args[1]);
                 System.out.println("Clicked window resource: " + args[1]);
-            } else if (args.length == 3 && args[0].equals("tapInRow")) {
+            } else if (args.length == 3 && (args[0].equals("tapInRow") || args[0].equals("visibleInRow"))) {
                 JSONArray labels = new JSONArray(new String(Base64.getDecoder().decode(args[2]), StandardCharsets.UTF_8));
                 AccessibilityNodeInfo row = findRow(root, args[1], 0);
-                AccessibilityNodeInfo target = row == null ? null : findVisible(row, labels, 0, false);
+                AccessibilityNodeInfo target = findRowAction(row, labels);
                 if (target == null) throw new IllegalStateException("No matching row action");
                 // A sheet can move while its accessibility bounds are being updated.
                 // Invoke the identified button, so a stale position cannot hit another row.
-                while (!target.isClickable() && !target.equals(row)) target = target.getParent();
-                if (target.equals(row) || !target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+                while (target != null && !target.isClickable()) target = target.getParent();
+                if (target == null || target.equals(row) || !target.isEnabled())
+                    throw new IllegalStateException("Row action is not available");
+                if (args[0].equals("visibleInRow")) System.out.println("Row action visible");
+                else if (!target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
                     throw new IllegalStateException("Row button action rejected");
-                System.out.println("Tapped row action");
-            } else if (args.length == 2 && args[0].equals("setText")) {
+                else System.out.println("Tapped row action");
+            } else if (args.length == 2 && (args[0].equals("setText") || args[0].equals("pasteTextFile"))) {
                 AccessibilityNodeInfo input = focusedEditable(root, 0);
                 if (input == null || !input.isEditable()) {
                     // A non-focusable suggestions Popup may be the active accessibility
@@ -196,10 +211,39 @@ public final class FastUiDump {
                 }
                 if (input == null || !input.isEditable()) throw new IllegalStateException("No focused text input");
                 Bundle values = new Bundle();
-                values.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
-                        new String(Base64.getDecoder().decode(args[1]), StandardCharsets.UTF_8));
-                if (!input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, values))
-                    throw new IllegalStateException("Text input rejected");
+                byte[] text = !args[0].equals("setText")
+                        ? java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(args[1]))
+                        : Base64.getDecoder().decode(args[1]);
+                String content = new String(text, StandardCharsets.UTF_8);
+                if (args[0].equals("pasteTextFile")) {
+                    // Large ACTION_SET_TEXT arguments exceed Binder's one-way buffer.
+                    // Paste bounded clipboard chunks through the focused real editor.
+                    Looper.prepare();
+                    Class<?> activityThread = Class.forName("android.app.ActivityThread");
+                    Object current = activityThread.getMethod("systemMain").invoke(null);
+                    android.content.Context context = (android.content.Context)
+                            activityThread.getMethod("getSystemContext").invoke(current);
+                    context = context.createPackageContext("com.android.shell", 0);
+                    android.content.ClipboardManager clipboard = context.getSystemService(android.content.ClipboardManager.class);
+                    android.content.ClipData previous = clipboard.getPrimaryClip();
+                    try {
+                        for (int start = 0; start < content.length(); start += 80000) {
+                            String chunk = content.substring(start, Math.min(start + 80000, content.length()));
+                            clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Pure UI fixture", chunk));
+                            if (!input.performAction(AccessibilityNodeInfo.ACTION_PASTE))
+                                throw new IllegalStateException("Text paste rejected at " + start);
+                            SystemClock.sleep(300);
+                            System.out.println("Pasted text: start=" + start + ", added=" + chunk.length());
+                        }
+                    } finally {
+                        if (previous == null) clipboard.clearPrimaryClip();
+                        else clipboard.setPrimaryClip(previous);
+                    }
+                } else {
+                    values.putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, content);
+                    if (!input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, values))
+                        throw new IllegalStateException("Text input rejected");
+                }
                 System.out.println("Text entered");
             } else if ((args.length == 2 && (args[0].equals("tap") || args[0].equals("visible")))
                     || (args.length == 4 && args[0].equals("playerTap"))) {
@@ -332,16 +376,48 @@ public final class FastUiDump {
         return node.isVisibleToUser() && node.isCheckable() && hasSuffix(node, suffix, 0) ? node : null;
     }
 
+    private static AccessibilityNodeInfo findRowAction(AccessibilityNodeInfo row, JSONArray labels) {
+        if (row == null) return null;
+        AccessibilityNodeInfo parent = row.getParent();
+        if (parent == null) return null;
+        // Play and Download are siblings of the radio row. The next radio starts another candidate.
+        boolean inRow = false;
+        for (int i = 0; i < parent.getChildCount(); i++) {
+            AccessibilityNodeInfo sibling = parent.getChild(i);
+            if (sibling == null) continue;
+            if (sibling.equals(row)) inRow = true;
+            else if (inRow && sibling.isCheckable()) break;
+            if (inRow) {
+                AccessibilityNodeInfo target = findVisible(sibling, labels, 0, false);
+                if (target != null) return target;
+            }
+        }
+        return null;
+    }
+
+    private static CharSequence clickLabel(AccessibilityNodeInfo node) {
+        if (node.isClickable()) {
+            for (AccessibilityNodeInfo.AccessibilityAction action : node.getActionList()) {
+                if (action.getId() == AccessibilityNodeInfo.ACTION_CLICK && action.getLabel() != null)
+                    return action.getLabel();
+            }
+        }
+        return "";
+    }
+
     private static AccessibilityNodeInfo findVisible(AccessibilityNodeInfo node, JSONArray labels, int depth, boolean nativeOnly) {
         if (depth > 50 || (nativeOnly && "android.webkit.WebView".contentEquals(node.getClassName()))) return null;
         // Paused video emits no changing accessibility events. Re-reading only the
         // window root can retain the Compose subtree from before controls appeared.
         if (nativeOnly && !node.refresh()) return null;
         if (node.isVisibleToUser()) {
+            CharSequence click = clickLabel(node);
             for (int i = 0; i < labels.length(); i++) {
                 String label = labels.optString(i);
                 if (label.contentEquals(node.getText() == null ? "" : node.getText())
                         || label.contentEquals(node.getContentDescription() == null ? "" : node.getContentDescription())
+                        || label.contentEquals(click)
+                        || label.contentEquals(node.getError() == null ? "" : node.getError())
                         || label.equals(node.getViewIdResourceName())) {
                     Rect bounds = new Rect();
                     node.getBoundsInScreen(bounds);
@@ -403,7 +479,9 @@ public final class FastUiDump {
         if (depth > 50 || ++count > 4000) return;
         xml.startTag("", "node");
         attribute(xml, "text", node.getText());
+        if (node.getError() != null) attribute(xml, "error", node.getError());
         attribute(xml, "content-desc", node.getContentDescription());
+        if (node.isClickable()) attribute(xml, "click-label", clickLabel(node));
         attribute(xml, "resource-id", node.getViewIdResourceName());
         attribute(xml, "class", node.getClassName());
         attribute(xml, "package", node.getPackageName());

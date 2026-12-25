@@ -8,7 +8,7 @@ ux=importlib.util.module_from_spec(spec);spec.loader.exec_module(ux)
 
 def main():
     p=argparse.ArgumentParser(description=__doc__);p.add_argument('--serial',required=True)
-    p.add_argument('--package',default='com.mybrowser.debug');p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--package',default='com.purebrowser.debug');p.add_argument('--output',type=Path,required=True)
     a=p.parse_args();assert a.serial.startswith('emulator-')
     ux.ADB=['adb','-s',a.serial];ux.PACKAGE=a.package;a.output.mkdir(parents=True,exist_ok=True)
     key='capture-'+str(time.time_ns());base='http://127.0.0.1:8875/'
@@ -43,6 +43,9 @@ def main():
         raise AssertionError('No uploaded '+kind)
     try:
         ux.adb('shell','am','force-stop',a.package)
+        # Show the form result below the camera buttons and start the rotation test in portrait.
+        ux.adb('shell','settings','put','system','accelerometer_rotation','0')
+        ux.adb('shell','settings','put','system','user_rotation','0')
         ux.adb('shell','pm','revoke',a.package,'android.permission.CAMERA')
         ux.adb('shell','pm','clear-permission-flags',a.package,'android.permission.CAMERA','user-set','user-fixed')
         allow_id='permission_allow_foreground_only_button'
@@ -60,11 +63,9 @@ def main():
         video=wait('video');assert video['type']=='video/mp4' and video['bytes']==video['size'] and video['size']>1024
         assert bytes(video['head'][4:8])==b'ftyp';record('Recorded MP4 is returned and readable by the webpage')
         count=len(events());web_tap('Capture photo');ux.expect('Shutter')
-        ux.adb('shell','settings','put','system','accelerometer_rotation','0')
         ux.adb('shell','settings','put','system','user_rotation','1');time.sleep(1);back();ux.expect('Capture photo')
         assert len(events())==count;record('Rotation while the camera owns the result can be cancelled without a stale upload')
-        ux.adb('shell','settings','put','system','user_rotation',rotation)
-        ux.adb('shell','settings','put','system','accelerometer_rotation',auto);time.sleep(.7)
+        ux.adb('shell','settings','put','system','user_rotation','0');time.sleep(.7)
         web_tap('Capture photo');ux.expect('Shutter')
         ux.launch(base+'capture-fixture.html?case='+key+'&replacement=1');ux.expect('No file selected')
         assert len(events())==count;record('Navigating while capture is pending cancels the old document callback')

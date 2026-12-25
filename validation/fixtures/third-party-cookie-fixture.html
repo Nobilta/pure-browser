@@ -1,0 +1,17 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Third-party cookie fixture</title><style>body{font:18px system-ui}button{padding:16px;margin:12px}iframe{width:95%;height:200px}</style>
+<button id="seed">Set first-party cookie</button><button id="read">Read embedded cookie</button><p id="result"></p>
+<script>
+const child=new URLSearchParams(location.search).has('child');
+const result=document.getElementById('result');
+function cookie(){return document.cookie.includes('pure_third_party=present')?'present':'empty'}
+document.getElementById('seed').onclick=()=>{document.cookie='pure_third_party=present; Path=/; SameSite=None; Secure';result.textContent='First-party cookie: '+cookie()};
+if(child){
+ document.getElementById('read').hidden=true;
+ addEventListener('message',e=>{if(e.source===parent&&e.data==='read')parent.postMessage(cookie(),'http://127.0.0.1:8875')});
+}else{
+ const frame=document.createElement('iframe');frame.src='http://localhost:8875/third-party-cookie-fixture.html?child';document.body.append(frame);
+ document.getElementById('read').onclick=()=>frame.contentWindow.postMessage('read','http://localhost:8875');
+ addEventListener('message',e=>{if(e.source===frame.contentWindow&&e.origin==='http://localhost:8875')result.textContent='Embedded cookie: '+e.data});
+}
+</script>

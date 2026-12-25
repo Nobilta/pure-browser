@@ -1,9 +1,10 @@
+const { readAsset } = require('./assets.cjs');
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-const source = fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/blob-download.js'), 'utf8');
+const source = readAsset('blob-download.js');
 
 const CHUNK = 1 << 20;
 /** Lets the script's own promise chain (slice -> arrayBuffer -> postMessage) run to completion. */
@@ -74,7 +75,7 @@ function drain(posts) {
 
 function produce(f, body, name = 'report.bin') {
   const url = f.context.URL.createObjectURL(new f.Blob([body]));
-  f.document.click({ href: url, getAttribute: () => name });
+  f.document.click({ href: url, hasAttribute: () => true, getAttribute: () => name });
   return url;
 }
 
@@ -239,7 +240,7 @@ test('the tracked Blob map is bounded', () => {
 test('a navigation without the download attribute is not remembered', () => {
   const f = fixture();
   const url = f.context.URL.createObjectURL(new f.Blob(['x']));
-  f.document.click({ href: url, getAttribute: () => null, closest: () => null });
+  f.document.click({ href: url, hasAttribute: () => true, getAttribute: () => null, closest: () => null });
   f.send({ type: 'inspect', url, probe: 3 });
   assert.equal(drain(f.posts)[0].name, '');
 });
@@ -256,4 +257,156 @@ test('the page script installs itself once', () => {
   const before = f.context.URL.createObjectURL;
   vm.runInContext(source, f.context);
   assert.equal(f.context.URL.createObjectURL, before);
+});
+
+
+test('a detached programmatic anchor preserves its filename without attaching it', () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html><body></body>', { url: 'https://example.com', runScripts: 'outside-only' });
+  try {
+    const win = dom.window, posts = [];
+    win.URL.createObjectURL = () => 'blob:https://example.com/detached';
+    win.mybrowserPageFile = { postMessage: raw => posts.push(JSON.parse(raw)) };
+    win.eval(source);
+    const anchor = win.document.createElement('a');
+    anchor.href = win.URL.createObjectURL(new win.Blob(['hello']));
+    anchor.download = '离线报告.txt';
+    let clicks = 0;
+    anchor.addEventListener('click', event => { clicks++; event.preventDefault(); });
+    assert.equal(anchor.click(), undefined);
+    assert.equal(clicks, 1);
+    assert.equal(anchor.isConnected, false);
+    win.__purePageFileDownload.inspect(anchor.href, 7);
+    assert.deepEqual(posts.at(-1), { type: 'info', probe: 7, size: 5, name: '离线报告.txt' });
+  } finally { dom.window.close(); }
+});
+
+
+test('filename observation cannot stop a native click when page DOM access throws', () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html>', { url: 'https://example.com', runScripts: 'outside-only' });
+  try {
+    const win = dom.window, anchor = win.document.createElement('a');
+    anchor.href = 'blob:https://example.com/page-file';
+    anchor.download = 'report.txt';
+    anchor.getAttribute = () => { throw new Error('page attribute hook'); };
+    let clicks = 0;
+    anchor.addEventListener('click', event => { clicks++; event.preventDefault(); });
+    anchor.click();
+    assert.equal(clicks, 1, 'the native click does not read the page replacement');
+    win.eval(source);
+    assert.doesNotThrow(() => anchor.click());
+    assert.equal(clicks, 2, 'metadata failure must not suppress the page event');
+  } finally { dom.window.close(); }
+});
+
+test('the click wrapper preserves errors raised by the original click', () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html>', { runScripts: 'outside-only' });
+  try {
+    const win = dom.window, failure = new Error('original click failure');
+    let calls = 0;
+    win.HTMLAnchorElement.prototype.click = function () { calls++; throw failure; };
+    win.eval(source);
+    assert.throws(() => win.document.createElement('a').click(), error => error === failure);
+    assert.equal(calls, 1);
+  } finally { dom.window.close(); }
+});
+
+test('a same-origin iframe Blob passed to the parent URL.createObjectURL is still tracked', () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html><body><iframe id="child"></iframe></body>', {
+    url: 'https://example.com',
+    runScripts: 'outside-only',
+  });
+  try {
+    const win = dom.window, posts = [];
+    const childWin = win.document.getElementById('child').contentWindow;
+    win.URL.createObjectURL = () => 'blob:https://example.com/cross-realm';
+    win.mybrowserPageFile = { postMessage: raw => posts.push(JSON.parse(raw)) };
+    win.eval(source);
+    const foreignBlob = new childWin.Blob(['cross-realm-bytes']);
+    assert.equal(foreignBlob instanceof win.Blob, false);
+    const url = win.URL.createObjectURL(foreignBlob);
+    const anchor = win.document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'from-iframe.bin';
+    anchor.addEventListener('click', event => event.preventDefault());
+    anchor.click();
+    win.__purePageFileDownload.inspect(url, 9);
+    assert.deepEqual(posts.at(-1), { type: 'info', probe: 9, size: 17, name: 'from-iframe.bin' });
+  } finally { dom.window.close(); }
+});
+
+test('a same-origin iframe calling its own createObjectURL and anchor click streams through top frame', async () => {
+  const { JSDOM } = require('jsdom');
+  const dom = new JSDOM('<!doctype html><iframe id="child"></iframe>', {
+    url: 'https://example.com/',
+    runScripts: 'outside-only',
+  });
+  try {
+    const win = dom.window, posts = [];
+    const childWin = win.document.getElementById('child').contentWindow;
+    win.URL.createObjectURL = () => 'blob:https://example.com/top-unused';
+    childWin.URL.createObjectURL = () => 'blob:https://example.com/child-own-url';
+    win.mybrowserPageFile = { postMessage: raw => posts.push(typeof raw === 'string' ? JSON.parse(raw) : raw) };
+    childWin.mybrowserPageFile = { postMessage: () => { throw new Error('subframe must not require direct native bridge'); } };
+    win.eval(source);
+    childWin.eval(source);
+
+    const rawBytes = Buffer.from('iframe-self-bytes', 'utf8');
+    const payload = new childWin.Blob([rawBytes]);
+    const origSlice = payload.slice.bind(payload);
+    payload.slice = (start, end) => {
+      const part = origSlice(start, end);
+      part.arrayBuffer = async () => rawBytes.subarray(start, end).buffer.slice(
+        rawBytes.byteOffset + start,
+        rawBytes.byteOffset + Math.min(end, rawBytes.length),
+      );
+      return part;
+    };
+    const url = childWin.URL.createObjectURL(payload);
+    const anchor = childWin.document.createElement('a');
+    anchor.href = url;
+    anchor.download = 'child-own.bin';
+    anchor.addEventListener('click', event => event.preventDefault());
+    anchor.click();
+
+    // Main frame inspects and transfers the Blob registered by the same-origin subframe.
+    assert.equal(win.__purePageFileDownload.inspect(url, 11), true);
+    assert.deepEqual(posts.at(-1), { type: 'info', probe: 11, size: 17, name: 'child-own.bin' });
+
+    assert.equal(win.__purePageFileDownload.start(url, 7), true);
+    assert.deepEqual(posts.at(-1), { type: 'begin', transfer: 7, size: 17, name: 'child-own.bin' });
+    win.__purePageFileDownload.advance(7, 0);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const buf = posts.find(p => p instanceof ArrayBuffer || ArrayBuffer.isView(p));
+    assert.ok(buf, 'Expected ArrayBuffer chunk posted from main frame');
+    assert.equal(Buffer.from(buf).toString('utf8'), 'iframe-self-bytes');
+    win.__purePageFileDownload.advance(7, 17);
+    assert.deepEqual(posts.at(-1), { type: 'end', transfer: 7, size: 17 });
+  } finally { dom.window.close(); }
+});
+
+test('a cross-origin subframe whose top access throws stays isolated without crashing', () => {
+  const vm = require('node:vm');
+  class FakeBlob {
+    constructor(size) { this.size = size; }
+    slice() { return this; }
+    get [Symbol.toStringTag]() { return 'Blob'; }
+  }
+  const fakeWin = {
+    document: { readyState: 'complete', addEventListener() {} },
+    Blob: FakeBlob,
+    URL: { createObjectURL: () => 'blob:https://child.example/local' },
+    HTMLAnchorElement: { prototype: { click() {} } },
+  };
+  Object.defineProperty(fakeWin, 'top', {
+    get() { throw new Error('SecurityError'); },
+  });
+  fakeWin.window = fakeWin;
+  vm.runInNewContext(source, fakeWin);
+  const url = fakeWin.URL.createObjectURL(new FakeBlob(10));
+  assert.equal(url, 'blob:https://child.example/local');
+  assert.equal(fakeWin.__purePageFileDownload.state().tracked, 1);
 });

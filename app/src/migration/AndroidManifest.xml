@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <permission android:name="${migrationPermission}" android:protectionLevel="signature" />
+    <uses-permission android:name="${migrationPermission}" />
+
+    <application>
+        <activity android:name=".migration.PackageMigrationActivity"
+            android:permission="${migrationPermission}" android:exported="true" />
+        <activity-alias android:name=".migration.BridgeLauncher"
+            android:targetActivity=".migration.PackageMigrationActivity"
+            android:enabled="${migrationBridge}" android:permission="" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity-alias>
+        <provider android:name=".migration.PackageMigrationProvider"
+            android:authorities="${applicationId}.migration"
+            android:enabled="${migrationBridge}"
+            android:exported="true"
+            android:permission="${migrationPermission}" />
+    </application>
+</manifest>

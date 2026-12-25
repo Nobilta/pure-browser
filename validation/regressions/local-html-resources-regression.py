@@ -17,7 +17,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 p = argparse.ArgumentParser(description=__doc__)
 p.add_argument('--serial', required=True)
-p.add_argument('--package', default='com.mybrowser.debug')
+p.add_argument('--package', default='com.purebrowser.debug')
 p.add_argument('--debug-webview', action='store_true')
 p.add_argument('--output', type=Path, required=True)
 a = p.parse_args()
@@ -57,8 +57,39 @@ port = server.server_port
 threading.Thread(target=server.serve_forever, daemon=True).start()
 
 
-def expect_page(text):
+def expect_page(text, scroll=False):
     if not a.debug_webview:
+        if scroll:
+            deadline = time.monotonic() + 15
+            while True:
+                root, _ = ux.nodes()
+                target = next((n for n in root.iter('node') if n.get('text') == text), None)
+                if target is not None:
+                    break
+                assert time.monotonic() < deadline, 'Missing page text: ' + text
+                time.sleep(.2)
+            # At 200% in landscape, the fixture heading fills the short viewport.
+            # Require the whole result within the viewport, not a clipped few pixels.
+            for _ in range(8):
+                root, _ = ux.nodes()
+                target = next((n for n in root.iter('node') if n.get('text') == text), None)
+                web = next((n for n in root.iter('node') if n.get('class') == 'android.webkit.WebView'
+                            and ux.visible(n)), None)
+                if target is None or web is None:
+                    time.sleep(.2)
+                    continue
+                x1, y1, x2, y2 = ux.bounds(web)
+                _, top, _, bottom = ux.bounds(target)
+                if ux.visible(target) and y1 < top < bottom < y2:
+                    break
+                x = str(x1 + (x2 - x1) * 2 // 3)
+                upper = y1 + (y2 - y1) // 3
+                lower = y1 + (y2 - y1) * 2 // 3
+                start, end = (upper, lower) if top <= y1 else (lower, upper)
+                ux.adb('shell', 'input', 'swipe', x, str(start), x, str(end), '450')
+                time.sleep(.3)
+            else:
+                raise AssertionError('Page text cannot be scrolled fully into view: ' + text)
         ux.expect(text, timeout=15)
         return
     deadline = time.monotonic() + 15
@@ -67,14 +98,29 @@ def expect_page(text):
         time.sleep(.2)
 
 
+def prompt_choose(message):
+    # English uses "Choose" for both prompts; match message and action in the same live tree.
+    ux.expect(message, timeout=15)
+    ux.expect('Use this folder', present=False)
+    for _ in range(10):
+        root, _ = ux.nodes()
+        if ux.match(root, message) is not None and ux.match(root, 'Choose') is not None:
+            ux.tap('Choose')
+            ux.expect('Use this folder', timeout=15)
+            return
+        time.sleep(.2)
+    raise AssertionError('Folder prompt action missing for: ' + message)
+
+
 def cancel_picker():
+    ux.expect('Use this folder', timeout=15)
     # DocumentsUI Back first moves to a parent folder when it remembers a child.
     for _ in range(5):
-        if ux.match(ux.nodes()[0], 'Choose resource folder') is not None:
+        if ux.match(ux.nodes()[0], 'Use this folder') is None:
             return
         ux.adb('shell', 'input', 'keyevent', '4')
         time.sleep(.3)
-    ux.expect('Choose resource folder')
+    ux.expect('Use this folder', present=False)
 
 
 def record(message):
@@ -89,9 +135,16 @@ def shot(name):
 
 def open_file(name):
     uri = 'content://com.android.externalstorage.documents/document/' + quote('primary:Download/' + folder + '/' + name, safe='')
-    ux.adb('shell', *shell_user, 'am', 'start', '-W', '-n', ux.PACKAGE + '/com.mybrowser.MainActivity',
+    ux.adb('shell', *shell_user, 'am', 'start', '-W', '-n', ux.PACKAGE + '/com.purebrowser.MainActivity',
            '-a', 'android.intent.action.VIEW', '-t', 'text/html', '-d', uri, '--grant-read-uri-permission')
     ux.expect('Local HTML file · ' + name, timeout=15)
+    ux.expect('Use this folder', present=False)
+
+
+def choose_folder_from_more_tools(label='Load local assets'):
+    ux.menu_item('More tools')
+    ux.tap(label)
+    ux.expect('Use this folder', timeout=15)
 
 
 try:
@@ -104,27 +157,31 @@ try:
     html += f'<p><img alt="Remote image" src="http://127.0.0.1:{port}/{remote_name}" width="48" height="48"></p>'
     for name in ('index.html', 'second.html'):
         (fixture / name).write_text(html, encoding='utf-8')
-    (fixture / 'assets/theme.css').write_text('body{font:20px sans-serif;margin:20px}h1{color:rgb(0,128,0)}img{width:48px;height:48px}button{padding:12px}')
-    (fixture / 'assets/shape.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="green"/></svg>')
+    (fixture / 'assets/theme.css').write_text('body{font:20px sans-serif;margin:20px}h1{color:rgb(0,128,0)}img{width:48px;height:48px}button{padding:12px}', encoding='utf-8')
+    (fixture / 'assets/shape.svg').write_text('<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="green"/></svg>', encoding='utf-8')
     (fixture / 'assets/a b.json').write_text('{"message":"中文"}', encoding='utf-8')
     (fixture / 'assets/app.js').write_text('''Promise.all([picture.decode(),fetch('assets/a%20b.json?v=1').then(r=>r.json())]).then(([,data])=>{
 result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0, 128, 0)'&&data.message==='中文'?'RESOURCES OK':'RESOURCE CONTENT WRONG';
 });fetch('../pure-html-outside.txt').then(r=>boundary.textContent='OUTSIDE '+r.status);''', encoding='utf-8')
     outside = a.output / 'pure-html-outside.txt'
-    outside.write_text('outside the selected directory')
+    outside.write_text('outside the selected directory', encoding='utf-8')
     ux.adb('push', str(fixture), '/sdcard/Download/')
     ux.adb('push', str(outside), '/sdcard/Download/pure-html-outside.txt')
     ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
     ux.launch()
     open_file('index.html')
     expect_page('NO RESOURCES')
-    ux.tap('COUNT 0')
-    ux.tap('Choose resource folder')
+    prompt_choose('Missing local assets')
     cancel_picker()
-    expect_page('COUNT 1')
     expect_page('NO RESOURCES')
-    record('Cancelling folder selection preserves the original page and script state')
-    ux.tap('Choose resource folder')
+    ux.tap('COUNT 0')
+    expect_page('COUNT 1')
+    ux.tap('Refresh')
+    expect_page('COUNT 0')
+    ux.expect('Use this folder', present=False)
+    ux.expect('Missing local assets', present=False)
+    record('Missing assets prompt once without auto-opening the picker; cancelling keeps reload quiet')
+    choose_folder_from_more_tools('Load local assets')
     root, raw = ux.nodes()
     if ux.match(root, folder) is None:
         download = ux.match(root, 'Download')
@@ -136,7 +193,8 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
     ux.adb('shell', 'settings', 'put', 'system', 'font_scale', '1.1')
     time.sleep(1)  # Let DocumentsUI replace the pre-configuration grid before using its bounds.
     ux.expect(folder)
-    ux.tap_node(ux.match(ux.nodes()[0], folder))
+    if ux.match(ux.nodes()[0], 'index.html') is None:
+        ux.tap_node(ux.match(ux.nodes()[0], folder))
     root, _ = ux.nodes()
     assert ux.match(root, 'Use this folder').get('enabled') == 'true', 'Selected resource directory is not grantable'
     ux.tap('Use this folder')
@@ -144,7 +202,7 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
     expect_page('RESOURCES OK')
     expect_page('OUTSIDE 404')
     shot('authorized-resources')
-    record('Folder result survives recreation; real CSS, JS, image and encoded JSON path load; parent file stays inaccessible')
+    record('Manual More Tools selection survives recreation; real CSS, JS, image and encoded JSON path load; parent file stays inaccessible')
     ux.adb('shell', 'settings', 'put', 'system', 'font_scale', font)
     expect_page('RESOURCES OK')
     ux.tap('Download local resource')
@@ -208,7 +266,10 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
         if action == 'Save image':
             ux.expect('Download file?')
             assert '.local.pure-browser.invalid' not in ux.nodes()[1], 'Download source exposes virtual local URL'
-            ux.tap('Download')
+            # The short dialog's text appears during its entrance animation;
+            # capture the resting coordinates before injecting the real tap.
+            time.sleep(.4)
+            ux.tap_node(ux.match(ux.nodes()[0], 'Download'))
         deadline = time.monotonic() + 15
         while len(requests) == before:
             assert time.monotonic() < deadline, 'Native image request did not arrive'
@@ -216,9 +277,9 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
         native = [h for h in requests[before:] if 'Sec-Fetch-Dest' not in h]
         assert native and all(not h.get('Referer') for h in native), requests[before:]
         if action == 'Share image':
-            ux.expect('Choose resource folder', present=False)
+            ux.expect('Local HTML file · index.html', present=False)
             ux.adb('shell', 'input', 'keyevent', '4')
-            ux.expect('Choose resource folder')
+            ux.expect('Local HTML file · index.html')
     record('Remote image actions stay available; native share/download requests and confirmation omit the virtual local source')
     ux.menu_item('More tools')
     ux.tap('User scripts')
@@ -234,37 +295,22 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
     expect_page('RESOURCES OK')
     expect_page('OUTSIDE 404')
     record('Folder binding and read grant survive restart and download cleanup')
-    ux.tap('Show original')
-    ux.expect('Preview')
-    ux.tap('Preview')
+    ux.menu_item('More tools')
+    ux.tap('View source')
+    ux.tap_resource('dev_more')
+    ux.tap_node(ux.popup_option('Wrap lines'))
+    ux.adb('shell', 'input', 'keyevent', '4')
     expect_page('RESOURCES OK')
     record('Source/preview round trip still returns to the rendered local page')
     ux.adb('shell', 'settings', 'put', 'system', 'font_scale', '2.0')
     for size, label in [('840x1920', '320dp'), ('1920x840', 'landscape')]:
         ux.adb('shell', 'wm', 'size', size)
-        ux.expect('Choose resource folder', timeout=15)
-        root, _ = ux.nodes()
-        parent = {child: node for node in root.iter('node') for child in node}
-        buttons = []
-        width, height = map(int, size.split('x'))
-        for text in ('Show original', 'Choose resource folder'):
-            button = ux.match(root, text)
-            while button.get('clickable') != 'true':
-                button = parent[button]
-            x1, y1, x2, y2 = ux.bounds(button)
-            assert 0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height, (text, ux.bounds(button))
-            buttons.append((x2 - x1, y2 - y1))
-        assert abs(buttons[0][0] - buttons[1][0]) <= 2 and buttons[0][1] == buttons[1][1], buttons
-        shot('actions-' + label + '-200percent')
-        ux.tap('Choose resource folder')
-        cancel_picker()
-        expect_page('RESOURCES OK')
-        ux.tap('Show original')
-        ux.expect('Preview')
-        ux.tap('Preview')
-        expect_page('RESOURCES OK')
-        record('Equal resource/source actions, picker Back and source return at ' + label + '/200%')
-    (a.output / 'result.json').write_text(json.dumps({'passed': True, 'checks': checks}, ensure_ascii=False, indent=2))
+        expect_page('RESOURCES OK', scroll=True)
+        ux.expect('Choose resource folder', present=False)
+        ux.expect('Show original', present=False)
+        shot('content-' + label + '-200percent')
+        record('Rendered page without extra actions at ' + label + '/200%')
+    (a.output / 'result.json').write_text(json.dumps({'passed': True, 'checks': checks}, ensure_ascii=False, indent=2), encoding='utf-8')
 except Exception:
     shot('failure')
     raise

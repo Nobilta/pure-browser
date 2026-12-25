@@ -6,6 +6,8 @@
 //! blocking, so they are out of scope here and are counted as `skipped` rather than
 //! silently dropped.
 
+use std::borrow::Cow;
+
 /// Resource type of a request, matched against `$`-options.
 ///
 /// Mirrors the subset of EasyList option names that map onto something WebView reports.
@@ -132,6 +134,9 @@ impl Rule {
         }
         // Cosmetic rules: `##sel`, `example.com##sel`, `#@#sel`, `#?#sel`.
         // Checked before option splitting because their selectors can contain `$`.
+        if line.contains("#%#") || line.contains("#@%#") || line.contains("#@?#") {
+            return Err(SkipReason::Unsupported);
+        }
         if line.contains("##") || line.contains("#@#") || line.contains("#?#") {
             return Err(SkipReason::Cosmetic);
         }
@@ -151,6 +156,9 @@ impl Rule {
             let (pat, opts) = body.split_at(idx);
             options = parse_options(&opts[1..])?;
             body = pat;
+        }
+        if body.starts_with('/') && body.ends_with('/') && body.len() > 1 {
+            return Err(SkipReason::Unsupported);
         }
 
         let anchor;
@@ -173,20 +181,38 @@ impl Rule {
             return Err(SkipReason::Unsupported);
         }
 
-        let mut pattern = if options.match_case {
-            body.to_string()
+        // A trailing dot on a plain domain pattern is a literal prefix (`||ads.google.` covers
+        // other TLDs), not a DNS root label. Preserve it while canonicalizing the other labels.
+        let preserve_root_dot = anchor == Anchor::Domain
+            && !anchor_end
+            && !body.contains(['/', '^', ':', '*', '?', '#', '@'])
+            && body.ends_with(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+        let normalized = if anchor == Anchor::Domain {
+            canonicalize_authority_host(body, 0, preserve_root_dot)
         } else {
-            body.to_lowercase()
+            Cow::Borrowed(body)
         };
+        let mut pattern = if options.match_case {
+            normalized.into_owned()
+        } else {
+            normalized.to_lowercase()
+        };
+
+        if pattern.contains("**") {
+            let mut star = false;
+            pattern.retain(|c| {
+                let duplicate = star && c == '*';
+                star = c == '*';
+                !duplicate
+            });
+        }
 
         // A domain anchor only constrains where the match starts, so `||host` also covers
         // hosts that merely begin with `host` at a label boundary: Adblock Plus matches
         // `||ads.com` against `ads.com.example.net`, and EasyPrivacy relies on it for the
         // `||adservice.google.` form that stands in for "any TLD". The trailing `*` states
-        // that explicitly — without it the hostname guard forces the rule's host to equal
-        // the request host, which turned those rules into dead entries — and it also keeps
-        // the rule reachable from the token index, since the domain index only finds whole
-        // host suffixes.
+        // that explicitly and keeps the rule reachable from the token index, since the
+        // domain index only finds whole host suffixes.
         if anchor == Anchor::Domain && !anchor_end && is_plain_host(&pattern) {
             pattern.push('*');
         }
@@ -222,6 +248,20 @@ impl Rule {
         if o.types != 0 && o.types & resource.bit() == 0 {
             return false;
         }
+        self.context_applies(first_party_domain, is_third_party)
+    }
+
+    /// Cosmetic flags and resource types are independent scopes in combined exceptions.
+    pub fn page_options_apply(&self, first_party_domain: &str, is_third_party: bool) -> bool {
+        let o = &self.options;
+        (o.generichide
+            || o.elemhide
+            || (o.document && o.excluded_types & ResourceType::Document.bit() == 0))
+            && self.context_applies(first_party_domain, is_third_party)
+    }
+
+    fn context_applies(&self, first_party_domain: &str, is_third_party: bool) -> bool {
+        let o = &self.options;
         if let Some(want_third) = o.third_party {
             if want_third != is_third_party {
                 return false;
@@ -261,7 +301,8 @@ pub fn domain_matches(host: &str, domain: &str) -> bool {
 fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
     let mut out = RuleOptions::default();
     for raw in spec.split(',') {
-        let raw = raw.trim();
+        let normalized = raw.trim().to_ascii_lowercase();
+        let raw = normalized.as_str();
         if raw.is_empty() {
             continue;
         }
@@ -295,14 +336,33 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
         }
 
         if let Some(list) = name.strip_prefix("domain=") {
+            if negated {
+                return Err(SkipReason::Unsupported);
+            }
             for d in list.split('|') {
-                let d = d.trim().to_lowercase();
-                if d.is_empty() {
-                    continue;
+                let d = d.trim();
+                if d.is_empty() || d == "~" {
+                    return Err(SkipReason::Unsupported);
                 }
-                match d.strip_prefix('~') {
-                    Some(neg) => out.excluded_domains.push(neg.to_string()),
-                    None => out.domains.push(d),
+                let (neg, raw_host) = match d.strip_prefix('~') {
+                    Some(rest) => (true, rest),
+                    None => (false, d),
+                };
+                if raw_host.is_empty() {
+                    return Err(SkipReason::Unsupported);
+                }
+                let host = if raw_host.is_ascii() {
+                    raw_host.to_ascii_lowercase()
+                } else {
+                    match site_identity::canonical_host(raw_host) {
+                        Some(canonical) => canonical.into_owned(),
+                        None => return Err(SkipReason::Unsupported),
+                    }
+                };
+                if neg {
+                    out.excluded_domains.push(host);
+                } else {
+                    out.domains.push(host);
                 }
             }
             continue;
@@ -310,7 +370,8 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
 
         match name {
             "third-party" | "3p" => out.third_party = Some(!negated),
-            "match-case" => out.match_case = true,
+            "match-case" if !negated => out.match_case = true,
+            "match-case" => return Err(SkipReason::Unsupported),
             // Options that change *how* a response is rewritten rather than whether it is
             // blocked. Accepting them as plain blocks would be wrong, so skip the rule.
             "csp" | "redirect" | "redirect-rule" | "removeparam" | "replace" | "rewrite" => {
@@ -336,6 +397,83 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
     Ok(out)
 }
 
+/// Canonicalize just the authority host of an HTTP(S) URL or URL pattern. Path, query, port,
+/// wildcard and separator bytes are outside the replaced range and retain their spelling.
+pub(crate) fn canonicalize_url_host(url: &str) -> Cow<'_, str> {
+    let authority_start = if url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else if url
+        .get(..8)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else {
+        return Cow::Borrowed(url);
+    };
+    canonicalize_authority_host(url, authority_start, false)
+}
+
+fn canonicalize_authority_host(
+    value: &str,
+    authority_start: usize,
+    preserve_root_dot: bool,
+) -> Cow<'_, str> {
+    let after_start = &value[authority_start..];
+    let authority_end = after_start
+        .find(['/', '?', '#', '^'])
+        .unwrap_or(after_start.len());
+    let authority = &after_start[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host_start = authority_start + authority.len() - host_port.len();
+    if host_port.starts_with('[') {
+        // Keep IPv6 brackets in the URL; canonical_host intentionally returns bare IP text.
+        return Cow::Borrowed(value);
+    }
+    let host_len = host_port.find(':').unwrap_or(host_port.len());
+    let host_end = host_start + host_len;
+    let host = &value[host_start..host_end];
+    let Some(canonical) = site_identity::canonical_host(host) else {
+        // Wildcards and legacy invalid hosts retain the existing byte-wise matching behavior.
+        return Cow::Borrowed(value);
+    };
+    let had_root_dot = host.ends_with(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+    if canonical == host && !(preserve_root_dot && had_root_dot) {
+        return Cow::Borrowed(value);
+    }
+    let mut replacement = String::with_capacity(canonical.len());
+    let mut original_labels = host.split(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']);
+    for (index, canonical_label) in canonical.split('.').enumerate() {
+        if index != 0 {
+            replacement.push('.');
+        }
+        let original_label = original_labels.next().unwrap_or("");
+        let is_punycode = original_label
+            .get(..4)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("xn--"));
+        if original_label.is_ascii()
+            && !is_punycode
+            && original_label.eq_ignore_ascii_case(canonical_label)
+        {
+            // The lowercase request view handles ordinary rules. Keep ASCII spelling here so
+            // match-case remains case-sensitive while IDN labels still become punycode.
+            replacement.push_str(original_label);
+        } else {
+            replacement.push_str(canonical_label);
+        }
+    }
+    if preserve_root_dot && had_root_dot {
+        replacement.push('.');
+    }
+    let mut normalized = String::with_capacity(value.len() - host.len() + replacement.len());
+    normalized.push_str(&value[..host_start]);
+    normalized.push_str(&replacement);
+    normalized.push_str(&value[host_end..]);
+    Cow::Owned(normalized)
+}
+
 /// True when a pattern is nothing but a hostname, so the domain anchor is the only thing
 /// constraining it. Patterns carrying a path, separator, wildcard or end anchor already
 /// pin the host down and must keep their exact meaning.
@@ -344,4 +482,75 @@ fn is_plain_host(pattern: &str) -> bool {
         && pattern
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_'))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adguard_extended_cosmetic_exception_is_unsupported_not_network_rule() {
+        assert_eq!(
+            Rule::parse("example.com#@?#div:contains(ad)"),
+            Err(SkipReason::Unsupported)
+        );
+        assert_eq!(
+            Rule::parse("#@?#.banner:has-text(promo)"),
+            Err(SkipReason::Unsupported)
+        );
+    }
+
+    #[test]
+    fn consecutive_wildcards_are_a_single_match_operation() {
+        let rule = Rule::parse("@@||Exa***mple.com/Path**^***|$match-case").unwrap();
+        assert_eq!(rule.pattern, "Exa*mple.com/Path*^*");
+        assert!(rule.anchor_end && rule.is_exception && rule.options.match_case);
+        assert_eq!(Rule::parse("****").unwrap().pattern, "*");
+    }
+
+    #[test]
+    fn domain_option_normalizes_idn_to_punycode() {
+        let rule = Rule::parse("||ads.example^$domain=例子.测试|~例外.测试").unwrap();
+        assert_eq!(rule.options.domains, vec!["xn--fsqu00a.xn--0zwm56d"]);
+        assert_eq!(
+            rule.options.excluded_domains,
+            vec!["xn--fsq95u.xn--0zwm56d"]
+        );
+    }
+
+    #[test]
+    fn domain_patterns_canonicalize_only_the_authority_host() {
+        for (line, expected) in [
+            (
+                "||Sub.例子.测试:8443/Case*?Q=值$match-case",
+                "Sub.xn--fsqu00a.xn--0zwm56d:8443/Case*?Q=值",
+            ),
+            // A wildcard/legacy host cannot go through IDNA and remains byte-for-byte intact.
+            ("||ads例*.测试/Case$match-case", "ads例*.测试/Case"),
+        ] {
+            let rule = Rule::parse(line).unwrap();
+            assert_eq!(rule.pattern, expected, "{line}");
+        }
+        // The plain-host trailing dot is an EasyList prefix, not a DNS root label.
+        assert_eq!(
+            Rule::parse("||例子.测试.").unwrap().pattern,
+            "xn--fsqu00a.xn--0zwm56d.*"
+        );
+    }
+
+    #[test]
+    fn non_domain_patterns_keep_their_original_host_representation() {
+        for (line, expected) in [
+            (
+                "|HTTPS://例子.测试./Case*|$match-case",
+                "HTTPS://例子.测试./Case*",
+            ),
+            (
+                "https://例子.测试/Case*?Q=值$match-case",
+                "https://例子.测试/Case*?Q=值",
+            ),
+        ] {
+            assert_eq!(Rule::parse(line).unwrap().pattern, expected, "{line}");
+        }
+    }
 }

@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import xml.etree.ElementTree as ET
 
@@ -22,10 +23,12 @@ def main():
     ux.ADB = ['adb', '-s', args.serial]
     output = ROOT / 'results' / 'site-storage'
     output.mkdir(parents=True, exist_ok=True)
-    prefs = '/data/data/com.mybrowser/shared_prefs/site_settings.xml'
+    prefs = '/data/data/com.purebrowser/shared_prefs/site_settings.xml'
     checks = []
     original = None
-    captured = False
+    touched = False
+    reverse_created = False
+    root_requested = False
     report = {'checks': checks, 'passed': False}
 
     def record(message):
@@ -41,7 +44,9 @@ def main():
             local.write_bytes(data)
             remote = '/data/local/tmp/pure-site-settings.xml'
             ux.adb('push', str(local), remote)
-            owner = ux.adb('shell', 'stat', '-c', '%u:%g', '/data/data/com.mybrowser')
+            owner = ux.adb('shell', 'stat', '-c', '%u:%g', '/data/data/com.purebrowser')
+            ux.adb('shell', 'mkdir', '-p', '/data/data/com.purebrowser/shared_prefs')
+            ux.adb('shell', 'chown', owner, '/data/data/com.purebrowser/shared_prefs')
             ux.adb('shell', 'cp', remote, prefs)
             ux.adb('shell', 'chown', owner, prefs)
             ux.adb('shell', 'chmod', '600', prefs)
@@ -55,7 +60,7 @@ def main():
     def open_site():
         ux.launch('http://127.0.0.1:8875/browser-ux.html')
         ux.expect('Pure UX First Page', timeout=15)
-        ux.menu_item('Website settings')
+        ux.menu_item(ux._translations[0]['site_settings'])
 
     def control(root, label, attribute='clickable'):
         # Compose keeps the label in an enabled TextView even when its button or
@@ -65,21 +70,22 @@ def main():
             if node.get('text') not in ux.labels(label) or not ux.visible(node):
                 continue
             while node is not None:
-                if node.get(attribute) == 'true':
+                if node.get(attribute) == 'true' or (attribute == 'clickable' and node.get('enabled') == 'false'):
                     return node
                 node = parents.get(node)
         raise AssertionError('Interactive control missing: ' + label)
 
+    was_root = ux.adb('shell', 'id', '-u').strip() == '0'
     try:
-        subprocess.run(ux.ADB + ['root'], check=True, timeout=30, stdout=subprocess.DEVNULL)
-        subprocess.run(ux.ADB + ['wait-for-device'], check=True, timeout=30)
+        if not was_root:
+            root_requested = True
+            subprocess.run(ux.ADB + ['root'], check=True, timeout=30, stdout=subprocess.DEVNULL)
+            subprocess.run(ux.ADB + ['wait-for-device'], check=True, timeout=30)
         assert 'uid=0' in ux.adb('shell', 'id'), 'This stage requires adb root'
-        ux.adb('reverse', 'tcp:8875', 'tcp:8875')
+        original = ux.snapshot_device_file(prefs, accessible_root='/data/data/com.purebrowser')
+        reverse_created = ux.acquire_reverse(8875)
+        touched = True
         stop()
-        snapshot = subprocess.run(ux.ADB + ['exec-out', 'cat', prefs], capture_output=True, timeout=30)
-        if snapshot.returncode == 0:
-            original = snapshot.stdout
-        captured = True
         corrupt = b'<map><string name="sites">{not json</string></map>'
         write_prefs(corrupt)
         open_site()
@@ -110,15 +116,36 @@ def main():
         (output / 'restored.xml').write_text(raw, encoding='utf-8')
         record('Confirmed repair restores saving and JavaScript preference survives a process restart')
         report['passed'] = True
+    except Exception as error:
+        report['error'] = repr(error)
+        raise
     finally:
-        if captured:
-            stop()
-            if original is not None:
-                write_prefs(original)
-            else:
-                ux.adb('shell', 'rm', '-f', prefs)
-            ux.launch()
+        primary = sys.exc_info()[0] is not None
+        steps = []
+        if primary and touched:
+            steps.append(('failure-screenshot', lambda: ux.snapshot(output / 'failure')))
+        if touched:
+            steps.extend([
+                ('stop', stop),
+                ('preferences', lambda: ux.restore_device_file(
+                    original, write_prefs, lambda: ux.adb('shell', 'rm', '-f', prefs))),
+                ('relaunch', ux.launch),
+            ])
+        if reverse_created:
+            steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8875')))
+        if root_requested:
+            def restore_root():
+                subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=30)
+                subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=30)
+            steps.append(('adbd', restore_root))
+        cleanup_errors = ux.run_cleanup(steps)
+        report['cleanupErrors'] = cleanup_errors
+        if cleanup_errors:
+            report['passed'] = False
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
         (output / 'result.json').write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+        if cleanup_errors and not primary:
+            raise AssertionError('Resource cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
 
 
 if __name__ == '__main__':

@@ -1,0 +1,4 @@
+Public suffix rules from psl 2.1.232 (data/rules.txt), https://github.com/addr-rs/psl.
+Source dataset: https://publicsuffix.org/list/, Mozilla Public License 2.0.
+The pinned dataset includes both ICANN and PRIVATE rules; preserve wildcard and exception rules.
+Update this file together with the psl dev-dependency in rust/site_identity/Cargo.toml and run rust/site_identity/src/suffix.rs::every_pinned_rule_and_its_neighbours_match_the_reference.

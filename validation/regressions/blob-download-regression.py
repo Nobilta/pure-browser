@@ -24,6 +24,12 @@ SOURCE_SIZE = 6 * 1024 * 1024
 SOURCE_HASH = hashlib.sha256(bytes(range(256)) * (256 * 96)).hexdigest()
 
 
+def wait_for_child_frame():
+    """Do not call buildChildBlob or tap its button before the child script is installed."""
+    ux.expect("Child iframe saves own Blob", timeout=15)
+    ux.expect("child-frame-ready", timeout=15)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
@@ -104,7 +110,7 @@ def main():
         # The dialog has to describe the file: the page-reported name and size, not "unknown".
         assert any(("6" in text and "MB" in text) or "6291456" in text for text in shown), shown
         save("confirmation")
-        record("The confirmation names the page-built file and its page-reported size",
+        record("The detached anchor preserves the filename and page-reported size",
                filename=first_name, dialog=shown)
 
         ux.tap_node(node)
@@ -120,14 +126,45 @@ def main():
         node, _, _ = confirm(second_name)
         ux.tap_node(node)
         second = on_disk(second_name, SOURCE_HASH, SOURCE_SIZE)
-        record("A second page-built file from the same document saves as well", file=second)
+        record("An attached anchor in the same document saves with its filename as well", file=second)
+
+        # Reload onto a fresh document (respecting DownloadRequestCoordinator.MAX_IMPLICIT_DIALOGS = 3
+        # per document) to test same-origin iframe cross-frame and self-download Blob flows.
+        frame_key = key + "-frames"
+        ux.launch(base + "blob-download-fixture.html?case=" + frame_key)
+        ux.expect("Top saves child iframe Blob")
+        wait_for_child_frame()
+
+        # Case 2 (same-origin iframe Blob held by top frame): child creates Blob, parent creates URL & clicks.
+        ux.tap("Top saves child iframe Blob")
+        cross_name = frame_key + "-cross.bin"
+        node, shown, _ = confirm(cross_name)
+        assert any(("6" in text and "MB" in text) or "6291456" in text for text in shown), shown
+        save("confirmation-cross")
+        ux.tap_node(node)
+        cross = on_disk(cross_name, SOURCE_HASH, SOURCE_SIZE)
+        record("Top frame saves a Blob created inside a same-origin iframe with exact bytes",
+               file=cross, sha256=SOURCE_HASH, bytes=SOURCE_SIZE)
+
+        # Case 3 (same-origin iframe self-download): child creates Blob, creates URL, and clicks its own anchor.
+        wait_for_child_frame()
+        ux.tap("Child iframe saves own Blob")
+        child_name = frame_key + "-child.bin"
+        node, shown, _ = confirm(child_name)
+        assert any(("6" in text and "MB" in text) or "6291456" in text for text in shown), shown
+        save("confirmation-child")
+        ux.tap_node(node)
+        child = on_disk(child_name, SOURCE_HASH, SOURCE_SIZE)
+        record("Same-origin iframe self-created Blob URL saves with exact filename and bytes",
+               file=child, sha256=SOURCE_HASH, bytes=SOURCE_SIZE)
 
         # The completed rows must not offer a resume that cannot exist.
         ux.menu_item("下载")
         ux.expect("下载管理")
-        ux.expect("继续下载", present=False)
+        for filename in (first_name, second_name, cross_name, child_name):
+            ux.expect(ux.download_row_action('resume', filename), present=False)
         save("downloads-list")
-        record("Completed page files offer no resume action", rows=[first_name, second_name])
+        record("Completed page files offer no resume action", rows=[first_name, second_name, cross_name, child_name])
         # Leave the app on the page, not inside a sheet: the next stage opens the menu from the
         # toolbar, which an open sheet covers. Downloads was opened from the menu, so walking back
         # can pass through it; the page is what says the stack is empty.

@@ -47,8 +47,7 @@ def run(serial, scenarios=None):
         field = next(n for n in ux.nodes()[0].iter('node')
                      if ux.visible(n) and n.get('class') == 'android.widget.EditText')
         ux.tap_node(field)
-        ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-               '/system/bin', 'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(value.encode()).decode())
+        ux.set_text(value)
 
     def video_state(case, seek=False):
         ux.tap('Menu'); ux.expect_menu(); time.sleep(.5)
@@ -78,7 +77,7 @@ def run(serial, scenarios=None):
 
     private = False
     ux.launch()
-    private_descriptions = ux.resource_labels('private_isolated') | ux.resource_labels('private_shared')
+    private_descriptions = ux.resource_labels('incognito_badge')
     if any(n.get('content-desc') in private_descriptions for n in ux.nodes()[0].iter('node')):
         ux.menu_item(ux._translations[0]["menu_incognito_exit_short"])
     try:
@@ -107,7 +106,7 @@ def run(serial, scenarios=None):
             since = time.time()
             labels = base64.b64encode(json.dumps(sorted(ux.resource_labels('cast_play'))).encode()).decode()
             receipt = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                             '/system/bin', 'com.mybrowser.validation.FastUiDump', 'tapInRow', ' · ' + name + '.mp4', labels)
+                             '/system/bin', 'com.purebrowser.validation.FastUiDump', 'tapInRow', ' · ' + name + '.mp4', labels)
             assert 'Tapped row action' in receipt, receipt
             ux.expect('Choose media to cast', present=False)
             first = video_state(case, seek=True)
@@ -160,10 +159,16 @@ def run(serial, scenarios=None):
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, epilog=(
+        'Install the target app and UI probe on a dedicated emulator.\n'
+        'Start validation/fixtures/qa-server.py on ports 8875 and 8876.\n'
+        'The default direct,redirect,private cases use the bundled sample.\n'
+        'For large,boundary,over-limit first run\n'
+        '  python3 validation/fixtures/create-large-media-fixtures.py'))
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--cases', default='direct,redirect,private')
-    parser.add_argument('--debug', action='store_true')
+    parser.add_argument('--cases', default='direct,redirect,private',
+                        help='Comma-separated scenarios (default: %(default)s)')
+    parser.add_argument('--debug', action='store_true', help='Target com.purebrowser.debug instead of com.purebrowser')
     args = parser.parse_args()
-    if args.debug: ux.PACKAGE = 'com.mybrowser.debug'
+    if args.debug: ux.PACKAGE = 'com.purebrowser.debug'
     run(args.serial, [('direct' if n == 'private' else n, n == 'private') for n in args.cases.split(',')])

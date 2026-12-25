@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Tab preview fixture</title>
+<style>
+  html { min-height: 100%; background: linear-gradient(to right, var(--left) 50%, var(--right) 50%); }
+  html { --left: #b33846; --right: #18785b; }
+  html.b { --left: #3863bd; --right: #d68c37; }
+  html.c { --left: #288036; --right: #b64594; }
+  html.changed { --left: #844fa3; --right: #139eac; }
+  button { font: 18px sans-serif; padding: 12px; }
+</style>
+<button type="button">Change page colours</button>
+<script>
+  const query = new URLSearchParams(location.search);
+  const page = query.get('page');
+  document.title = query.get('case') + ' ' + page;
+  document.documentElement.classList.toggle('b', page === 'B');
+  if (page === 'B') {
+    const link = document.createElement('button');
+    link.textContent = 'Delayed navigation';
+    link.onclick = () => location.href = '?case=' + encodeURIComponent(query.get('case')) + '&page=C';
+    document.body.append(link);
+  }
+  if (page === 'C') document.documentElement.classList.add('c');
+  document.querySelector('button').onclick = () => document.documentElement.classList.add('changed');
+</script>
+</html>
