@@ -16,6 +16,7 @@ import re
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -29,6 +30,57 @@ fixture_spec.loader.exec_module(fixtures)
 
 FTP_NAME = 'pure-ftp.bin'
 HLS_NAME = 'playlist.ts'
+
+
+def collect_fixture_output(stream, lines):
+    """Own the blocking read in a daemon reader; the main thread only observes collected lines."""
+    try:
+        while True:
+            line = stream.readline()
+            if not line:
+                return
+            lines.append(line)
+    except Exception as error:
+        lines.append('[output reader failed: %r]\n' % (error,))
+
+
+def wait_for_fixture(process, lines, timeout=10):
+    deadline = time.monotonic() + timeout
+    while True:
+        if any('HTTP on' in line for line in lines):
+            return
+        code = process.poll()
+        if code is not None:
+            raise AssertionError('Fixture servers exited with %s; output: %s' % (code, ''.join(lines)))
+        if time.monotonic() >= deadline:
+            raise AssertionError('Fixture servers did not start; output: ' + ''.join(lines))
+        time.sleep(.1)
+
+
+def stop_fixture_process(process):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=5)
+
+
+def stop_fixture_reader(process, reader):
+    if reader.ident is None:
+        if process.stdout is not None and not process.stdout.closed:
+            process.stdout.close()
+        return
+    reader.join(timeout=2)
+    if reader.is_alive():
+        # The process is already stopped, so closing its pipe must release any remaining read.
+        process.stdout.close()
+        reader.join(timeout=2)
+    assert not reader.is_alive(), 'Fixture output reader did not stop'
+    if process.stdout is not None and not process.stdout.closed:
+        process.stdout.close()
 
 
 def main():
@@ -85,7 +137,7 @@ def main():
                 assert len(added) == 1, 'One confirmation must produce one saved file'
                 path = '/sdcard/Download/' + added[0]
                 check = subprocess.run(ux.ADB + ['shell', 'sha256sum ' + shlex.quote(path)],
-                                       capture_output=True, text=True, check=True)
+                                       capture_output=True, text=True, encoding="utf-8", check=True)
                 actual = check.stdout.split()[0]
                 assert actual == expected, f'{name} digest {actual} != {expected}'
                 return added[0]
@@ -99,14 +151,23 @@ def main():
         [sys.executable, str(ROOT / 'fixtures/ftp-hls-server.py'),
          '--ftp-port', str(args.ftp_port), '--passive-port', str(args.passive_port),
          '--http-port', str(args.http_port)],
-        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
     )
+    fixture_output = []
+    reader = threading.Thread(target=collect_fixture_output, args=(server.stdout, fixture_output),
+                              name='ftp-hls-output', daemon=True)
+    owned_reverses = set()
+    result['fixtureServer'] = {'pid': server.pid, 'returnCode': None, 'output': fixture_output}
+    result['reverse'] = {'owned': [], 'preserved': []}
     try:
-        deadline = time.monotonic() + 10
-        while 'HTTP on' not in (server.stdout.readline() if server.poll() is None else ''):
-            assert time.monotonic() < deadline, 'Fixture servers did not start'
+        reader.start()
+        wait_for_fixture(server, fixture_output)
         for port in (args.ftp_port, args.passive_port, args.http_port):
-            ux.adb('reverse', f'tcp:{port}', f'tcp:{port}')
+            if ux.acquire_reverse(port):
+                owned_reverses.add(port)
+                result['reverse']['owned'] = sorted(owned_reverses)
+            else:
+                result['reverse']['preserved'].append(port)
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
 
         ux.launch(f'http://127.0.0.1:{args.http_port}/ftp-hls-fixture.html')
@@ -142,12 +203,43 @@ def main():
         result['passed'] = True
     except Exception as error:
         result['error'] = repr(error)
-        save('failure')
+        try:
+            save('failure')
+        except Exception as evidence_error:
+            result['failureEvidenceError'] = repr(evidence_error)
         raise
     finally:
-        (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
-        server.terminate()
-        server.wait(timeout=5)
+        primary_active = sys.exc_info()[0] is not None
+        steps = [('fixture-process', lambda: stop_fixture_process(server)),
+                 ('fixture-reader', lambda: stop_fixture_reader(server, reader))]
+        steps += [('reverse:' + str(port),
+                   lambda port=port: ux.adb('reverse', '--remove', f'tcp:{port}'))
+                  for port in sorted(owned_reverses)]
+        cleanup_errors = ux.run_cleanup(steps)
+        result['cleanupErrors'] = cleanup_errors
+        result['fixtureServer']['returnCode'] = server.poll()
+        if cleanup_errors and not primary_active:
+            result['passed'] = False
+            result['error'] = 'FTP/HLS cleanup failed'
+        try:
+            (args.output / 'fixture-server.log').write_text(''.join(fixture_output), encoding='utf-8')
+        except Exception as error:
+            cleanup_errors.append({'step': 'fixture-log', 'error': repr(error)})
+            print('EVIDENCE WRITE FAILED: ' + repr(error), file=sys.stderr, flush=True)
+            if not primary_active:
+                result['passed'] = False
+                result['error'] = 'FTP/HLS cleanup failed'
+        result_write_error = None
+        try:
+            (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        except Exception as error:
+            result_write_error = error
+            print('EVIDENCE WRITE FAILED: ' + repr(error), file=sys.stderr, flush=True)
+        if not primary_active:
+            if cleanup_errors:
+                raise AssertionError('FTP/HLS cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
+            if result_write_error is not None:
+                raise result_write_error
 
 
 if __name__ == '__main__':

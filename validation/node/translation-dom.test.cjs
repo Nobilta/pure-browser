@@ -1,10 +1,40 @@
+const { readAsset } = require('./assets.cjs');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const test = require('node:test');
 const { JSDOM, VirtualConsole } = require('jsdom');
 
-const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/translation.js'), 'utf8');
+test('initial and incremental replacement both bound the raw node including whitespace', async t => {
+  const w = page(t, '<p id="tracked">word</p><p id="large"></p>');
+  const tracked = w.document.querySelector('#tracked').firstChild;
+  const large = w.document.querySelector('#large');
+  const boundary = ' '.repeat(4996) + 'word';
+  tracked.nodeValue = boundary;
+  large.textContent = boundary + ' ';
+  const first = JSON.parse(w.__pureTranslateCollect());
+  assert.equal(first.truncated, true);
+  assert.deepEqual(first.items.map(item => item.text), ['word']);
+
+  tracked.nodeValue += ' ';
+  await tick();
+  const overflow = rescan(w);
+  assert.deepEqual(overflow.items, []);
+  assert.deepEqual(overflow.removedIds, [first.items[0].id]);
+  assert.equal(overflow.truncated, true);
+  assert.equal(overflow.total, 0);
+  assert.equal(replace(w, first.items), 0);
+
+  large.firstChild.nodeValue = boundary;
+  await tick();
+  const recovered = rescan(w);
+  assert.equal(recovered.total, 4);
+  assert.deepEqual(recovered.items.map(item => item.text), ['word']);
+  assert.equal(replace(w, recovered.items, 'translated'), 1);
+  assert.equal(large.textContent, ' '.repeat(4996) + 'translated');
+});
+
+const source = readAsset('translation.js');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 function page(t, html) {
@@ -42,6 +72,83 @@ async function compare(w, items = ready(w)) {
   w.__pureTranslateCompareApply(items.map(item => ({ id: item.id, text: 'translated:' + item.text })), 'zh');
   await tick();
 }
+
+test('dynamic comparison reports 5001-character overflow and preserves existing translations', async t => {
+  const w = page(t, '<p>first</p>');
+  const initial = JSON.parse(w.__pureTranslateCompareStart());
+  assert.equal(initial.totalCharacters, 5);
+  assert.equal(initial.truncated, false);
+  await compare(w);
+  const translation = w.document.querySelector('pure-translation-block');
+  const line = translation.shadowRoot
+    ? translation.shadowRoot.querySelector('.__pure-translation-line')
+    : translation.firstElementChild;
+  assert.equal(line.textContent, 'translated:first');
+
+  const added = w.document.createElement('p');
+  added.textContent = 'x'.repeat(5001);
+  w.document.body.appendChild(added);
+  await tick();
+  const status = JSON.parse(w.__pureTranslateCompareStatus());
+  assert.equal(status.truncated, true);
+  assert.equal(status.complete, true);
+  assert.equal(status.totalGroups, 1);
+  assert.equal(status.doneGroups, 1);
+  assert.equal(added.textContent.length + initial.totalCharacters, 5006);
+  const batch = JSON.parse(w.__pureTranslateTakeReady(16, 6000));
+  assert.deepEqual(batch.items, []);
+  assert.equal(batch.totalCharacters, 5);
+  assert.equal(batch.doneCharacters, 5);
+  assert.equal(batch.truncated, true);
+  assert.equal(w.document.querySelector('pure-translation-block'), translation);
+  assert.equal(line.textContent, 'translated:first');
+  assert.equal(added.textContent, 'x'.repeat(5001));
+});
+
+test('dynamic replacement reports 5001-character overflow and preserves existing translations', async t => {
+  const w = page(t, '<p id="initial">first</p>');
+  const initial = collect(w);
+  assert.deepEqual(initial.map(item => item.text), ['first']);
+  assert.equal(replace(w, initial), 1);
+  assert.equal(w.document.querySelector('#initial').textContent, 'translated');
+
+  const added = w.document.createElement('p');
+  added.textContent = 'x'.repeat(5001);
+  w.document.body.appendChild(added);
+  await tick();
+  const update = rescan(w);
+  assert.deepEqual(update.items, []);
+  assert.equal(update.total, 5);
+  assert.equal(update.truncated, true);
+  assert.equal(w.document.querySelector('#initial').textContent, 'translated');
+  assert.equal(added.textContent, 'x'.repeat(5001));
+});
+
+test('removing only a translated block makes its source ready again', async t => {
+  const w = page(t, '<p>Original paragraph</p>');
+  w.__pureTranslateCompareStart();
+  await compare(w);
+  w.document.querySelector('[data-pure-translation]').remove();
+  await tick();
+  assert.deepEqual(ready(w).map(x => x.text), ['Original paragraph']);
+});
+
+test('resuming after lost callbacks reclaims only unfinished work', async t => {
+  const w = page(t, '<p>First paragraph</p><p>Second paragraph</p>');
+  w.__pureTranslateCompareStart();
+  const batch = ready(w);
+  await compare(w, batch.slice(0, 1));
+  w.__pureTranslateResume();
+  assert.deepEqual(ready(w), batch.slice(1));
+  w.__pureTranslateCompareRestore();
+  const parts = collect(w);
+  replace(w, parts.slice(0, 1));
+  w.__pureTranslateResume();
+  const todo = rescan(w).items;
+  assert.equal(todo.length, 1);
+  assert.equal(todo[0].text, parts[1].text);
+  assert.ok(todo[0].version > parts[1].version);
+});
 
 test('an empty document has no translation work', t => {
   const w = page(t, '');
@@ -98,6 +205,30 @@ test('inserting a block splits an existing paragraph and invalidates its pending
   assert.deepEqual(items.map(item => item.text), ['Leading', 'Middle', 'Trailing']);
   await compare(w, items);
   assert.equal(w.document.querySelectorAll('pure-translation-block').length, 3);
+});
+
+test('a body-root comparison rescans only the nearest block around an edited paragraph', async t => {
+  const w = page(t, '<main>' + '<p>Paragraph ' + 'x'.repeat(40) + '</p>'.repeat(1) + '</main>');
+  // Body itself is a group root because it carries direct inline text.
+  w.document.body.insertBefore(w.document.createTextNode('Intro text '), w.document.querySelector('main'));
+  w.document.body.appendChild(w.document.createTextNode(' trailing text'));
+  w.__pureTranslateCompareStart();
+  await compare(w);
+  const before = new Set(w.__pureTranslation.compareBlocks.keys());
+  const getStyle = w.getComputedStyle.bind(w);
+  let reads = 0;
+  w.getComputedStyle = element => { reads++; return getStyle(element); };
+  const paragraph = w.document.querySelector('main p');
+  paragraph.firstChild.nodeValue = paragraph.firstChild.nodeValue + ' edited';
+  await tick();
+  w.getComputedStyle = getStyle;
+  // Only the paragraph root is rescanned; lifting the change to the body root would walk every
+  // paragraph in the document.
+  assert.ok(reads < 40, 'edited paragraph should not trigger a whole-body rescan: ' + reads);
+  const readyTexts = ready(w).map(item => item.text);
+  assert.ok(readyTexts.some(text => text.includes('edited')), 'edited paragraph must be ready: ' + JSON.stringify(readyTexts));
+  await compare(w);
+  assert.ok([...before].length <= w.__pureTranslation.compareBlocks.size + 1);
 });
 
 test('ancestor class reveal preserves the existing host and adds a new sibling paragraph', async t => {
@@ -311,4 +442,34 @@ test('excluding an already translated node preserves a website edit and frees it
   assert.deepEqual(rescan(w).removedIds, [original[0].id]);
   w.__pureTranslateRestore();
   assert.equal(p.textContent, 'User draft');
+});
+
+test('reader copy restores original text without cancelling partial replacement or rolling back page edits', async t => {
+  const w = page(t, '<main><p>Original one</p><p>Original two</p><input value="saved"></main>');
+  const items = collect(w);
+  replace(w, items.slice(0,1), 'Translated one');
+  const node = w.document.querySelector('p').firstChild;
+  const input = w.document.querySelector('input'); input.value = 'unsaved';
+  const copy = w.__pureTranslateOriginalDocument();
+  assert.equal(copy.querySelector('p').textContent, 'Original one');
+  assert.equal(w.document.querySelector('p').textContent, 'Translated one');
+  assert.equal(w.document.querySelector('input').value, 'unsaved');
+  assert.equal(w.__pureTranslateTranslatedMode(), 'replace');
+  replace(w, items.slice(1), 'Translated two');
+  assert.equal(w.__pureTranslateOriginalDocument().querySelectorAll('p')[1].textContent, 'Original two');
+  node.nodeValue = 'New source from site';
+  assert.equal(w.__pureTranslateOriginalDocument().querySelector('p').textContent, 'New source from site');
+  assert.equal(w.__pureTranslation.nodes.size, 2);
+});
+
+test('reader copy excludes bilingual additions while leaving their state and nodes live', async t => {
+  const w = page(t, '<main><p>Original paragraph for reading</p></main>');
+  w.__pureTranslateCompareStart(); await compare(w);
+  const translation = w.document.querySelector('pure-translation-block');
+  const copy = w.__pureTranslateOriginalDocument();
+  assert.equal(copy.querySelector('pure-translation-block'), null);
+  assert.equal(copy.querySelector('p').textContent, 'Original paragraph for reading');
+  assert.equal(w.document.querySelector('pure-translation-block'), translation);
+  assert.equal(w.__pureTranslateTranslatedMode(), 'compare');
+  assert.equal(JSON.parse(w.__pureTranslateCompareStatus()).complete, true);
 });

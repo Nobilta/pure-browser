@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: 应用版本
-      description: 可在“设置 → 关于”查看；自行构建时请注明提交或分支
-      placeholder: 例如 0.9.1
+      description: 可在“设置 → 关于与更新”查看；自行构建时请注明提交或分支
+      placeholder: 例如 0.25.0
     validations:
       required: true
   - type: input

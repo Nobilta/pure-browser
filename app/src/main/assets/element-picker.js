@@ -389,7 +389,7 @@
     post({ type: "ended" });
     api.stop();
   }
-  function reposition() { if (active && !pointerDown && chain[index]) report(false); }
+  function reposition() { if (active && !pointerDown && chain[index]) paint(false); }
 
   function listen(on) {
     var method = on ? 'addEventListener' : 'removeEventListener';
@@ -432,7 +432,12 @@
       // Before anything else: the page goes back to how it was found. A preview that outlived the
       // pick would be a rule nobody asked for, hiding something with nothing on screen to undo it.
       restorePreview();
-      clear();
+      var previewSheet = doc.getElementById(PREVIEW_STYLE_ID);
+      if (previewSheet) previewSheet.remove();
+      if (box) box.remove();
+      if (label) label.remove();
+      if (style) style.remove();
+      box = label = style = null;
       chain = [];
       hovered = null;
       hoverPoint = null;

@@ -1,4 +1,17 @@
-The bundled EasyList, EasyPrivacy and EasyList China text files are unmodified
+The browser APK includes subscription URLs, this notice and license texts, but no
+filter-rule payloads. Rules are downloaded after the user enables filtering.
+All snapshots described below live in validation/fixtures/filter-lists/ for host
+regressions and the separate instrumentation APK; attribution headers are retained.
+
+Each built-in subscription tries its configured mirrorUrl before its upstream url.
+A mirror network failure or a response body that fails subscription validation
+causes fallback to the upstream url. Most mirrorUrl values use
+https://cdn.jsdmirror.cn/gh; EasyList Cookie instead uses its fanboy.co.nz mirror.
+cdn.jsdmirror.cn is only a mirror and delivery service, not an author, copyright
+holder or licensor of the subscription data. Upstream sources, authors and license
+terms are identified below.
+
+The EasyList, EasyPrivacy and EasyList China test fixtures are derived from
 snapshots retrieved from their official subscription URLs on 2026-09-09.
 Copyright: The EasyList authors (https://easylist.to/), including the EasyList
 China maintainers (https://github.com/easylist/easylistchina/).
@@ -11,55 +24,69 @@ https://easylist.to/pages/licence.html
 EasyList:
 https://easylist.to/easylist/easylist.txt
 Version 202609090137
-SHA-256 de9267c444f9fa12ca7c2a2f642dccae98b34830f5dd064d8d1234e3269a542f
+Original SHA-256 de9267c444f9fa12ca7c2a2f642dccae98b34830f5dd064d8d1234e3269a542f
+Fixture SHA-256 346a1fd49651c5813b373baa3930ed611509d8b0e25ba88000f642bb08452051
 
 EasyPrivacy:
 https://easylist.to/easylist/easyprivacy.txt
 Version 202609090137
-SHA-256 5314f07303dd6bda2799fe6d9fe7adc26e2b4313d5637a3281fceb31a04cfbeb
+Original SHA-256 5314f07303dd6bda2799fe6d9fe7adc26e2b4313d5637a3281fceb31a04cfbeb
+Fixture SHA-256 6a3b09275b58232aec4db1a2fb99a91b55e07ac9b3c48cca3f4a2a6d0ccc3194
 
 EasyList China:
 https://easylist-downloads.adblockplus.org/easylistchina.txt
 Version 202609090141
-SHA-256 d140f959127e9837e2f9ac042ad089a1bb408ce350e574a97d954254e5c0046c
+Original SHA-256 d140f959127e9837e2f9ac042ad089a1bb408ce350e574a97d954254e5c0046c
+Fixture SHA-256 bca91f6cc4131f6653cbe29aa5de550c8aa0a6e7a390e0ce7b378b3fc951c8bd
 
 Source repositories:
 https://github.com/easylist/easylist
 https://github.com/easylist/easylistchina
 
 Only the filtering syntax supported by Pure Browser is applied at runtime.
-The original list contents and attribution headers are retained.
+Attribution headers and all supported rules are retained. On 2026-12-01,
+Pure Browser removed network-rule lines rejected by its Rule::parse parser.
+Cosmetic rules, including their exceptions, were left intact. Upstream checksum
+and incremental-patch headers were removed from compacted files. Compacted
+entries list both Original SHA-256 and Fixture SHA-256; unmodified optional test
+snapshots list a single Original / Fixture SHA-256.
 
-Additional unmodified snapshots retrieved on 2026-11-14:
+Additional snapshots retrieved on 2026-11-14:
 
 CJX Annoyance, copyright cjx82630, LGPL-3.0 (LICENSE-LGPL-3.0.txt):
 https://raw.githubusercontent.com/cjx82630/cjxlist/master/cjx-annoyance.txt
 Version 202610011010
-SHA-256 f5afcf694eb62c42bdaa1294915f10a78577d1005c8d7a13b61a4808ccddb528
+Original SHA-256 f5afcf694eb62c42bdaa1294915f10a78577d1005c8d7a13b61a4808ccddb528
+Fixture SHA-256 81b83819645f043a1fa6fcf90eb35438f8cd00aab2a9a3543f277e2fa9ef9874
 Source: https://github.com/cjx82630/cjxlist
 
 AdGuard Mobile Ads, copyright AdGuard Software Ltd. and contributors:
 https://filters.adtidy.org/extension/chromium/filters/11.txt
 Version 2.0.73.45, updated 2026-11-13T14:09:07+00:00
-SHA-256 6532092ff058367076b5e7d696b43439660f4d5e525a7f25892c2034336548cb
+Original SHA-256 20cf90adb1b8f50f2739b4e2191419a85e10446051938c20b414bdc8cab7fd82
+Fixture SHA-256 e7575ad5934c88840028aaca8a5079e59b2af0c4d878217c2f68aa0a2a03cc96
 
+The following Mobile App Banners snapshot is retained unmodified (not compacted)
+as a test fixture. The app downloads this optional list when enabled.
 AdGuard Mobile App Banners, copyright AdGuard Software Ltd. and contributors:
 https://filters.adtidy.org/extension/chromium/filters/20.txt
 Version 2.0.34.25, updated 2026-11-13T19:08:15+00:00
-SHA-256 48a58233de1c7d6fd62b873dc03a2a7fb339ad3b2c6b087302881f4e8840ce3c
+Original / Fixture SHA-256 8d8885547ab7767b0d6306bb8aa9893379dae2873dfd7d96d7b3b4fbfba31654
 
 Both AdGuard lists retain their upstream GPL-3.0 notice (LICENSE-GPL-3.0.txt).
 These are the official Chromium subscription builds; platform conditions
-have already been resolved upstream, without modifying the files here.
+have already been resolved upstream.
 Source: https://github.com/AdguardTeam/AdGuardFilters
 
+The following EasyList Cookie snapshot is retained unmodified (not compacted)
+as a test fixture. The app downloads this optional list when enabled.
 EasyList Cookie, copyright The EasyList authors:
 https://secure.fanboy.co.nz/fanboy-cookiemonster.txt
 Last modified 2026-11-14 01:25 UTC
-SHA-256 3179bb2ebbd15b4ca6c625e1d0325b6b98a9fea127525a036ff8162d2ecbae9b
+Original / Fixture SHA-256 3179bb2ebbd15b4ca6c625e1d0325b6b98a9fea127525a036ff8162d2ecbae9b
 CC-BY-3.0, as stated by this snapshot (LICENSE-CC-BY-3.0.txt).
 Source: https://github.com/easylist/easylist
 
 The GNU GPL-3.0 text is also included for the terms incorporated by LGPL-3.0.
-No rule text has been modified. The upstream URLs supply future updates;
-their supported subset is applied by the existing filtering engine.
+The optional test snapshots remain unmodified. The upstream URLs supply future
+updates; their supported subset is applied by the existing filtering engine.

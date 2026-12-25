@@ -11,7 +11,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import threading
 import time
 from urllib.parse import parse_qs, urlsplit
@@ -111,9 +110,7 @@ class Regression(features.Regression):
         self.case = uuid.uuid4().hex
 
     def snapshot(self, name):
-        stem = self.output / (self.prefix + '-' + name)
-        stem.with_suffix('.xml').write_text(ux.nodes()[1], encoding="utf-8")
-        stem.with_suffix('.png').write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))
+        ux.snapshot((self.output / (self.prefix + '-' + name)).with_suffix(''))
 
     def switch(self, root=None):
         root = root if root is not None else ux.nodes()[0]

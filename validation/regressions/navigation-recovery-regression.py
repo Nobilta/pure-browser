@@ -6,7 +6,6 @@ import importlib.util
 import json
 from pathlib import Path
 import socket
-import subprocess
 import threading
 import time
 
@@ -42,7 +41,14 @@ def main():
                     return
             body = ("<!doctype html><meta name='viewport' content='width=device-width'>"
                     "<h1>Pure navigation loaded</h1><a href='/slow?link'>Slow link</a>"
-                    "<form action='/slow?post' method='post'><button>Slow POST</button></form>").encode()
+                    "<form action='/slow?post' method='post'><button>Slow POST</button></form>")
+            if self.path == '/recover':
+                body += ("<title>Recovered form</title><input id='draft' autocomplete='off'>"
+                         "<button onclick=\"document.getElementById('draft').value='Unsaved draft';"
+                         "this.textContent='Draft prepared'\">Prepare draft</button>")
+            elif self.path == '/other':
+                body += "<h2>Other document</h2>"
+            body = body.encode()
             self.send_response(200)
             self.send_header('Content-Type', 'text/html; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
@@ -65,10 +71,7 @@ def main():
         print('PASS:', message, flush=True)
 
     def snapshot(name):
-        path = Path(str(output) + '-' + name)
-        root, raw = ux.nodes()
-        path.with_suffix('.xml').write_text(raw, encoding='utf-8')
-        path.with_suffix('.png').write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p']))
+        root, _ = ux.snapshot(Path(str(output) + '-' + name).with_suffix(''))
         return root
 
     def progress_before_headers(name):
@@ -85,6 +88,11 @@ def main():
         ux.expect('Pure navigation loaded', timeout=15)
         ux.expect(STRINGS['recovery_network'], present=False)
         ux.expect(STRINGS['cd_reload'], timeout=10)
+
+    def navigate_in_tab(url):
+        ux.tap_resource('ui_edit_address')
+        ux.set_text(url)
+        ux.tap_resource('omnibar_visit')
 
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     port = server.server_port
@@ -107,6 +115,12 @@ def main():
         ux.expect(STRINGS['recovery_retry'])
         snapshot('failed')
         record('first failed document commit retains the built-in recovery page')
+        ux.tap(STRINGS['site_settings'])
+        ux.expect(STRINGS['site_javascript'])
+        snapshot('site-settings')
+        ux.adb('shell', 'input', 'keyevent', '4')
+        ux.expect(STRINGS['recovery_retry'])
+        record('recovery opens the failed website settings and Back returns to recovery')
         ux.tap(STRINGS['recovery_retry'])
         time.sleep(1)
         ux.expect(STRINGS['recovery_network'])
@@ -118,6 +132,18 @@ def main():
         ux.expect(STRINGS['recovery_network'])
         loaded()
         record('a successful retry dismisses recovery after replacement content is available')
+        ux.tap('Prepare draft')
+        ux.expect('Unsaved draft')
+        ux.launch(base + '/other')
+        ux.expect('Other document')
+        prefixes = tuple(label.split('%1$d')[0] for label in ux.resource_labels('tabs_count'))
+        root, _ = ux.nodes()
+        ux.tap_node(next(n for n in root.iter('node') if ux.visible(n)
+                         and n.get('content-desc', '').startswith(prefixes)))
+        ux.tap('Recovered form')
+        ux.expect('Draft prepared')
+        ux.expect('Unsaved draft')
+        record('the recovered document retains its live DOM and unsaved form across a tab switch')
         request_seen.clear(); release_response.clear()
         # An incoming VIEW intent opens a new tab when an article is already selected.
         # Stop/re-submit needs the existing form document, so navigate within this tab.
@@ -136,6 +162,27 @@ def main():
         progress_before_headers('post-after-stop')
         loaded()
         record('a POST form can start loading again after Stop')
+        navigate_in_tab(base + '/')
+        loaded()
+        for _ in range(2):
+            navigate_in_tab(base)
+            loaded()
+            ux.tap_resource('ui_edit_address')
+            root, _ = ux.nodes()
+            field = next(n for n in root.iter('node') if n.get('class') == 'android.widget.EditText')
+            assert field.get('text') == base + '/', 'Document callbacks did not update the canonical address'
+            ux.tap_resource('ui_finish_address_editing')
+        snapshot('bare-host-revisited')
+        record('revisiting a bare host in the same tab accepts canonical document callbacks')
+        navigate_in_tab('https://dead.invalid')
+        ux.expect(STRINGS['recovery_network'], timeout=20)
+        ux.expect(STRINGS['recovery_retry'])
+        ux.expect(STRINGS['cd_reload'])
+        snapshot('bare-host-error')
+        record('a failed bare host shows browser recovery despite canonical callback spelling')
+        navigate_in_tab(base)
+        loaded()
+        record('successful navigation after a bare-host failure clears recovery')
     except Exception as error:
         result['error'] = str(error)
         snapshot('failure')

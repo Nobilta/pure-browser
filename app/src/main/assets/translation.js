@@ -83,12 +83,12 @@
     }
   }
 
-  function isSkipped(element, root) {
+  function isSkipped(element, root, retainHidden) {
     var node = element;
     while (node) {
       // SVG elements report lower-case tag names while the HTML table above is upper-case.
       if (SKIP[node.tagName && node.tagName.toUpperCase()] || isEditable(node)) return true;
-      if (node.getAttribute && (node.getAttribute('aria-hidden') === 'true' ||
+      if (node.getAttribute && ((!retainHidden && node.getAttribute('aria-hidden') === 'true') ||
           node.getAttribute('role') === 'button' || node.getAttribute('translate') === 'no')) return true;
       try {
         if (node.matches && node.matches('nav,aside,button')) return true;
@@ -349,6 +349,7 @@
       totalGroups: state.compareTotalGroups,
       doneGroups: state.compareDoneGroups,
       pending: pending,
+      truncated: state.compareTruncated,
       complete: state.compareActive &&
         state.compareDoneGroups >= state.compareTotalGroups &&
         state.compareReady.size === 0 && pending === 0
@@ -474,7 +475,14 @@
     var rootNode = nearestGroupRoot(target);
     if (!rootNode) return null;
     state.compareBlocks.forEach(function (entry) {
-      if (entry.root && entry.root.isConnected && entry.root.contains(rootNode)) rootNode = entry.root;
+      if (!entry.root || !entry.root.isConnected || entry.root === rootNode || !entry.root.contains(rootNode)) return;
+      // A block element between the group root and the changed node splits its text into a
+      // separate group, so changes inside it (including nested block children) cannot merge
+      // into or split the ancestor's own run. Rescan only the nearest enclosing block root.
+      for (var cursor = rootNode; cursor && cursor !== entry.root; cursor = cursor.parentElement) {
+        if (cursor.nodeType === 1 && isBlockElement(cursor)) return;
+      }
+      rootNode = entry.root;
     });
     return rootNode;
   }
@@ -527,7 +535,9 @@
           var changed = Array.prototype.some.call(mutation.addedNodes, function (node) {
             return !isTranslationNode(node);
           }) || Array.prototype.some.call(mutation.removedNodes, function (node) {
-            return !isTranslationNode(node);
+            if (!isTranslationNode(node)) return true;
+            var entry = state.compareBlocks.get(Number(node.getAttribute('data-pure-translation')));
+            return entry && entry.translation === node && !node.isConnected;
           });
           if (changed) {
             affected(mutation.target);
@@ -567,8 +577,6 @@
     state.compareTruncated = false;
     state.compareTranslated = false;
     state.compareActive = false;
-    var style = document.getElementById('__pureTranslationStyle');
-    if (style) style.remove();
     state.compareRestoring = false;
     return true;
   };
@@ -596,15 +604,6 @@
       totalCharacters: state.compareTotalCharacters,
       totalGroups: state.compareTotalGroups,
       truncated: state.compareTruncated,
-    });
-  };
-
-  window.__pureTranslateCompareCollect = function () {
-    var started = JSON.parse(window.__pureTranslateCompareStart());
-    return JSON.stringify({
-      items: [],
-      total: started.totalCharacters,
-      truncated: started.truncated,
     });
   };
 
@@ -642,6 +641,21 @@
       count++;
     }
     return count;
+  };
+
+  // A tab switch can cancel the native callback after JS has already taken the work.
+  window.__pureTranslateResume = function (knownIds) {
+    var known = new Set(knownIds);
+    state.compareBlocks.forEach(function (entry) {
+      if (entry.pending) {
+        entry.pending = false;
+        markCompareReady(entry);
+      }
+    });
+    state.nodes.forEach(function (entry, id) {
+      if (!entry.translated && !known.has(id)) entry.invalidated = true;
+    });
+    state.replaceDirty = true;
   };
 
   window.__pureTranslateCompareStatus = function () {
@@ -714,12 +728,62 @@
     return JSON.stringify(ids);
   };
 
-  function isReplaceEligible(entry) {
+  function isReplaceEligible(entry, retainHidden) {
     var root = document.body || document.documentElement;
     var node = entry && entry.node;
     var parent = node && node.parentElement;
     return !!(root && node && node.isConnected && root.contains(node) && parent &&
-      !isSkipped(parent, root) && isVisible(parent));
+      !isSkipped(parent, root, retainHidden) && (retainHidden || isVisible(parent)));
+  }
+
+  function scanReplaceNodes(root, total, removedIds) {
+    var items = [];
+    var truncated = false;
+    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
+    while (walker.nextNode()) {
+      var node = walker.currentNode;
+      var raw = node.nodeValue;
+      var core = raw.trim();
+      if (!core) continue;
+      var parent = node.parentElement;
+      if (!parent || isSkipped(parent, root) || !isVisible(parent)) continue;
+      var id = state.nodeIds.get(node);
+      var entry = state.nodes.get(id);
+      if (entry && (entry.translated ? raw === entry.applied : raw === entry.raw && !entry.invalidated)) continue;
+
+      var previousLength = entry ? entry.raw.trim().length : 0;
+      var nextTotal = total - previousLength + core.length;
+      if (raw.length > 5000 || (entry && nextTotal > 60000)) {
+        if (entry) {
+          total -= previousLength;
+          state.nodes.delete(id);
+          state.nodeIds.delete(node);
+          removedIds.push(id);
+        }
+        truncated = true;
+        continue;
+      }
+      if (!entry && (state.nodes.size >= 1200 || nextTotal > 60000)) { truncated = true; break; }
+
+      var start = raw.indexOf(core);
+      if (!entry) {
+        id = state.nextId++;
+        entry = { node: node, version: 0 };
+        state.nodes.set(id, entry);
+        state.nodeIds.set(node, id);
+      }
+      entry.raw = raw;
+      entry.leading = raw.slice(0, start);
+      entry.trailing = raw.slice(start + core.length);
+      entry.translated = false;
+      entry.applied = null;
+      entry.invalidated = false;
+      entry.version++;
+      items.push({ id: id, text: core, visible: isNearViewport(parent), version: entry.version });
+      total = nextTotal;
+    }
+    state.replaceTotal = total;
+    return { items: items, total: total, truncated: truncated };
   }
 
   window.__pureTranslateCollect = function () {
@@ -735,40 +799,8 @@
     var root = document.body || document.documentElement;
     if (!root) return JSON.stringify({ items: [], total: 0, truncated: false });
 
-    var items = [];
-    var total = 0;
-    var truncated = false;
-    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-    while (walker.nextNode()) {
-      var node = walker.currentNode;
-      var raw = node.nodeValue;
-      if (!raw || !raw.trim()) continue;
-      var parent = node.parentElement;
-      if (!parent || isSkipped(parent, root) || !isVisible(parent)) continue;
-      if (raw.length > 5000) { truncated = true; continue; }
-      var core = raw.trim();
-      if (!core) continue;
-      var start = raw.indexOf(core);
-      var leading = start > 0 ? raw.slice(0, start) : '';
-      var trailing = raw.slice(start + core.length);
-      if (items.length >= 1200 || total + core.length > 60000) { truncated = true; break; }
-      var id = state.nextId++;
-      state.nodes.set(id, {
-        node: node,
-        raw: raw,
-        leading: leading,
-        trailing: trailing,
-        element: parent,
-        translated: false,
-        applied: null,
-        version: 1,
-      });
-      state.nodeIds.set(node, id);
-      items.push({ id: id, text: core, visible: isNearViewport(parent), version: 1 });
-      total += core.length;
-    }
+    var result = scanReplaceNodes(root, 0, []);
     state.translated = false;
-    state.replaceTotal = total;
     state.replaceActive = state.nodes.size > 0;
     state.replaceDirty = false;
     if ('MutationObserver' in window) {
@@ -795,7 +827,7 @@
         });
       }
     }
-    return JSON.stringify({ items: items, total: total, truncated: truncated });
+    return JSON.stringify(result);
   };
 
   window.__pureTranslateApply = function (items) {
@@ -844,78 +876,21 @@
     state.replaceDirty = false;
     var root = document.body || document.documentElement;
     if (!root) return JSON.stringify({ items: [], total: state.replaceTotal, truncated: false });
-    var items = [];
     var total = state.replaceTotal;
-    var truncated = false;
     var removedIds = [];
     state.nodes.forEach(function (entry, id) {
-      if (isReplaceEligible(entry) && entry.node.nodeValue && entry.node.nodeValue.trim()) return;
+      // A collapsed section can keep an unchanged translation for when it opens again.
+      var retained = entry.translated && entry.node.nodeValue === entry.applied;
+      if (isReplaceEligible(entry, retained) && entry.node.nodeValue && entry.node.nodeValue.trim()) return;
       if (entry.translated && entry.node.nodeValue === entry.applied) entry.node.nodeValue = entry.raw;
       total = Math.max(0, total - entry.raw.trim().length);
       state.nodes.delete(id);
       state.nodeIds.delete(entry.node);
       removedIds.push(id);
     });
-    var walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, null);
-    while (walker.nextNode()) {
-      var node = walker.currentNode;
-      var raw = node.nodeValue;
-      if (!raw || !raw.trim()) continue;
-      var parent = node.parentElement;
-      if (!parent || isSkipped(parent, root) || !isVisible(parent)) continue;
-      var core = raw.trim();
-      if (!core) continue;
-      var start = raw.indexOf(core);
-      var leading = start > 0 ? raw.slice(0, start) : '';
-      var trailing = raw.slice(start + core.length);
-      var existingId = state.nodeIds.get(node);
-      if (existingId != null) {
-        var entry = state.nodes.get(existingId);
-        if (!entry) {
-          state.nodeIds.delete(node);
-          continue;
-        }
-        if (entry.translated && node.nodeValue === entry.applied) continue;
-        if (entry.raw === raw && !entry.translated && !entry.invalidated) continue;
-        if (core.length > 5000 || total - entry.raw.trim().length + core.length > 60000) {
-          total = Math.max(0, total - entry.raw.trim().length);
-          state.nodes.delete(existingId);
-          state.nodeIds.delete(node);
-          removedIds.push(existingId);
-          truncated = true;
-          continue;
-        }
-        total = Math.max(0, total - entry.raw.trim().length) + core.length;
-        entry.raw = raw;
-        entry.leading = leading;
-        entry.trailing = trailing;
-        entry.text = core;
-        entry.translated = false;
-        entry.applied = null;
-        entry.version++;
-        entry.invalidated = false;
-      } else {
-        if (core.length > 5000) { truncated = true; continue; }
-        if (state.nodes.size >= 1200 || total + core.length > 60000) { truncated = true; break; }
-        var id = state.nextId++;
-        state.nodes.set(id, {
-          node: node,
-          raw: raw,
-          leading: leading,
-          trailing: trailing,
-          element: parent,
-          translated: false,
-          applied: null,
-          version: 1,
-        });
-        state.nodeIds.set(node, id);
-        existingId = id;
-        total += core.length;
-      }
-      items.push({ id: existingId, text: core, visible: isNearViewport(parent), version: state.nodes.get(existingId).version });
-    }
-    state.replaceTotal = total;
-    return JSON.stringify({ items: items, total: total, truncated: truncated, removedIds: removedIds });
+    var result = scanReplaceNodes(root, total, removedIds);
+    result.removedIds = removedIds;
+    return JSON.stringify(result);
   };
 
   window.__pureTranslateRestore = function () {
@@ -948,5 +923,22 @@
   window.__pureTranslateSelection = function () {
     var selection = window.getSelection();
     return selection ? String(selection).trim() : '';
+  };
+
+  // Reading uses an original-text copy. Never restore the live page: its observers,
+  // forms, scroll position and in-flight translation still belong to the browser.
+  window.__pureTranslateOriginalDocument = function () {
+    var copy = document.cloneNode(true);
+    var source = document.createTreeWalker(document, NodeFilter.SHOW_TEXT, null);
+    var target = copy.createTreeWalker(copy, NodeFilter.SHOW_TEXT, null);
+    while (source.nextNode() && target.nextNode()) {
+      var id = state.nodeIds.get(source.currentNode);
+      var entry = id != null ? state.nodes.get(id) : null;
+      if (entry && entry.translated && source.currentNode.nodeValue === entry.applied) {
+        target.currentNode.nodeValue = entry.raw;
+      }
+    }
+    copy.querySelectorAll('pure-translation-block').forEach(function (node) { node.remove(); });
+    return copy;
   };
 })();

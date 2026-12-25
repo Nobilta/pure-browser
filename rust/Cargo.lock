@@ -11,6 +11,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "browser_native"
+version = "0.1.0"
+dependencies = [
+ "adblock",
+ "url_utils",
+]
+
+[[package]]
 name = "bytes"
 version = "1.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -360,7 +368,6 @@ name = "url_utils"
 version = "0.1.0"
 dependencies = [
  "jni",
- "site_identity",
 ]
 
 [[package]]

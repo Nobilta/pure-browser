@@ -1,5 +1,5 @@
 [workspace]
-members = ["adblock", "url_utils", "site_identity"]
+members = ["adblock", "url_utils", "site_identity", "browser_native"]
 resolver = "2"
 
 [profile.release]
@@ -16,4 +16,11 @@ opt-level = 3
 
 # Source highlighting scans large HTML/JS/CSS documents; optimize its lexer for speed.
 [profile.release.package.url_utils]
+opt-level = 3
+
+[profile.release.package.browser_native]
+opt-level = 3
+
+# The compact PSL is a hot lookup table; optimize its small traversal loop for speed.
+[profile.release.package.site_identity]
 opt-level = 3

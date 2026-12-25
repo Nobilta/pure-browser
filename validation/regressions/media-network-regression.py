@@ -2,23 +2,108 @@
 """Exercise selected media authentication, certificate decisions and failed seeks on an emulator."""
 import argparse
 import base64
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler
 import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import re
-import ssl
+import sys
 import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from tools.fixture_server import fixture_server, reverse_fixture_port
 spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py')
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 PORT, TLS_PORT = 8881, 8882
 BASE = f'http://127.0.0.1:{PORT}'
+# WebView 145 retries a refused byte range for over 30 seconds before raising MEDIA_ERR_NETWORK.
+RANGE_ERROR_TIMEOUT = 60
+
+
+def first_telemetry_sample(telemetry, case, sample):
+    return next((s for s in list(telemetry)
+                 if s.get('case') == case and s.get('sample') == sample), None)
+
+
+def latest_telemetry_sample(telemetry, case, sample):
+    return next((s for s in reversed(list(telemetry))
+                 if s.get('case') == case and s.get('sample') == sample), None)
+
+
+def wait_for_telemetry(telemetry, case, sample, timeout=10, predicate=None, since=None, description='first sample'):
+    """Bounded wait for telemetry tagged with this scenario's case and probe sample id."""
+    deadline = time.monotonic() + timeout
+    latest = None
+    while True:
+        rows = [s for s in list(telemetry)
+                if s.get('case') == case and s.get('sample') == sample
+                and (since is None or s.get('receivedAt', 0) >= since)]
+        latest = rows[-1] if rows else None
+        if rows:
+            if predicate is None:
+                return rows[0]
+            matched = next((s for s in rows if predicate(s)), None)
+            if matched is not None:
+                return matched
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f'Media telemetry timeout ({description}): case={case} sample={sample} last={latest}')
+        time.sleep(.2)
+
+
+def media_error_or_stopped(sample):
+    """After a failed Range response the video must report a media error or a non-playing state."""
+    return bool(sample.get('video')) and (
+        sample.get('error') in (1, 2, 3, 4) or sample.get('playing') is False)
+
+
+def check_failed_seek(requests, telemetry, case, sample, document, timeout=RANGE_ERROR_TIMEOUT):
+    deadline = time.monotonic() + min(10, timeout)
+    while True:
+        failed_at = next((e['respondedAt'] for e in list(requests)
+                          if e.get('case') == case and e.get('path') == '/media.mp4' and e.get('range')
+                          and e.get('status') == 403 and 'respondedAt' in e), None)
+        if failed_at is not None:
+            break
+        assert time.monotonic() < deadline, 'Seek did not receive a failing Range response'
+        time.sleep(.2)
+    state = wait_for_telemetry(telemetry, case, sample, timeout=timeout, since=failed_at,
+                               predicate=media_error_or_stopped, description='post-range-failure state')
+    assert state['document'] == document and state['url'] == BASE + '/media.mp4?case=' + case, state
+    # Play opens the media URL in a child tab. Check the active document before Back
+    # returns to the separate fixture tab that supplied the candidate.
+    ux.web_view()
+    ux.expect('Unable to open this page', present=False)
+    ux.adb('shell', 'input', 'keyevent', '4')
+    ux.expect('Network media fixture', present=True, timeout=6)
+    return state
+
+
+def wait_for_auth_prompt(telemetry, case, sample, dialog_open, timeout=15):
+    """Handle both dialog-before-sample and sample-before-dialog, never StopIteration.
+
+    `dialog_open` is a zero-argument callable returning whether the auth dialog is visible.
+    Returns (before_login_sample, dialog_before_sample_bool).
+    """
+    deadline = time.monotonic() + timeout
+    dialog_before_sample = None
+    while True:
+        is_open = dialog_open()
+        sample_row = first_telemetry_sample(telemetry, case, sample)
+        if is_open and dialog_before_sample is None:
+            dialog_before_sample = sample_row is None
+        if is_open and sample_row is not None:
+            return latest_telemetry_sample(telemetry, case, sample), dialog_before_sample
+        if time.monotonic() >= deadline:
+            raise AssertionError(f'Authentication prompt/sample timeout: case={case} sample={sample} '
+                                 f'dialogOpen={is_open} sampleRow={sample_row}')
+        time.sleep(.2)
 
 
 def run(serial, cases):
@@ -29,18 +114,25 @@ def run(serial, cases):
     result = {'serial': serial, 'apkSha256': ux.adb('shell', 'sha256sum', apk).split()[0],
               'webView': ux.adb('shell', 'dumpsys', 'webviewupdate'), 'checks': [], 'requests': [],
               'testSha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), 'error': None}
-    armed, failed_ranges, renewed, telemetry = set(), set(), set(), []
+    armed, failed_ranges, renewed, telemetry = set(), {}, set(), []
     media = ROOT / 'results/large.mp4'
     assert media.exists(), 'Run create-large-media-fixtures.py first'
+    # The sparse file has all playable samples at its end. Keep the second half
+    # out of WebView's buffer until we request a seek into it.
+    fail_from = media.stat().st_size - (ROOT / 'fixtures/player-sample.mp4').stat().st_size // 2
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_): pass
 
         def do_POST(self):
-            if urlparse(self.path).path != '/state': self.send_error(404); return
+            parsed = urlparse(self.path)
+            if parsed.path != '/state': self.send_error(404); return
             count = int(self.headers.get('Content-Length', '0'))
             assert count <= 8192
-            telemetry.append(json.loads(self.rfile.read(count)))
+            payload = json.loads(self.rfile.read(count))
+            payload['case'] = parse_qs(parsed.query).get('case', [''])[0]
+            payload['receivedAt'] = time.time()
+            telemetry.append(payload)
             self.send_response(204); self.end_headers()
 
         def do_GET(self):
@@ -60,7 +152,7 @@ def run(serial, cases):
             rng = self.headers.get('Range', '')
             authorization = self.headers.get('Authorization', '')
             authenticated = authorization == 'Basic ' + base64.b64encode(b'test:renewed' if case in renewed else b'test:pure').decode()
-            event = {'case': case, 'referer': ref, 'range': rng, 'authenticated': authenticated,
+            event = {'case': case, 'receivedAt': time.time(), 'referer': ref, 'range': rng, 'authenticated': authenticated,
                      'host': self.headers.get('Host', ''),
                      'tls': self.server.server_port == TLS_PORT, 'armed': case in armed,
                      'path': parsed.path, 'cookie': self.headers.get('Cookie', ''), 'hasAuthorization': bool(authorization)}
@@ -98,12 +190,16 @@ def run(serial, cases):
             if ref != BASE + '/watch?case=' + case:
                 event['status'] = 403
                 self.send_error(403, 'Original source required'); return
-            if case in failed_ranges and rng:
-                event['status'] = 403
-                self.send_error(403, 'Seek failed'); return
             size = media.stat().st_size
             match = re.fullmatch(r'bytes=(\d+)-(\d*)', rng)
             start, end = (int(match[1]), min(int(match[2]) if match[2] else size - 1, size - 1)) if match else (0, size - 1)
+            if case in failed_ranges and match and start >= fail_from:
+                if not failed_ranges[case].wait(60):
+                    return
+                event['status'] = 403
+                self.send_error(403, 'Seek failed')
+                event['respondedAt'] = time.time()
+                return
             if match: end = min(end, start + 64 * 1024 - 1)
             event['status'] = 206 if match else 200
             self.send_response(event['status']); self.send_header('Content-Type', 'video/mp4')
@@ -121,54 +217,58 @@ def run(serial, cases):
                         if not match: time.sleep(.01)
             except (BrokenPipeError, ConnectionResetError): pass
 
-    servers = [ThreadingHTTPServer(('127.0.0.1', PORT), Handler)]
-    if 'tls' in cases:
-        tls = ThreadingHTTPServer(('127.0.0.1', TLS_PORT), Handler)
-        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-        context.load_cert_chain(ROOT / 'results/referrer-tls-cert.pem', ROOT / 'results/referrer-tls-key.pem')
-        tls.socket = context.wrap_socket(tls.socket, server_side=True)
-        servers.append(tls)
-    for server in servers:
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        ux.adb('reverse', f'tcp:{server.server_port}', f'tcp:{server.server_port}')
-
-    def set_text(value, index=0):
-        fields = [n for n in ux.nodes()[0].iter('node') if ux.visible(n) and n.get('class') == 'android.widget.EditText']
-        ux.tap_node(fields[index])
+    def set_text(value, resource):
+        labels = ux.resource_labels(resource)
+        def field():
+            return next(n for n in ux.nodes()[0].iter('node') if ux.visible(n)
+                        and n.get('class') == 'android.widget.EditText'
+                        and any(child.get('content-desc') in labels for child in n.iter()))
+        # The console has both a search box and a command field. Select by its
+        # accessible label so telemetry code is actually executed, not searched for.
+        ux.tap_node(field())
         deadline = time.monotonic() + 4
         while True:
-            fields = [n for n in ux.nodes()[0].iter('node') if ux.visible(n) and n.get('class') == 'android.widget.EditText']
-            if fields[index].get('focused') == 'true': break
+            if field().get('focused') == 'true': break
             assert time.monotonic() < deadline, 'Input did not receive focus'
             time.sleep(.1)
-        if value in ('test', 'pure', 'renewed'):
-            ux.adb('shell', 'input', 'text', value)
-        else:
-            receipt = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-                             'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(value.encode()).decode())
-            assert 'Text entered' in receipt, receipt
+        receipt = ux.set_text(value)
+        assert 'Text entered' in receipt, receipt
+        if resource == 'ui_enter_a_javascript_command':
+            assert field().get('text') == value, 'Console command was not entered'
 
 
+    # Submit while the keyboard is stable; hiding it first moves the dialog during
+    # coordinate-based input. Wait for the prompt to close before probing playback.
     def probe(case, seek=False, expect_playing=True, reset=False, login=False):
         ux.tap('Menu'); ux.expect_menu(); time.sleep(.5)
         ux.menu_item('More tools'); ux.expect('Developer tools'); time.sleep(.4)
         ux.tap('Developer tools'); ux.expect('Console'); time.sleep(.4); ux.tap('Console')
         sample = str(time.time_ns())
-        # The small encoded samples can all be buffered despite the sparse 1 GiB file.
-        # Clear that buffer when testing a failed Range, so seeking must reach the server.
+        samples = (RANGE_ERROR_TIMEOUT + 10) * 2 if seek and case in failed_ranges else 60
         script = "(()=>{window.__networkDocument??=String(Math.random());const v=document.querySelector('video');" + ('v?.load();' if reset else '') + (
             'if(v&&Number.isFinite(v.duration))v.currentTime=v.duration*.85;' if seek else '') + \
-            "v?.play().catch(()=>{});let n=0;const t=setInterval(()=>{fetch('/state',{method:'POST',body:JSON.stringify({sample:" + json.dumps(sample) + \
-            ",document:window.__networkDocument,video:!!v,ready:v?.readyState,playing:v?.paused===false,position:v?.currentTime,error:v?.error?.code})});if(++n>=60)clearInterval(t)},500)})()"
-        set_text(script); ux.tap('Run')
+            "v?.play().catch(()=>{});let n=0;const t=setInterval(()=>{fetch('/state?case=' + " + json.dumps(case) + \
+            ",{method:'POST',body:JSON.stringify({sample:" + json.dumps(sample) + \
+            ",document:window.__networkDocument,url:location.href,video:!!v,ready:v?.readyState,playing:v?.paused===false,position:v?.currentTime,error:v?.error?.code})});if(++n>=" + str(samples) + ")clearInterval(t)},500)})()"
+        set_text(script, 'ui_enter_a_javascript_command')
+        if seek and case in failed_ranges:
+            failed_ranges[case].set()
+        ux.tap('Run')
+        dialog_before_sample = None
+        before_login = None
         if login:
-            ux.expect('Authentication required', timeout=10)
-            before_login = next(s for s in reversed(telemetry) if s.get('sample') == sample)
-            set_text('test'); set_text('renewed', 1)
-            ux.adb('shell', 'input', 'keyevent', '4'); ux.tap('Sign in')
+            # Cover both dialog-first and first-sample-first orderings without StopIteration.
+            before_login, dialog_before_sample = wait_for_auth_prompt(
+                telemetry, case, sample, lambda: ux.match(ux.nodes()[0], 'Authentication required') is not None,
+                timeout=15)
+            set_text('test', 'ui_username'); set_text('renewed', 'ui_password')
+            ux.tap('Sign in', wait_for='Authentication required', present=False)
+        else:
+            wait_for_telemetry(telemetry, case, sample, timeout=10, description='first sample of scenario')
         deadline = time.monotonic() + 15
+        state = None
         while True:
-            state = next((s for s in reversed(telemetry) if s.get('sample') == sample), None)
+            state = latest_telemetry_sample(telemetry, case, sample)
             if state and (not expect_playing or state.get('playing') and state.get('ready', 0) >= 3 and state.get('position', 0) > .2): break
             assert time.monotonic() < deadline, {'state': state, 'requests': result['requests'][-10:]}
             time.sleep(.2)
@@ -176,18 +276,28 @@ def run(serial, cases):
             assert state['document'] == before_login['document'], 'Authentication replaced the document'
             assert state['position'] >= before_login['position'] - .5, (before_login, state)
         for _ in range(6):
-            ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(.3)
             if ux.match(ux.nodes()[0], 'Edit address') is not None: break
+            ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(.3)
+        ux.expect('Edit address')
+        if login:
+            state = dict(state, dialogBeforeSample=dialog_before_sample)
         return state
 
-    ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
-    # Let tab restoration finish before delivering a new VIEW intent; otherwise a
-    # restored fixture with the same heading can satisfy the first page assertion.
-    ux.launch(); ux.expect('Edit address', timeout=10); time.sleep(1)
+    fixtures = ExitStack()
     try:
+        for port in ([PORT, TLS_PORT] if 'tls' in cases else [PORT]):
+            fixtures.enter_context(fixture_server(port, Handler, tls=port == TLS_PORT))
+            fixtures.enter_context(reverse_fixture_port(ux.adb, port))
+        ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
+        # Wait for the browser before delivering a VIEW intent. A navigation homepage
+        # has its own search field and hides the address bar; Menu exists in both
+        # homepage and restored-page layouts. Startup failures still clean up servers.
+        ux.launch(); ux.expect('Menu', timeout=10); time.sleep(1)
         prompted = set()
         for name in cases:
             case = name + '-' + str(time.time_ns())
+            if name == 'range':
+                failed_ranges[case] = threading.Event()
             ux.launch(BASE + '/watch?case=' + case); ux.expect('Network media fixture')
             if name == 'cookies':
                 ux.tap('Native redirect'); ux.expect('Cookie returned')
@@ -196,17 +306,19 @@ def run(serial, cases):
             ux.menu_item('Cast'); ux.expect('Choose media to cast'); armed.add(case)
             labels = base64.b64encode(json.dumps(sorted(ux.resource_labels('cast_play'))).encode()).decode()
             receipt = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-                             'com.mybrowser.validation.FastUiDump', 'tapInRow', ' · media.mp4', labels)
+                             'com.purebrowser.validation.FastUiDump', 'tapInRow', ' · media.mp4', labels)
             assert 'Tapped row action' in receipt, receipt
             if name.startswith('auth') and name not in prompted:
                 prompted.add(name)
-                ux.expect('Authentication required'); set_text('test'); set_text('pure', 1)
-                ux.adb('shell', 'input', 'keyevent', '4'); ux.tap('Sign in')
+                ux.expect('Authentication required'); set_text('test', 'ui_username'); set_text('pure', 'ui_password')
+                ux.tap('Sign in', wait_for='Authentication required', present=False)
             elif name == 'tls' and name not in prompted:
                 prompted.add(name)
                 ux.expect('SSL certificate verification failed'); ux.tap('Continue anyway (unsafe)')
             if name == 'cookies':
-                ux.expect('Cookie returned')
+                ux.expect('Cookie returned', timeout=15)
+                returns = [e for e in result['requests'] if e['case'] == case and e['path'] == '/cookie-final.mp4']
+                assert {e['armed'] for e in returns if e['status'] == 200} == {False, True}, returns
                 hops = [e for e in result['requests'] if e['case'] == case and e['path'] == '/cookie-hop']
                 assert len(hops) >= 2 and all('return_' not in e['cookie'] for e in hops), hops
                 result['checks'].append({'case': name, 'nativeAndIntercepted': True})
@@ -225,15 +337,11 @@ def run(serial, cases):
                 result['checks'].append({'case': name, 'before': state, 'after': after})
                 print('PASS:', name, flush=True)
                 continue
-            if name == 'range': failed_ranges.add(case)
-            state = probe(case, seek=True, expect_playing=name != 'range', reset=name == 'range')
+            initial_document = state['document']
+            state = probe(case, seek=True, expect_playing=name != 'range')
             if name == 'range':
                 assert state.get('video'), state
-                deadline = time.monotonic() + 10
-                while not any(e.get('status') == 403 and e['case'] == case for e in result['requests']):
-                    assert time.monotonic() < deadline, 'Seek did not issue a failing request'
-                    time.sleep(.2)
-                ux.expect('Unable to open this page', present=False)
+                state = check_failed_seek(result['requests'], telemetry, case, state['sample'], initial_document)
             else:
                 requests = [e for e in result['requests'] if e['case'] == case and e['armed']]
                 assert any(e['range'] and e.get('status') == 206 for e in requests), requests
@@ -243,10 +351,12 @@ def run(serial, cases):
     except Exception as error:
         result['error'] = repr(error); raise
     finally:
-        (ROOT / ('results/media-network-' + serial + '.json')).write_text(json.dumps(result, indent=2))
-        for server in servers:
-            server.shutdown(); server.server_close()
-            ux.adb('reverse', '--remove', f'tcp:{server.server_port}')
+        for gate in failed_ranges.values():
+            gate.set()
+        try:
+            (ROOT / ('results/media-network-' + serial + '.json')).write_text(json.dumps(result, indent=2), encoding='utf-8')
+        finally:
+            fixtures.close()
 
 
 if __name__ == '__main__':

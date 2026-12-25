@@ -6,6 +6,8 @@
   var stringify = JSON.stringify.bind(JSON);
   var supportsCss = W.CSS && typeof W.CSS.supports === 'function' ? W.CSS.supports.bind(W.CSS) : null;
   var stringifyJson = stringify;
+  var createRecord = Object.create.bind(Object);
+  var assign = Object.assign.bind(Object);
   var now = function () { return (W.performance && performance.now) ? performance.now() : Date.now(); };
   var isTop = false;
   try { isTop = W.top === W; } catch (e) { isTop = false; }
@@ -21,6 +23,7 @@
   var seq = 0;
   var stopped = false;
   var bridge = null;
+  var bridgePost = null;
   var queue = [];
   var queueChars = 0;
   var reads = Object.create(null);
@@ -30,7 +33,14 @@
   function bridgeObject() {
     try {
       var b = W[config.bridge];
-      return (b && typeof b.postMessage === 'function') ? b : null;
+      if (!b) return null;
+      // The injected bridge object is reachable by page script, which can replace postMessage
+      // with a wrapper, or replace Function.prototype.call. Freeze the method, bound to this
+      // object, here so no later lookup can read a payload's token.
+      var post = b.postMessage;
+      if (typeof post !== 'function') return null;
+      bridgePost = post.bind(b);
+      return b;
     } catch (e) { return null; }
   }
   function flushQueue() {
@@ -41,7 +51,7 @@
     while (queue.length) {
       var raw = queue.shift();
       queueChars -= raw.length;
-      try { b.postMessage(raw); } catch (e) { /* bridge refused: drop this diagnostic message */ }
+      try { bridgePost(raw); } catch (e) { /* bridge refused: drop this diagnostic message */ }
     }
     if (flushTimer) { clearInterval(flushTimer); flushTimer = null; }
   }
@@ -53,10 +63,11 @@
   }
   function send(message) {
     if (stopped) return;
-    message.token = token;
-    message.doc = doc;
+    var record = assign(createRecord(null), message);
+    record.token = token;
+    record.doc = doc;
     var raw;
-    try { raw = stringify(message); } catch (e) { return; }
+    try { raw = stringify(record); } catch (e) { return; }
     if (typeof raw !== 'string' || raw.length > MESSAGE_LIMIT) return;
     var b = bridge || bridgeObject();
     if (!b) {
@@ -69,7 +80,7 @@
       }
       return;
     }
-    try { b.postMessage(raw); } catch (e) { /* a lost diagnostic message must not break the page */ }
+    try { bridgePost(raw); } catch (e) { /* a lost diagnostic message must not break the page */ }
   }
   bridge = bridgeObject();
   if (!bridge) flushTimer = setInterval(flushQueue, 50);
@@ -90,11 +101,6 @@
       if (!object) return null;
       return Object.getOwnPropertyDescriptor(object, key);
     } catch (e) { return null; }
-  }
-  function dataProperty(object, key) {
-    var descriptor = propertyDescriptor(object, key);
-    return descriptor && Object.prototype.hasOwnProperty.call(descriptor, 'value')
-      ? descriptor.value : undefined;
   }
   function hasProperty(object, key) {
     try { return !!object && key in Object(object); } catch (e) { return false; }
@@ -339,8 +345,6 @@
       info.url = absolute(input);
     } else if (isURLObject(input)) {
       info.url = absolute(input.href);
-    } else if (input && typeof input.url === 'string') {
-      info.url = absolute(input.url);
     }
     var methodDescriptor = propertyDescriptor(init, 'method');
     if (methodDescriptor) {
@@ -632,42 +636,34 @@
       // The page may call open() from the previous request's onload. Snapshot that request
       // now, while the object still holds its status and body.
       if (previous) finalizeXhr(previous, xhr);
-      var result;
+      // Do not coerce method/url here: open() must be the first and only conversion of
+      // one-shot arguments, or the actual request could change from POST to GET.
+      var result = originalOpen.apply(this, arguments);
       try {
-        // Do not coerce method/url here: open() must be the first and only conversion of
-        // one-shot arguments, or the actual request could change from POST to GET.
-        result = originalOpen.apply(this, arguments);
-      } finally {
-        try {
-          var methodKnown = typeof method === 'string';
-          var captureUrl = typeof url === 'string' ? absolute(url)
-            : (isURLObject(url) ? absolute(url.href) : '');
-          xhrRecords.set(xhr, newXhrRecord(methodKnown ? method : '', methodKnown, captureUrl));
-        } catch (e) { }
-      }
+        var methodKnown = typeof method === 'string';
+        var captureUrl = typeof url === 'string' ? absolute(url)
+          : (isURLObject(url) ? absolute(url.href) : '');
+        xhrRecords.set(xhr, newXhrRecord(methodKnown ? method : '', methodKnown, captureUrl));
+      } catch (e) { }
       return result;
     };
     wrappedSetHeader = function (name, value) {
-      var result;
+      // Let the real method perform its one conversion first, then record a copy.
+      var result = originalSetHeader.apply(this, arguments);
       try {
-        // Let the real method perform its one conversion first, then record a copy.
-        result = originalSetHeader.apply(this, arguments);
-      } finally {
-        try {
-          var record = xhrRecords.get(this);
-          if (record) {
-            // Never coerce these arguments again. A stateful toString() would then be
-            // evaluated twice and the log could disagree with the actual request.
-            if (typeof name === 'string' && typeof value === 'string') {
-              if (record.headers.length < MAX_HEADERS) {
-                record.headers.push([name.slice(0, 256), value.slice(0, MAX_HEADER_VALUE)]);
-              }
-            } else {
-              record.headersUnknown = true;
+        var record = xhrRecords.get(this);
+        if (record) {
+          // Never coerce these arguments again. A stateful toString() would then be
+          // evaluated twice and the log could disagree with the actual request.
+          if (typeof name === 'string' && typeof value === 'string') {
+            if (record.headers.length < MAX_HEADERS) {
+              record.headers.push([name.slice(0, 256), value.slice(0, MAX_HEADER_VALUE)]);
             }
+          } else {
+            record.headersUnknown = true;
           }
-        } catch (e) { }
-      }
+        }
+      } catch (e) { }
       return result;
     };
     wrappedAbort = function () {
@@ -805,9 +801,15 @@
     var nodeIds = new WeakMap();
     var nodes = new Map();
     var records = new Map();
+    var recordPathSize = 0;
     var nextNode = 1;
-    var ID_PROP = '__pureDevTools_' + token;
+    // The property name must not carry the session token: page script can enumerate own
+    // property names on any node it can reach.
+    var ID_PROP = '__pureDevToolsNode';
     var MAX_NODES = 20000;
+    var MAX_RECORDS = 40000;
+    var MAX_PATH_INDICES = 1000000;
+    var MAX_DETAIL_CHARS = 262144;
     var MAX_ATTR_VALUE = 4096;
     var MAX_TEXT_PREVIEW = 2048;
     var MAX_HTML_CHARS = 65536;
@@ -818,6 +820,7 @@
       nodeIds = new WeakMap();
       nodes = new Map();
       records = new Map();
+      recordPathSize = 0;
       // Never reuse an id held by an open editor after refreshing the tree.
       sourceCache = null;
     }
@@ -832,9 +835,9 @@
       }
       return current === D.documentElement ? indices : null;
     }
-    // Stable identity for the lifetime of one document. The token lives on the node itself,
-    // so after an eviction a path that now points at a different node (even the same tag/id)
-    // is rejected instead of silently reading the replacement.
+    // Stable identity for the lifetime of one document. A per-node value lives on the node
+    // itself, so after an eviction a path that now points at a different node (even the same
+    // tag/id) is rejected instead of silently reading the replacement.
     function nodeToken(node) {
       var value = null;
       try { value = node[ID_PROP]; } catch (e) { }
@@ -850,18 +853,29 @@
       }
       return value;
     }
-    function rememberNode(node, id, path) {
-      nodeIds.set(node, id);
-      nodes.set(id, node);
-      records.set(id, { path: (path || []).slice(), token: nodeToken(node) });
-      while (nodes.size > MAX_NODES) {
-        var first = nodes.keys().next();
-        if (first.done || first.value === id) break;
-        nodes.delete(first.value);
-        // Keep the WeakMap identity even after the strong reference is evicted; the node
-        // itself may still be alive and must keep the same id across later reads.
+    function saveRecord(id, record) {
+      var previous = records.get(id);
+      if (previous) { recordPathSize -= previous.path.length; records.delete(id); }
+      records.set(id, record);
+      recordPathSize += record.path.length;
+      while (records.size > MAX_RECORDS || recordPathSize > MAX_PATH_INDICES) {
+        var oldest = records.keys().next().value;
+        if (oldest === id) break;
+        recordPathSize -= records.get(oldest).path.length;
+        records.delete(oldest);
+        nodes.delete(oldest);
       }
     }
+    function cacheNode(id, node) {
+      nodes.set(id, node);
+      while (nodes.size > MAX_NODES) nodes.delete(nodes.keys().next().value);
+    }
+    function rememberNode(node, id, path) {
+      nodeIds.set(node, id);
+      cacheNode(id, node);
+      saveRecord(id, { path: (path || []).slice(), token: nodeToken(node) });
+    }
+
     function assignNode(node, path) {
       var id = 'n' + (nextNode++);
       rememberNode(node, id, path);
@@ -871,13 +885,14 @@
       var record = records.get(id);
       if (!record) return;
       var path = knownPath || pathIndices(node);
-      if (path) record.path = path.slice();
+      if (path) saveRecord(id, { path: path.slice(), token: record.token });
     }
     function nodeId(node, knownPath) {
       var id = nodeIds.get(node);
       if (id) {
         // A live node can move without losing its identity; keep the fallback path current.
-        updateRecordPath(node, id, knownPath);
+        if (records.has(id)) updateRecordPath(node, id, knownPath);
+        else rememberNode(node, id, knownPath || pathIndices(node));
         return id;
       }
       var path = knownPath || pathIndices(node);
@@ -896,15 +911,15 @@
       var record = records.get(id);
       if (!record) return null;
       var node = nodes.get(id);
-      if (node && node.isConnected && node[ID_PROP] === record.token) {
+      if (node && node.ownerDocument === D && node.isConnected && node[ID_PROP] === record.token) {
         updateRecordPath(node, id);
         return node;
       }
       if (node) nodes.delete(id);
       node = resolveRecord(record);
-      if (!node || !node.isConnected) return null;
+      if (!node || node.ownerDocument !== D || !node.isConnected) return null;
       if (node[ID_PROP] !== record.token) return null;
-      nodes.set(id, node);
+      cacheNode(id, node);
       nodeIds.set(node, id);
       updateRecordPath(node, id);
       return node;
@@ -960,9 +975,7 @@
     }
     function describe(node, knownPath) {
       var kind = kindOf(node);
-      var knownId = nodeIds.get(node);
-      if (knownId) updateRecordPath(node, knownId, knownPath);
-      var id = knownId || (knownPath ? assignNode(node, knownPath) : nodeId(node));
+      var id = nodeId(node, knownPath);
       var out = { id: id, kind: kind, name: '', childCount: 0, attributes: [] };
       if (kind === 'element') {
         out.name = String(node.tagName || '').toLowerCase();
@@ -1092,15 +1105,27 @@
         if (!node) return stringify({ invalid: true });
         var out = { doc: doc, kind: kindOf(node), supportsInlineStyle: !!node.style,
           attributes: [], styles: [], computed: [], box: '' };
+        var remaining = MAX_DETAIL_CHARS - 1024;
+        function addPair(list, name, value) {
+          if (name.length + value.length > remaining) return false;
+          var pair = { name: name, value: value };
+          var cost = stringify(pair).length + 1;
+          if (cost > remaining) return false;
+          remaining -= cost;
+          list.push(pair);
+          return true;
+        }
+        function tooLarge() { return stringify({ error: 'detail_limit' }); }
         if (node.nodeType === 1) {
-          Array.prototype.forEach.call(node.attributes, function (attr) {
-            out.attributes.push({ name: attr.name, value: attr.value });
-          });
+          for (var a = 0; a < node.attributes.length; a++) {
+            var attr = node.attributes[a];
+            if (!addPair(out.attributes, attr.name, attr.value)) return tooLarge();
+          }
           if (out.supportsInlineStyle) {
             for (var i = 0; i < node.style.length; i++) {
               var property = node.style[i];
-              out.styles.push({ name: property, value: node.style.getPropertyValue(property) +
-                (node.style.getPropertyPriority(property) ? ' !important' : '') });
+              if (!addPair(out.styles, property, node.style.getPropertyValue(property) +
+                (node.style.getPropertyPriority(property) ? ' !important' : ''))) return tooLarge();
             }
           }
           var computed = W.getComputedStyle(node), rect = node.getBoundingClientRect();
@@ -1111,9 +1136,13 @@
           });
           for (var j = 0; j < computed.length; j++) {
             var key = computed[j];
-            out.computed.push({ name: key, value: computed.getPropertyValue(key) });
+            if (!addPair(out.computed, key, computed.getPropertyValue(key))) return tooLarge();
           }
-        } else if (node.nodeType === 3) out.text = node.nodeValue;
+        } else if (node.nodeType === 3) {
+          if (node.nodeValue.length > remaining || stringify(node.nodeValue).length > remaining) return tooLarge();
+          out.text = node.nodeValue;
+        }
+        if (out.box.length > remaining || stringify(out.box).length > remaining) return tooLarge();
         return stringify(out);
       },
       domEdit: function (id, kind, name, value) {
@@ -1212,13 +1241,15 @@
     try {
       var frames = W.frames;
       for (var i = 0; i < frames.length; i++) {
-        try { frames[i].postMessage({ __pureDevToolsStop: token }, '*'); } catch (e) { }
+        // The token must never reach page script, so the signal carries no secret and any
+        // frame that receives it stops. The app stops capture by calling the api itself.
+        try { frames[i].postMessage({ __pureDevToolsStop: true }, '*'); } catch (e) { }
       }
     } catch (e) { }
   }
   var stopMessage = function (event) {
     try {
-      if (event && event.data && event.data.__pureDevToolsStop === token) stop();
+      if (event && event.data && event.data.__pureDevToolsStop === true) stop();
     } catch (e) { }
   };
   try { W.addEventListener('message', stopMessage); } catch (e) { }

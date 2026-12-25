@@ -1,0 +1,2 @@
+# Python dependencies used by host-side backup and migration fixtures.
+cryptography>=42,<51

@@ -127,7 +127,7 @@ def run(serial, package, cases=None):
             labels = base64.b64encode(json.dumps(sorted(ux.resource_labels('cast_play'))).encode()).decode()
             filename = 'attachment.mp4' if name in ('attachment', 'none-attachment', 'once', 'gzip', 'chunked', 'once-expired') else 'auth.mp4' if name == 'auth' else 'redirect.mp4'
             receipt = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                             '/system/bin', 'com.mybrowser.validation.FastUiDump', 'tapInRow', ' · ' + filename, labels)
+                             '/system/bin', 'com.purebrowser.validation.FastUiDump', 'tapInRow', ' · ' + filename, labels)
             assert 'Tapped row action' in receipt, receipt
             if name == 'auth':
                 ux.expect('Authentication required')
@@ -147,11 +147,11 @@ def run(serial, package, cases=None):
                     ux.menu_item('Downloads')
                     filename = 'fallback-' + case + '.mp4'
                     ux.expect(filename)
-                    candidates = [n for n in ux.nodes()[0].iter('node')
-                                  if any(c.get('text') == filename for c in n.iter('node'))
-                                  and any(c.get('text') in ux.resource_labels('ui_retry') for c in n.iter('node'))]
-                    row = min(candidates, key=lambda n: len(list(n.iter('node'))))
-                    assert not any(c.get('text') in ux.resource_labels('download_response_retry') for c in row.iter('node'))
+                    ux.expect(ux.download_row_action('retry', filename))
+                    entries = ux.download_records(ux.adb('shell', 'cat',
+                        '/data/data/' + package + '/shared_prefs/downloads.xml'))
+                    task = next(item for item in entries if item.get('filename') == filename)
+                    assert not task.get('responseBacked', False), task
                     record('expired response: only explicit Retry sends another GET; the retried task uses ordinary download recovery')
                     back(); back()
                     result['cases'].append({'name': name, 'requests': events[start:]})
@@ -201,7 +201,7 @@ def run(serial, package, cases=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser')
+    parser.add_argument('--package', default='com.purebrowser')
     parser.add_argument('--cases', nargs='+')
     args = parser.parse_args()
     run(args.serial, args.package, args.cases)

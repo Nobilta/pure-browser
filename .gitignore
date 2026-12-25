@@ -10,7 +10,7 @@
 .externalNativeBuild/
 .cxx/
 
-# Rust filter engine (step 5)
+# Rust build output
 /rust/target/
 # Standalone cargo invocations may create a target directory inside a crate.  It is
 # generated output too and must not become part of the source tree or an archive.
@@ -30,6 +30,8 @@
 !/validation/fixtures/*.png
 /validation/**/*.xml
 /validation/**/*.txt
+!/validation/requirements.txt
+!/validation/fixtures/filter-lists/*.txt
 /validation/results/
 __pycache__/
 *.pyc

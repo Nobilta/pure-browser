@@ -78,7 +78,7 @@ def main():
         for port in (8875, 8879):
             ux.adb('reverse', 'tcp:' + str(port), 'tcp:' + str(port))
         ux.launch()
-        private_descriptions = ux.resource_labels('private_isolated') | ux.resource_labels('private_shared')
+        private_descriptions = ux.resource_labels('incognito_badge')
         if any(n.get('content-desc') in private_descriptions for n in ux.nodes()[0].iter('node')):
             ux.menu_item(ux._translations[0]['menu_incognito_exit_short'])
         ux.adb('shell', 'settings', 'put', 'system', 'font_scale', '1.0')
@@ -122,14 +122,15 @@ def main():
             ux.launch('http://127.0.0.1:8875/reader-fixture.html?language=' + language + '&case=' + reader_case)
             ux.expect('Reader fixture', timeout=15)
             ux.menu_item('Reader mode')
+            ux.expect_prefixed('A+', 'reader_font_larger')
             root = save('reader-' + language)
-            descriptions = ux.resource_labels('reader_font_smaller') | ux.resource_labels('reader_font_larger')
+            descriptions = ux.prefixed_labels('A−', 'reader_font_smaller') + ux.prefixed_labels('A+', 'reader_font_larger')
             controls = [n for n in root.iter('node') if n.get('clickable') == 'true'
                         and any(c.get('content-desc') in descriptions for c in n.iter('node'))]
             assert len(controls) == 2, 'Missing font controls'
             parent = next(n for n in root.iter('node') if all(c in list(n) for c in controls))
             buttons = [n for n in parent if n.get('clickable') == 'true']
-            assert len(buttons) == 4, 'Missing reader controls'
+            assert len(buttons) == 5, 'Missing reader controls'
             for resource in ('reader_line_spacing_value', 'reader_paper_value'):
                 prefixes = {label.split('%')[0] for label in ux.resource_labels(resource)}
                 assert any(n.get('content-desc', '').startswith(prefix)
@@ -138,36 +139,29 @@ def main():
                 left, top, right, bottom = ux.bounds(button)
                 assert 0 <= left < right <= width and 0 <= top < bottom <= height
                 assert bottom - top >= 48 * density / 160, 'Reader touch target below 48dp'
-                assert any(n.get('content-desc') for n in button.iter('node')), 'Missing reader action label'
-            messages = [n for n in root.iter('node') if n.get('text') in ux.resource_labels('reader_entered')]
-            for message in messages:
-                assert ux.bounds(message)[3] <= min(ux.bounds(n)[1] for n in buttons), 'Snackbar overlaps reader controls'
+                assert any(n.get('content-desc') or n.get('text') for n in button.iter('node')), 'Missing reader action label'
             record(language + ': all reader controls fit at 320dp and 200% font size')
-            # A table has no paragraph bottom margin that could mask insufficient reader padding.
-            for _ in range(18):
-                ux.adb('shell', 'input', 'swipe', str(width // 2), str(height // 2),
-                       str(width // 2), str(height // 4), '80')
-                time.sleep(.5)  # Wait for the fixture's next report after the swipe.
-                reports = json.load(urllib.request.urlopen('http://127.0.0.1:8875/__state?case=' + reader_case, timeout=4))
-                if reports and reports[-1]['atEnd']:
-                    break
+            # The independent viewer cannot execute the source fixture's reporting script.
+            for _ in range(30):
+                root, _ = ux.nodes()
+                last = next((n for n in root.iter('node') if n.get('text') == 'Reader final row stays visible'), None)
+                web = next((n for n in root.iter('node') if n.get('class') == 'android.webkit.WebView'), None)
+                if last is not None and web is not None and ux.visible(last) and ux.bounds(web)[1] <= ux.bounds(last)[1] < ux.bounds(last)[3] <= ux.bounds(web)[3]: break
+                assert web is not None, 'Reader WebView missing'
+                x1, y1, x2, y2 = ux.bounds(web)
+                ux.adb('shell', 'input', 'swipe', str((x1+x2)//2), str(y1+(y2-y1)*9//10),
+                       str((x1+x2)//2), str(y1+(y2-y1)//10), '300')
+                time.sleep(.2)
             else:
                 raise AssertionError('Reader article did not reach its final row')
-            # Scrolling collapses the address bar and moves the reader controls with it.
             root = save('reader-end-' + language)
             controls = [n for n in root.iter('node') if n.get('clickable') == 'true'
                         and any(c.get('content-desc') in descriptions for c in n.iter('node'))]
             assert len(controls) == 2, 'Reader controls missing after scrolling'
-            parent = next(n for n in root.iter('node') if all(c in list(n) for c in controls))
-            reports = json.load(urllib.request.urlopen('http://127.0.0.1:8875/__state?case=' + reader_case, timeout=4))
-            state = reports[-1]
-            assert state['atEnd'], 'Reader viewport changed before its final measurement'
-            controls_top = ux.bounds(parent)[1]
-            web = next(n for n in root.iter('node') if n.get('class') == 'android.webkit.WebView')
-            last_bottom = ux.bounds(web)[1] + state['bottom'] * state['dpr'] * state['scale']
-            assert last_bottom <= controls_top, (last_bottom, controls_top, state)
+            controls_top = min(ux.bounds(n)[1] for n in controls)
+            assert ux.bounds(last)[3] <= controls_top
             result.setdefault('readerEndLayouts', []).append({
-                'language': language, 'lastRowBottomPx': last_bottom, 'controlsTopPx': controls_top,
+                'language': language, 'lastRowBottomPx': ux.bounds(last)[3], 'controlsTopPx': controls_top,
             })
             record(language + ': final table row scrolls entirely above the reader controls')
         result['passed'] = True

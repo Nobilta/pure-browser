@@ -13,9 +13,9 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
-import subprocess
 import time
 import urllib.request
+import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("ux", ROOT / "tools/emulator-ux.py")
@@ -40,7 +40,7 @@ class Regression:
         self.sdk = ux.adb("shell", "getprop", "ro.build.version.sdk")
         self.case = "api" + self.sdk + "-block-element-" + str(int(time.time()))
         self.base = "http://127.0.0.1:8875/"
-        self.since = time.time()
+        self.visit = None
         self.checks = []
         self.output = ROOT / "results"
         self.output.mkdir(exist_ok=True)
@@ -55,19 +55,16 @@ class Regression:
         print("PASS:", message, json.dumps(details, ensure_ascii=False), flush=True)
 
     def snapshot(self, name):
-        stem = self.output / ("api" + self.sdk + "-block-element-" + name)
-        stem.with_suffix(".xml").write_text(ux.nodes()[1], encoding="utf-8")
-        stem.with_suffix(".png").write_bytes(subprocess.check_output(ux.ADB + ["exec-out", "screencap", "-p"]))
+        ux.snapshot((self.output / ('api' + self.sdk + '-block-element-' + name)).with_suffix(''))
 
     def page(self, extra=""):
-        self.since = time.time()
-        ux.launch(self.base + "block-element-fixture.html?case=" + self.case
-                  + "&visit=" + str(time.time_ns()) + extra)
+        # The previous page can still report its temporary hide after navigation starts.
+        self.visit = self.case + "-" + uuid.uuid4().hex
+        ux.launch(self.base + "block-element-fixture.html?case=" + self.visit + extra)
 
     def latest(self):
-        rows = json.load(urllib.request.urlopen(self.base + "__state?case=" + self.case, timeout=5))
-        current = [row for row in rows if row["receivedAt"] > self.since]
-        return current[-1] if current else None
+        rows = json.load(urllib.request.urlopen(self.base + "__state?case=" + self.visit, timeout=5))
+        return rows[-1] if rows else None
 
     def wait(self, predicate, timeout=20, label=""):
         deadline = time.monotonic() + timeout
@@ -129,8 +126,8 @@ class Regression:
                 "Control %s: %s" % ("missing" if present else "still there", text))
             time.sleep(.2)
 
-    def outside_webview_contains(self, fragment):
-        """Whether a native control's text contains this fragment, ignoring the page's own drawing.
+    def outside_node_containing(self, fragment):
+        """Find a native control containing the fragment, ignoring the page's own drawing.
 
         The picker's bar shows the selector in a single-line field, so a long path selector is
         truncated on screen while its text attribute still holds all of it; the fragment is what
@@ -139,13 +136,13 @@ class Regression:
         root, _ = ux.nodes()
         web = next((n for n in root.iter("node") if n.get("class") == "android.webkit.WebView"), None)
         inside = {id(n) for n in web.iter("node")} if web is not None else set()
-        return any(ux.visible(n) and fragment in (n.get("text") or "")
-                   for n in root.iter("node") if id(n) not in inside)
+        return next((n for n in root.iter("node") if id(n) not in inside
+                     and ux.visible(n) and fragment in (n.get("text") or "")), None)
 
     def expect_outside_contains(self, fragment, present=True, timeout=8):
         deadline = time.monotonic() + timeout
         while True:
-            if self.outside_webview_contains(fragment) == present:
+            if (self.outside_node_containing(fragment) is not None) == present:
                 print("PASS:", fragment, "shown" if present else "gone", flush=True)
                 return
             assert time.monotonic() < deadline, (
@@ -162,17 +159,27 @@ class Regression:
         time.sleep(.5)
 
     def open_rules(self):
-        ux.open_settings("内容与工具")
-        ux.tap("自定义广告过滤规则")
-        ux.expect("广告过滤设置")
+        ux.open_settings("广告过滤")
+        ux.expect("自动更新规则")
+        for _ in range(20):
+            root, _ = ux.nodes()
+            if any(ux.match(root, label) is not None for label in ux.resource_labels("filter_user_rules")):
+                return
+            ux.swipe(root, False)
+        raise AssertionError("My rules section missing")
 
     def texts(self):
         root, _ = ux.nodes()
         return [n.get("text") for n in root.iter("node") if ux.visible(n) and n.get("text")]
 
     def delete_rule(self, rule):
-        root, _ = ux.nodes()
-        titles = [n for n in root.iter("node") if ux.visible(n) and n.get("text") == rule]
+        # The section heading can be visible while this rule is still below the viewport.
+        for _ in range(20):
+            root, _ = ux.nodes()
+            titles = [n for n in root.iter("node") if ux.visible(n) and n.get("text") == rule]
+            if titles:
+                break
+            ux.swipe(root, False)
         assert titles, "Rule is not listed under My rules: " + rule
         top = ux.bounds(titles[0])[1]
         buttons = [n for n in root.iter("node") if ux.visible(n)
@@ -191,7 +198,7 @@ class Regression:
         self.wait(lambda r: r["ready"] == "complete" and r["unitsVisible"] == 2
                   and r["contentVisible"] and r["heroVisible"], label="fixture page")
 
-        ux.menu_item("Block an element")
+        ux.menu_item(ux.resource_strings("values")["menu_block_element"])
         ux.expect("Tap the element to block", timeout=8)
         self.snapshot("picker-prompt")
         self.record("the picker bar comes up over the page")
@@ -279,13 +286,23 @@ class Regression:
         on_screen = self.wait(lambda r: r["railA"]["top"] >= 0 and r["railA"]["height"] > 0
                               and r["railA"]["top"] + r["railA"]["height"] <= r["viewportHeight"],
                               label="the rail is on screen")
-        ux.menu_item("Block an element")
+        ux.menu_item(ux.resource_strings("values")["menu_block_element"])
         ux.expect("Tap the element to block", timeout=8)
         self.press("railA")
         # The bar shows the selector exactly as it will be written, spaces included: the picker
         # fell through to the path, so the text names both the element and its ancestor.
         self.expect_outside_contains("rail-unit")
         self.expect_outside_contains(" > ")
+        # The path's accessibility text contains the full selector even in the one-line preview.
+        # Open the native control and read the same complete path in the details dialog.
+        preview_node = self.outside_node_containing(" > ")
+        selector = preview_node.get("text")
+        ux.tap_node(preview_node)
+        ux.expect(ux.resource_strings("values")["picker_full_selector"])
+        self.expect_outside(selector)
+        self.snapshot("picker-full-selector")
+        ux.tap(ux.resource_strings("values")["ui_close"])
+        self.expect_outside(selector)
         # A unique path matches only the element that was pointed at; the other twelve stay.
         preview = self.wait(lambda r: r["previewHidden"] == 1, label="the preview hides the path match")
         assert preview["railsVisible"] == 12, "The path preview hid more than its one element"
@@ -298,6 +315,7 @@ class Regression:
         listed = self.texts()
         stored = [text for text in listed if "rail-unit" in text and "##" in text]
         assert stored, "No path rule was stored: " + json.dumps(listed, ensure_ascii=False)
+        assert stored[0].partition("##")[2] == selector, "Stored selector differs from its full preview"
         self.record("an element with no unique id or class is stored as its exact path", rule=stored[0])
 
         # And the stored rule is the rule, not the gesture: a fresh load hides the same element
@@ -320,7 +338,7 @@ class Regression:
     def picker_exits(self):
         """The two ways out of a pick that are not a block, and the id form of a selector."""
         self.wait(lambda r: r["ready"] == "complete" and r["unitsVisible"] == 2, label="fixture page")
-        ux.menu_item("Block an element")
+        ux.menu_item(ux.resource_strings("values")["menu_block_element"])
         ux.expect("Tap the element to block", timeout=8)
         self.press("hero")
         # An element carrying an id of its own is named by it, and matches once.
@@ -334,7 +352,7 @@ class Regression:
         assert state["inlineHidden"] == 0, "The preview's own hiding outlived the pick"
         self.record("cancelling a pick restores the preview and leaves the page alone")
 
-        ux.menu_item("Block an element")
+        ux.menu_item(ux.resource_strings("values")["menu_block_element"])
         ux.expect("Tap the element to block", timeout=8)
         self.press("hero")
         self.expect_outside("#hero-unit")
@@ -353,7 +371,7 @@ class Regression:
         the empty domain list of `##` and the id selector after it.
         """
         self.wait(lambda r: r["ready"] == "complete" and r["unitsVisible"] == 2, label="fixture page")
-        ux.menu_item("Block an element")
+        ux.menu_item(ux.resource_strings("values")["menu_block_element"])
         ux.expect("Tap the element to block", timeout=8)
         self.press("hero")
         self.expect_outside("#hero-unit")
@@ -428,6 +446,15 @@ class Regression:
     def run(self):
         ux.adb("reverse", "tcp:8875", "tcp:8875")
         ux.adb("shell", "am", "force-stop", ux.PACKAGE)
+        self.page()
+        ux.open_settings("广告过滤")
+        ux.expect("自动更新规则")
+        root, _ = ux.nodes()
+        master = next(n for n in root.iter("node") if n.get("checkable") == "true"
+                      and any(ux.match(n, label) is not None for label in ux.resource_labels("ui_ad_filtering")))
+        if master.get("checked") != "true":
+            x1, y1, x2, y2 = ux.bounds(master)
+            ux.adb("shell", "input", "tap", str((x1+x2)//2), str((y1+y2)//2))
         self.page()
         self.clear_leftovers()
         self.element_picker()

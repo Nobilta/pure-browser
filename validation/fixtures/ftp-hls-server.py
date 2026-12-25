@@ -101,6 +101,11 @@ class FtpSession(threading.Thread):
     def reply(self, line):
         self.control.sendall((line + '\r\n').encode())
 
+    def close_passive(self):
+        if self.passive is not None:
+            listener, self.passive = self.passive, None
+            listener.close()
+
     def run(self):
         reader = self.control.makefile('rb')
         try:
@@ -119,35 +124,58 @@ class FtpSession(threading.Thread):
                     size = self.files.get(argument)
                     self.reply(f'213 {size}' if size is not None else '550 no such file')
                 elif command == 'REST':
-                    self.offset = int(argument or 0)
-                    self.reply(f'350 restarting at {self.offset}')
+                    try:
+                        offset = int(argument or 0)
+                    except ValueError:
+                        offset = -1
+                    if offset < 0:
+                        self.offset = 0
+                        self.reply('501 invalid restart offset')
+                    else:
+                        self.offset = offset
+                        self.reply(f'350 restarting at {self.offset}')
                 elif command == 'PASV':
                     if self.passive is None:
-                        self.passive = socket.socket()
-                        self.passive.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                        self.passive.bind(('127.0.0.1', self.passive_port))
-                        self.passive.listen(1)
+                        listener = socket.socket()
+                        try:
+                            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                            listener.bind(('127.0.0.1', self.passive_port))
+                            listener.listen(1)
+                        except OSError:
+                            listener.close()
+                            self.reply('425 cannot open passive listener')
+                            continue
+                        self.passive = listener
                     port = self.passive_port
                     self.reply(f'227 Entering Passive Mode (127,0,0,1,{port // 256},{port % 256})')
                 elif command == 'RETR':
-                    if argument not in self.files or self.passive is None:
-                        self.reply('550 no such file')
-                        continue
-                    self.reply('150 opening data connection')
-                    self.passive.settimeout(5)
-                    data, _ = self.passive.accept()
-                    with data:
-                        data.sendall(payload(argument.rsplit('/', 1)[-1]))
-                    self.offset = 0
-                    self.reply('226 transfer complete')
+                    # The accepted restart offset applies to this RETR only; every transfer
+                    # (successful or failed) starts the next one from the beginning again.
+                    offset, self.offset = self.offset, 0
+                    listener, self.passive = self.passive, None
+                    try:
+                        if argument not in self.files or listener is None:
+                            self.reply('550 no such file')
+                            continue
+                        self.reply('150 opening data connection')
+                        listener.settimeout(5)
+                        data, _ = listener.accept()
+                        with data:
+                            data.sendall(payload(argument.rsplit('/', 1)[-1])[offset:])
+                        self.reply('226 transfer complete')
+                    finally:
+                        if listener is not None:
+                            listener.close()
                 elif command == 'QUIT':
                     self.reply('221 bye')
                     return
                 else:
                     self.reply('502 not implemented')
-        except (ConnectionError, socket.timeout):
+        except (ConnectionError, socket.timeout, OSError):
             pass
         finally:
+            self.close_passive()
+            reader.close()
             self.control.close()
 
 

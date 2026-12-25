@@ -14,8 +14,8 @@
    *
    * The Blob is remembered when its address is created, which is what keeps it reachable after the
    * page revokes that address: revoking frees the name, not the object. The name can only come from
-   * the anchor that was clicked, so a capture-phase listener on the document records it; a
-   * programmatic a.click() dispatches a real event too, so no page prototype is replaced to see it.
+   * the anchor that was clicked. Document clicks cover attached links; a.click() also needs a
+   * wrapper because a detached anchor's event never reaches the document.
    *
    * Nothing here starts a transfer by itself. The browser inspects one address, asks the user, and
    * only then requests the bytes -- one slice at a time, each slice requested after the previous one
@@ -35,12 +35,34 @@
     while (map.size > MAX_TRACKED) map.delete(map.keys().next().value);
   }
 
+  function topRegistry() {
+    try {
+      if (win.top && win.top !== win) {
+        var topApi = win.top.__purePageFileDownload;
+        if (topApi && typeof topApi.registerBlob === 'function' && typeof topApi.registerName === 'function') {
+          return topApi;
+        }
+      }
+    } catch (e) { /* cross-origin top frame: stay isolated in this window */ }
+    return null;
+  }
+
   function blobFor(url) {
     try {
       var blob = blobs.get(url);
       if (blob && typeof blob.size === 'number' && blob.size >= 0) return blob;
     } catch (e) { /* not a Blob this runtime can read */ }
     return null;
+  }
+
+  function isBlobObject(object) {
+    if (!object || typeof object !== 'object') return false;
+    if (typeof win.Blob !== 'undefined' && object instanceof win.Blob) return true;
+    var tag = Object.prototype.toString.call(object);
+    return (tag === '[object Blob]' || tag === '[object File]')
+      && typeof object.size === 'number'
+      && object.size >= 0
+      && typeof object.slice === 'function';
   }
 
   try {
@@ -51,9 +73,13 @@
       win.URL.createObjectURL = function (object) {
         var url = original.apply(this, arguments);
         try {
-          if (typeof win.Blob !== 'undefined' && object instanceof win.Blob) {
-            blobs.set(url, object);
-            trim(blobs);
+          if (typeof url === 'string' && url.indexOf('blob:') === 0 && isBlobObject(object)) {
+            var target = topRegistry();
+            if (target) target.registerBlob(url, object);
+            else {
+              blobs.set(url, object);
+              trim(blobs);
+            }
           }
         } catch (e) { /* not a Blob this runtime knows */ }
         return url;
@@ -61,18 +87,36 @@
     }
   } catch (e) { /* the runtime refused the patch; the browser then reports the file unavailable */ }
 
+  function rememberName(anchor) {
+    if (!anchor || !anchor.hasAttribute('download')) return;
+    var href = anchor.href || '';
+    if (href.indexOf('blob:') !== 0) return;
+    var name = String(anchor.getAttribute('download') || '').slice(0, 127);
+    var target = topRegistry();
+    if (target) target.registerName(href, name);
+    else {
+      names.set(href, name);
+      trim(names);
+    }
+  }
+
   try {
     doc.addEventListener('click', function (event) {
       var node = event.target;
-      if (!node || !node.closest) return;
-      var anchor = node.closest('a[download]');
-      if (!anchor) return;
-      var href = anchor.href || '';
-      if (href.indexOf('blob:') !== 0) return;
-      names.set(href, String(anchor.getAttribute('download') || '').slice(0, 127));
-      trim(names);
+      if (node && node.closest) rememberName(node.closest('a[download]'));
     }, true);
   } catch (e) { /* no document to listen on */ }
+
+  try {
+    var anchorPrototype = win.HTMLAnchorElement && win.HTMLAnchorElement.prototype;
+    if (anchorPrototype && typeof anchorPrototype.click === 'function') {
+      var originalClick = anchorPrototype.click;
+      anchorPrototype.click = function () {
+        try { rememberName(this); } catch (e) { /* page-owned metadata must not suppress the click */ }
+        return originalClick.apply(this, arguments);
+      };
+    }
+  } catch (e) { /* attached links still provide names through the document listener */ }
 
   /**
    * Ends a failed job: stops the transfer and releases the Blob it was reading from.
@@ -176,6 +220,21 @@
       active = null;
       // A cancelled transfer has no reader left either, so its Blob goes too.
       forget(stopped);
+      return true;
+    },
+
+    /** Allows a same-origin subframe to register its Blob/name with the main frame's channel. */
+    registerBlob: function (url, object) {
+      if (typeof url !== 'string' || url.indexOf('blob:') !== 0 || !isBlobObject(object)) return false;
+      blobs.set(url, object);
+      trim(blobs);
+      return true;
+    },
+
+    registerName: function (url, name) {
+      if (typeof url !== 'string' || url.indexOf('blob:') !== 0) return false;
+      names.set(url, String(name || '').slice(0, 127));
+      trim(names);
       return true;
     },
 

@@ -11,9 +11,13 @@ import os
 from pathlib import Path
 import platform
 import re
+import signal
 import subprocess
+import sys
+import tempfile
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
 from androidhost import find_tool, sdk_root
 from hostencoding import ensure_utf8
 
@@ -73,7 +77,7 @@ def create(args):
     command = [str(avdmanager), 'create', 'avd', '--name', args.name, '--package', image,
                '--device', args.device]
     print('创建 AVD：', ' '.join(command), sep='\n  ')
-    subprocess.run(command, input='no\n', text=True, check=True)
+    subprocess.run(command, input='no\n', text=True, encoding='utf-8', check=True)
     print(f'\nAVD {args.name} 已创建（{image}）。')
     if args.abi == 'x86_64':
         print('x86_64 主机需要测试签名的 x86_64 包，官方 APK 只有 arm64-v8a：')
@@ -81,17 +85,57 @@ def create(args):
     print(f'启动：python3 validation/tools/manage-avd.py start {args.name}')
 
 
-def wait_for_boot(serial, timeout):
+def read_log_tail(stream, limit=8192):
+    try:
+        size = stream.seek(0, os.SEEK_END)
+        stream.seek(max(0, size - limit))
+        return stream.read().decode('utf-8', errors='replace').strip()[-limit:]
+    except OSError:
+        return ''
+
+
+def wait_for_boot(serial, timeout, process=None, log_stream=None):
     adb = require('adb')
     deadline = time.monotonic() + timeout
-    subprocess.run([str(adb), '-s', serial, 'wait-for-device'], check=True, timeout=timeout)
-    while time.monotonic() < deadline:
+
+    def early_exit():
+        if process is None or process.poll() is None:
+            return None
+        tail = read_log_tail(log_stream) if log_stream else ''
+        message = f'{serial} emulator exited early with code {process.returncode} during startup'
+        return SystemExit(message + (f'\nEmulator log tail:\n{tail}' if tail else ''))
+
+    # Poll wait-for-device so an emulator that exits before adb sees it fails promptly.
+    waiter = subprocess.Popen([str(adb), '-s', serial, 'wait-for-device'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        while waiter.poll() is None:
+            failure = early_exit()
+            if failure is not None:
+                raise failure
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SystemExit(f'{serial} did not finish booting within {timeout}s')
+            try:
+                waiter.wait(timeout=min(1, remaining))
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if waiter.poll() is None:
+            waiter.kill()
+            waiter.wait()
+
+    while True:
+        failure = early_exit()
+        if failure is not None:
+            raise failure
+        if time.monotonic() >= deadline:
+            raise SystemExit(f'{serial} did not finish booting within {timeout}s')
         completed = subprocess.run([str(adb), '-s', serial, 'shell', 'getprop', 'sys.boot_completed'],
                                    capture_output=True, text=True, encoding='utf-8')
         if (completed.stdout or '').strip() == '1':
             return adb
-        time.sleep(3)
-    raise SystemExit(f'{serial} did not finish booting within {timeout}s')
+        time.sleep(min(3, max(0.01, deadline - time.monotonic())))
 
 
 def start(args):
@@ -107,17 +151,36 @@ def start(args):
     # Detach so the emulator survives this script and the following regression run.
     extra = {'creationflags': subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP} \
         if os.name == 'nt' else {'start_new_session': True}
-    process = subprocess.Popen(
-        [str(emulator), '-avd', args.name, '-port', args.serial.removeprefix('emulator-'),
-         '-no-window', '-no-audio', '-no-snapshot-save', '-no-boot-anim'],
-        env={**os.environ, 'ANDROID_SDK_ROOT': str(sdk_root()), 'ANDROID_HOME': str(sdk_root())},
-        stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT, **extra)
-    try:
-        wait_for_boot(args.serial, args.timeout)
-    except BaseException:
-        process.terminate()
-        process.wait(timeout=10)
-        raise
+    # Keep diagnostics until boot is confirmed, then let the emulator's last open
+    # handle release the temporary file on exit (including on Windows).
+    with tempfile.TemporaryFile() as log_stream:
+        process = subprocess.Popen(
+            [str(emulator), '-avd', args.name, '-port', args.serial.removeprefix('emulator-'),
+             '-no-window', '-no-audio', '-no-snapshot-save', '-no-boot-anim'],
+            env={**os.environ, 'ANDROID_SDK_ROOT': str(sdk_root()), 'ANDROID_HOME': str(sdk_root())},
+            stdout=log_stream, stderr=subprocess.STDOUT, **extra)
+        try:
+            wait_for_boot(args.serial, args.timeout, process, log_stream)
+        except BaseException:
+            if os.name != 'nt':
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            else:
+                process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                if os.name != 'nt':
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                else:
+                    process.kill()
+                process.wait(timeout=5)
+            raise
     # adb reports on stderr and fails on Play Store images ("cannot run as root in production builds").
     rooted = subprocess.run([str(adb), '-s', args.serial, 'root'], capture_output=True,
                             text=True, encoding='utf-8')

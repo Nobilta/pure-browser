@@ -11,16 +11,20 @@ import struct
 import subprocess
 import time
 import urllib.request
+from urllib.parse import urlparse
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('ux', ROOT / 'tools/emulator-ux.py')
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
+from tools.filter_fixture import local_filter_list
 
 class Regression:
     def __init__(self, serial, section):
         ux.ADB = ['adb', '-s', serial]
+        self.serial = serial
         self.section = section
+        self.cleanup_errors = []
         self.sdk = ux.adb('shell', 'getprop', 'ro.build.version.sdk')
         self.prefix = 'api' + self.sdk + '-capabilities-' + section
         self.base = 'http://127.0.0.1:8875/'
@@ -35,10 +39,7 @@ class Regression:
         print('PASS:', text, json.dumps(details), flush=True)
 
     def snapshot(self, name):
-        path = ROOT / 'results' / (self.prefix + '-' + name)
-        path.with_suffix('.xml').write_text(ux.nodes()[1], encoding="utf-8")
-        png = subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p'])
-        path.with_suffix('.png').write_bytes(png)
+        _, png = ux.snapshot((ROOT / 'results' / (self.prefix + '-' + name)).with_suffix(''))
         return struct.unpack('>II', png[16:24])
 
     def click(self, node):
@@ -52,9 +53,7 @@ class Regression:
         time.sleep(.5)
 
     def page(self, port=8875):
-        # EasyList exempts loopback from generic hiding; site filtering needs a real match.
-        host = '10.0.2.2' if self.section == 'site' else '127.0.0.1'
-        self.url = 'http://' + host + ':' + str(port) + '/capabilities-fixture.html?visit=' + str(time.time_ns())
+        self.url = 'http://127.0.0.1:' + str(port) + '/capabilities-fixture.html?visit=' + str(time.time_ns())
         # Enable Chromium accessibility before navigation; telemetry observes the
         # requested URL without issuing a second load through the refresh button.
         ux.nodes()
@@ -140,7 +139,7 @@ class Regression:
         for _ in range(3):
             try:
                 ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-                       'com.mybrowser.validation.FastUiDump', 'setText', encoded)
+                       'com.purebrowser.validation.FastUiDump', 'setText', encoded)
             except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
                 pass  # Old ART can fail on shutdown after successfully editing the field.
             if any(n.get('text') == text for n in ux.nodes()[0].iter('node')
@@ -163,6 +162,25 @@ class Regression:
         switch = next(c for c in container.iter('node') if c.get('checkable') == 'true')
         if switch.get('checked') != str(checked).lower():
             self.click(switch)
+
+    def selected_rows(self, rows):
+        """Checked record rows by label; selection shows a select-all row instead of a count."""
+        select_all = next(iter(ux.resource_labels('library_select_all')))
+        root, raw = ux.nodes()
+        checked = [n for n in root.iter('node') if n.get('checkable') == 'true' and n.get('checked') == 'true'
+                   and ux.match(n, select_all) is None]
+        return {label for label in rows if any(ux.match(n, label) is not None for n in checked)}, len(checked), raw
+
+    def expect_selected(self, rows, expected):
+        """Wait until selection mode is showing and exactly the expected rows are checked."""
+        ux.expect(next(iter(ux.resource_labels('library_select_all'))))
+        deadline = time.monotonic() + 5
+        while True:
+            chosen, total, raw = self.selected_rows(rows)
+            if chosen == set(expected) and total == len(expected):
+                return
+            assert time.monotonic() < deadline, ('Selected rows', sorted(chosen), total, raw)
+            time.sleep(.15)
 
     def reset_site(self):
         ux.menu_item('网站设置')
@@ -204,8 +222,11 @@ class Regression:
             root, _ = ux.nodes()
             # Compose may change a Text node's clipped bottom bound after a scroll
             # even when its pixels do not move. Check its anchor and rendered strip.
-            assert ux.bounds(ux.match(root, '网站设置'))[:2] == header[:2], 'Edge fling moved or dismissed the sheet'
-            assert ux.bounds(ux.match(root, '保存并刷新'))[:2] == footer[:2], 'Edge fling moved the fixed action row'
+            title = ux.match(root, '网站设置')
+            save = ux.match(root, '保存并刷新')
+            assert title is not None and ux.bounds(title)[:2] == header[:2], \
+                f'{edge} edge fling moved or dismissed the sheet'
+            assert save is not None and ux.bounds(save)[:2] == footer[:2], 'Edge fling moved the fixed action row'
             frames = []
             for _ in range(3):
                 frame = pixels()
@@ -218,12 +239,29 @@ class Regression:
                         frameHashes=frames, header=header, footer=footer,
                         headerHash=anchors['header'], footerHash=anchors['footer'])
         ux.tap('取消')
+        # Cancelling a menu child returns one level. Saving closes the entire stack.
+        ux.expect('保存并刷新', present=False)
         ux.expect_menu()
-        self.back()
+        ux.close_menu()
+        root, _ = ux.nodes()
+        assert not ux.menu_open(root), 'Menu remained after closing site settings and its parent'
+        ux.expect('编辑网址')
 
     def site(self):
         self.page()
         self.site_edges()
+        # Ad filtering is opt-in. The local list explicitly covers #pure-filter-unit
+        # on 127.0.0.1 so this test needs no generic rules from a public subscription.
+        spec = importlib.util.spec_from_file_location('features', Path(__file__).with_name('features-regression.py'))
+        features = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(features)
+        features.ux.PACKAGE = ux.PACKAGE
+        helper = features.Regression(self.serial, 'site')
+        with local_filter_list(ux, helper, 'Site QA ' + str(time.time_ns()), self.cleanup_errors):
+            self.page()
+            self.site_preferences()
+
+    def site_preferences(self):
         self.reset_site()
         self.telemetry(lambda e: e['hidden'])
         ux.menu_item('网站设置')
@@ -234,7 +272,7 @@ class Regression:
         self.javascript_disabled()
         self.snapshot('javascript-disabled')
         self.page(port=8876)
-        self.telemetry()
+        self.telemetry(lambda e: e['hidden'])
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         self.javascript_disabled()
         ux.menu_item('网站设置')
@@ -252,6 +290,8 @@ class Regression:
         self.record('Desktop mode is a site preference and reset restores defaults')
 
     def permissions(self):
+        # A failed site gesture in a --keep-going run can leave a modal window over the page.
+        ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         self.page()
         self.reset_site()
         ux.adb('shell', 'pm', 'grant', ux.PACKAGE, 'android.permission.CAMERA')
@@ -285,8 +325,8 @@ class Regression:
     def bookmarks(self):
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         self.page()
-        fixture = 'capabilities-bookmarks.html'
-        ux.adb('push', str(ROOT / 'fixtures' / fixture), '/sdcard/Download/' + fixture)
+        fixture = 'bookmarks-' + str(time.time_ns()) + '.html'
+        ux.push_download_document(ROOT / 'fixtures/capabilities-bookmarks.html', fixture)
         ux.menu_item('书签')
         for attempt in range(2):
             ux.tap_resource('bookmarks_transfer')
@@ -350,6 +390,8 @@ class Regression:
         ux.menu_item('History')
         self.enter_text('?' + marker)
         self.back()
+        # Selection no longer shows a count; the checked rows and the select-all row carry it.
+        select_all = next(iter(ux.resource_labels('library_select_all')))
 
         def hold(label):
             x1, y1, x2, y2 = ux.bounds(ux.match(ux.nodes()[0], label))
@@ -358,15 +400,15 @@ class Regression:
                    str((x1+x2)//2), str((y1+y2)//2), str(max(650, int(timeout or '400') + 150)))
 
         hold(urls[0])
-        ux.expect('Selected: 1')
+        self.expect_selected(urls, [urls[0]])
         ux.tap_resource('library_select_all')
-        ux.expect('Selected: 3')
+        self.expect_selected(urls, urls)
         ux.tap(urls[1])
-        ux.expect('Selected: 2')
+        self.expect_selected(urls, [urls[0], urls[2]])
         ux.tap_resource('cd_delete')
         ux.expect('Delete selected history entries?')
         ux.tap('Cancel')
-        ux.expect('Selected: 2')
+        self.expect_selected(urls, [urls[0], urls[2]])
         for url in urls:
             ux.expect(url)
         ux.tap_resource('cd_delete')
@@ -378,19 +420,19 @@ class Regression:
         self.record('History long press, select all, deselect, cancel and confirmed deletion preserve the unselected result')
 
         hold(urls[1])
-        ux.expect('Selected: 1')
+        self.expect_selected(urls, [urls[1]])
         _, top, right, bottom = ux.stable_display_bounds(ux.nodes()[0])
         ux.adb('shell', 'input', 'swipe', '1', str((top+bottom)//2), str(right*3//5), str((top+bottom)//2), '500')
-        ux.expect('Selected: 1', present=False)
+        ux.expect(select_all, present=False)
         ux.expect(urls[1])
         hold(urls[1])
         self.back()
-        ux.expect('Selected: 1', present=False)
+        ux.expect(select_all, present=False)
         ux.expect(urls[1])
         hold(urls[1])
         self.enter_text('history-control=' + marker)
         self.back()
-        ux.expect('Selected: 1', present=False)
+        ux.expect(select_all, present=False)
         ux.expect(control)
         self.record('Back exits history selection; changing the query clears selection and unrelated history remains')
         self.back()
@@ -407,7 +449,23 @@ class Regression:
 
     def download_requests(self, since):
         events = json.load(urllib.request.urlopen(self.base + '__state?case=download-requests', timeout=5))
-        return [e for e in events if e.get('path') == '/download-resume.bin' and e['receivedAt'] >= since]
+        query = urlparse(self.url).query
+        return [e for e in events if e.get('path') == '/download-resume.bin' and e.get('query') == query
+                and e['receivedAt'] >= since]
+
+    def download_controls(self, since):
+        # Use the name from this page's actual Content-Disposition responses. The
+        # unsuffixed fixture name can belong to a previous run's paused task.
+        deadline = time.monotonic() + 10
+        filenames = set()
+        while time.monotonic() < deadline:
+            filenames = {e.get('filename') for e in self.download_requests(since)}
+            if len(filenames) == 1 and None not in filenames:
+                break
+            time.sleep(.2)
+        assert len(filenames) == 1 and None not in filenames, ('Current download filename', filenames)
+        filename = filenames.pop()
+        return tuple(ux.download_row_action(action, filename) for action in ('pause', 'resume'))
 
     def wait_ranges(self, since, previous_starts):
         deadline = time.monotonic() + 20
@@ -438,25 +496,26 @@ class Regression:
             assert time.monotonic() < deadline, 'Download confirmation dialog missing'
             time.sleep(.3)
         ux.menu_item('下载')
-        ux.expect('暂停下载')
+        pause, resume = self.download_controls(started)
+        ux.expect(pause)
         time.sleep(3)
         initial = self.download_requests(started)
         starts = {e['start'] for e in initial}
         assert any(e['start'] > 0 for e in initial), 'Download did not use concurrent ranges'
-        ux.tap('暂停下载')
-        ux.expect('继续下载')
+        ux.tap(pause)
+        ux.expect(resume)
         self.snapshot('paused')
         paused_at = time.time()
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         ux.launch()
         ux.menu_item('下载')
-        ux.expect('继续下载')
+        ux.expect(resume)
         assert not self.download_requests(paused_at), 'User-paused task restarted automatically'
         self.record('Pause retains a real ranged download and remains paused after process restart')
         resumed_at = time.time()
-        ux.tap('继续下载')
+        ux.tap(resume)
         resumed = self.wait_ranges(resumed_at, starts)
-        ux.expect('暂停下载')
+        ux.expect(pause)
         time.sleep(3)
         self.snapshot('resumed')
         self.record('Resume uses If-Range and starts after retained bytes', ranges=resumed)
@@ -466,7 +525,7 @@ class Regression:
         ux.launch()
         recovered = self.wait_ranges(restarted_at, all_starts)
         ux.menu_item('下载')
-        ux.expect('暂停下载')
+        ux.expect(pause)
         self.snapshot('process-recovered')
         self.record('A running ordinary task automatically resumes validated parts after process death', ranges=recovered)
         expected = hashlib.sha256(bytes(range(256)) * (48 * 1024 * 1024 // 256)).hexdigest()
@@ -483,7 +542,7 @@ class Regression:
                 break
             time.sleep(2)
         assert verified, 'Recovered file did not match the complete 48 MiB fixture'
-        ux.expect('暂停下载', present=False)
+        ux.expect(pause, present=False)
         self.snapshot('completed')
         self.record('Final recovered file matches all 48 MiB; foreground service stops', file=verified, sha256=expected)
         assert 'isForeground=true' not in ux.adb('shell', 'dumpsys', 'activity', 'services', ux.PACKAGE)
@@ -524,12 +583,12 @@ class Regression:
             raise
         finally:
             (ROOT / 'results' / (self.prefix + '.json')).write_text(json.dumps({'sdk': self.sdk,
-                'apkSha256': self.apk_hash, 'section': self.section, 'status': status, 'checks': self.checks}, indent=2) + '\n', encoding="utf-8")
+                'apkSha256': self.apk_hash, 'section': self.section, 'status': status, 'checks': self.checks, 'cleanupErrors': self.cleanup_errors}, indent=2) + '\n', encoding="utf-8")
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser')
+    parser.add_argument('--package', default='com.purebrowser')
     parser.add_argument('--section', required=True, choices=['site','permissions','bookmarks','history','downloads','layout'])
     args = parser.parse_args()
     ux.PACKAGE = args.package

@@ -1,9 +1,37 @@
+const { readAsset } = require('./assets.cjs');
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('node:fs');
 const path = require('node:path');
 const { JSDOM } = require('jsdom');
+
+test('fetch does not read arbitrary URL getters or repeat input coercion', () => {
+  const dom = new JSDOM('<!doctype html>', {
+    url: 'https://example.test/page', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  const messages = [], requested = [];
+  let urlReads = 0, conversions = 0;
+  window.__bridge = { postMessage: raw => messages.push(JSON.parse(raw)) };
+  window.fetch = function (input) {
+    requested.push(String(input));
+    return new Promise(() => {});
+  };
+  window.eval(readAsset('devtools-capture.js')
+    .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'token')
+    .replace('__NAMESPACE__', '__pureFetchInputTest'));
+  try {
+    window.fetch({
+      toString() { conversions++; return 'https://example.test/resource'; },
+      get url() { urlReads++; return 'https://wrong.test/diagnostic'; },
+    });
+    assert.deepStrictEqual(requested, ['https://example.test/resource']);
+    assert.strictEqual(conversions, 1);
+    assert.strictEqual(urlReads, 0, 'capture read a property that native fetch does not use');
+    assert.strictEqual(messages.find(message => message.type === 'net-start').url, '');
+  } finally { window.close(); }
+});
 
 test('fetch header snapshots never coerce a stateful value a second time', () => {
   const dom = new JSDOM('<!doctype html><html><body></body></html>', {
@@ -22,7 +50,7 @@ test('fetch header snapshots never coerce a stateful value a second time', () =>
     return new Promise(function () {});
   };
   const ns = '__pureFetchTest';
-  const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/devtools-capture.js'), 'utf8')
+  const source = readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge')
     .replace('__TOKEN__', 'token')
     .replace('__NAMESPACE__', ns);

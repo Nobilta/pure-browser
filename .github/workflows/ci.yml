@@ -27,7 +27,7 @@ env:
   # Keep the rustup shim, cargo and target installation on the same pinned toolchain.
   RUSTUP_TOOLCHAIN: '1.98.0'
   NDK_VERSION: '27.2.12479018'
-  ANDROID_PLATFORM: 'platforms;android-37.0'
+  ANDROID_PLATFORM: 'platforms;android-37.1'
   BUILD_TOOLS: 'build-tools;37.0.0'
   # The harness reads and writes UTF-8 artifacts; Windows would otherwise pick a legacy code page.
   PYTHONUTF8: '1'
@@ -41,7 +41,7 @@ jobs:
       matrix:
         # All three development hosts run the same quick entry point, so a "supported platform"
         # claim is backed by a job instead of by a convention.
-        os: [ubuntu-24.04, macos-latest, windows-latest]
+        os: [ubuntu-24.04, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -66,6 +66,10 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python validation dependencies
+        shell: bash
+        run: python -m pip install --disable-pip-version-check --no-input -r validation/requirements.txt
 
       # rustfmt and clippy are part of the project's checks; both Android targets are needed so the
       # release ABI and the emulator ABI can be cross-compiled on any host.
@@ -109,13 +113,38 @@ jobs:
           "$SDKMANAGER" --install "platform-tools" "$ANDROID_PLATFORM" "$BUILD_TOOLS" "ndk;$NDK_VERSION"
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
+      # Hosted runners share Maven Central quotas. Keep Gradle locks and checksum
+      # verification in place when using the Google-hosted Central mirror.
+      - name: Configure hosted build tools
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "PURE_BASH=$(cygpath -m /bin/bash.exe)" >> "$GITHUB_ENV"
+          fi
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/central-mirror.gradle" <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          settingsEvaluated { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+                  repos.withType(MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host == 'repo.maven.apache.org') repo.setUrl(mirror)
+                  }
+              }
+          }
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  systemProperty 'robolectric.dependency.repo.url', mirror
+              }
+          }
+          GRADLE
+
       - name: Cache Gradle
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.gradle/caches
             ~/.gradle/wrapper
-          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/libs.versions.toml', '**/gradle-wrapper.properties', '**/gradle.lockfile', '**/verification-metadata.xml') }}
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/libs.versions.toml', '**/gradle-wrapper.properties', '**/gradle.lockfile', '**/settings-gradle.lockfile', '**/verification-metadata.xml') }}
 
       - name: Cache Cargo
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -132,19 +161,18 @@ jobs:
         run: ./build-and-test.sh --quick
 
       # Windows verifies the ARM64 Debug packaging path; Linux covers the Release/ARM64 path
-      # below. macOS still runs the full quick checks, but its ARM64 job cannot resolve the
-      # Android Rust target on the current hosted image.
+      # below. macOS runs the full quick checks on the Intel host image.
       - name: Debug build (arm64-v8a)
         if: runner.os == 'Windows'
         shell: bash
-        run: ./gradlew :app:assembleDebug --console=plain
+        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
       # The emulator ABI: an x86_64 host runs the API 37 emulator natively, and the harness needs a
       # debug package for that ABI. Linux covers this shared ABI path once.
       - name: Emulator test package (x86_64)
         if: runner.os == 'Linux'
         shell: bash
-        run: ./gradlew -Pmybrowser.abi=x86_64 :app:assembleDebug --console=plain
+        run: ./gradlew -Pmybrowser.abi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
       # lintDebug needs no signing config: the release signing config is only created when
       # keystore.properties exists, and this variant never touches it.
@@ -159,26 +187,63 @@ jobs:
       - name: Unsigned release build
         if: runner.os == 'Linux'
         shell: bash
-        run: ./gradlew :app:assembleRelease --console=plain
+        run: ./gradlew :app:assembleRelease :app:lintRelease --console=plain
 
-      - name: Verify the release artifact
+      - name: Build the embedded migration receiver
+        if: runner.os == 'Linux'
+        shell: bash
+        run: ./gradlew -Ppure.migrationReceiver=true :app:assembleRelease :app:lintRelease --console=plain
+
+      - name: Build the migration bridge with the unsigned receiver
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The receiver's directory becomes an assets source. Stage only the embedded APK.
+          staging="$(mktemp -d)"
+          trap 'rm -rf "$staging"' EXIT
+          cp app/build/migrationReceiver/outputs/apk/release/app-release-unsigned.apk "$staging/new-browser.apk"
+          ./gradlew -Ppure.migrationApk="$staging/new-browser.apk" :app:assembleRelease :app:lintRelease --console=plain
+
+      - name: Verify the release artifacts
         if: runner.os == 'Linux'
         run: |
           python3 - <<'PY'
-          import pathlib, zipfile
+          import pathlib, tempfile, zipfile, sys, subprocess
+          sys.path.insert(0, 'release')
+          from source import require_source
+          from bridge import verify_entry
+          from gate import source_version
+          from prepare import verify_apk_libraries
           # Gradle only names the file "unsigned" when no signing config was applied, which is
           # what CI expects; signatures themselves live in the APK Signing Block (v2), so their
           # absence is not observable from the zip entries.
           apk = pathlib.Path('app/build/outputs/apk/release/app-release-unsigned.apk')
-          assert apk.is_file(), 'the unsigned release APK is missing'
-          with zipfile.ZipFile(apk) as archive:
-              names = set(archive.namelist())
-          required = {'lib/arm64-v8a/libmybrowser_adblock.so', 'lib/arm64-v8a/libmybrowser_url_utils.so'}
-          missing = required - names
-          assert not missing, f'missing JNI libraries: {sorted(missing)}'
-          assert 'classes.dex' in names, 'R8 output is missing'
-          libs = sorted(n for n in names if n.startswith('lib/') and n.endswith('.so'))
-          print(f'OK: {apk.stat().st_size} bytes, R8 output present, libraries: {libs}')
+          receiver = pathlib.Path('app/build/migrationReceiver/outputs/apk/release/app-release-unsigned.apk')
+          bridge = pathlib.Path('app/build/migrationBridge/outputs/apk/release/app-release-unsigned.apk')
+          assert all(p.is_file() for p in (apk, receiver, bridge)), 'an unsigned release APK is missing'
+          code, name = source_version(pathlib.Path('app/build.gradle.kts'))
+          commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          with tempfile.TemporaryDirectory() as directory:
+              with zipfile.ZipFile(bridge) as archive:
+                  embedded_bytes = archive.read('assets/new-browser.apk')
+              assert embedded_bytes == receiver.read_bytes(), 'embedded receiver differs'
+              embedded = pathlib.Path(directory) / 'new-browser.apk'
+              embedded.write_bytes(embedded_bytes)
+              native = None
+              for variant, identity, migration in (
+                  (apk, ('com.purebrowser', str(code), name), False),
+                  (embedded, ('com.purebrowser', '115', '0.99.0'), True),
+                  (bridge, ('com.mybrowser', '115', '0.27.0'), True),
+              ):
+                  verify_entry(variant, identity, migration)
+                  require_source(variant, commit=commit, embedded=variant == bridge)
+                  libs = verify_apk_libraries(variant)
+                  with zipfile.ZipFile(variant) as archive:
+                      payload = archive.read('lib/arm64-v8a/libbrowser_native.so')
+                  if native is not None:
+                      assert payload == native, f'JNI payload differs in {variant}'
+                  native = payload
+              print(f'OK: {apk.stat().st_size} bytes, all 3 variants verified (source, DEX, entry, 16 KiB ELF), libraries: {libs}')
           PY
 
       # clippy is the static analysis that does not overlap with Android lint, and Rust code is
@@ -198,5 +263,7 @@ jobs:
           retention-days: 14
           path: |
             app/build/reports/**
+            app/build/migrationReceiver/reports/**
+            app/build/migrationBridge/reports/**
             app/build/test-results/**
             app/build/outputs/apk/**/*.apk

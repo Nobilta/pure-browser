@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Userscript services fixture</title>
+<style>body{font:18px system-ui;padding:16px;color:#172027;background:#fafafa}button,a,textarea{display:block;padding:14px;margin:12px 0;box-sizing:border-box;max-width:100%;min-height:48px}textarea{width:100%}</style>
+<script>window.privatePortMessages=0;addEventListener('message',()=>privatePortMessages++);</script></head>
+<body><h1>Userscript services fixture</h1><p id="role"></p><p id="status">Waiting for script</p>
+<a id="writer" target="_blank">Open writer tab</a>
+<button onclick="window.dispatchEvent(new Event('contract-request'))">Request external host</button>
+<button onclick="window.dispatchEvent(new Event('contract-abort'))">Abort request</button>
+<textarea aria-label="Clipboard check" placeholder="Clipboard check"></textarea>
+<a href="/feature-fixture.html">Leave fixture</a>
+<script>
+const params=new URLSearchParams(location.search), caseId=params.get('case')||'userscript-services';
+document.querySelector('#role').textContent=params.get('role')||'observer';
+const writer=new URL(location.href);writer.searchParams.set('role','writer');document.querySelector('#writer').href=writer.href;
+function report(){const data={url:location.href,...document.documentElement.dataset,privatePortMessages,
+ clipboardText:document.querySelector('textarea').value};
+ fetch('/__state?case='+encodeURIComponent(caseId),{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}).catch(()=>{});
+ document.querySelector('#status').textContent=data.error||('Script '+(data.ready||'not ready')+'; HTTP '+(data.network||'waiting'));
+}
+new MutationObserver(report).observe(document.documentElement,{attributes:true});
+document.querySelector('textarea').addEventListener('input',report);addEventListener('load',report);
+</script></body></html>

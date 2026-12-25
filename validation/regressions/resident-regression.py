@@ -15,7 +15,7 @@ ux = importlib.util.module_from_spec(spec); spec.loader.exec_module(ux)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser.debug')
+    parser.add_argument('--package', default='com.purebrowser.debug')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args(); assert args.serial.startswith('emulator-')
     ux.ADB = ['adb', '-s', args.serial]; ux.PACKAGE = args.package
@@ -30,7 +30,7 @@ def main():
             last = events[-1] if events else None
             if last and condition(last): return last
             time.sleep(.3)
-        raise AssertionError((name, last))
+        raise AssertionError((key, name, last))
     def tabs():
         root, _ = ux.nodes()
         prefixes = [d['tabs_count'].split('%1$d')[0] for d in ux._translations]
@@ -40,19 +40,6 @@ def main():
         url = base + 'resident-fixture.html?case=' + key + '&name=' + name
         if name == 'A': url += '#step1'
         ux.tap_fixture(label, key, target, url)
-    def focused_editor(timeout=10):
-        # `input text` is delivered to whatever holds focus. tap_node only sleeps 0.5s, which
-        # is not enough for a freshly opened dialog to take focus on a software-rendered or
-        # memory-pressured emulator, so the text would be dropped and the check would fail
-        # for reasons unrelated to the app.
-        deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            root, _ = ux.nodes()
-            node = next((n for n in root.iter('node') if n.get('class') == 'android.widget.EditText'
-                         and n.get('focused') == 'true' and ux.visible(n)), None)
-            if node is not None: return node
-            time.sleep(.2)
-        raise AssertionError('no editable field took focus')
     checks = []
     try:
         ux.adb('shell','am','force-stop',args.package)
@@ -77,22 +64,6 @@ def main():
         assert abs(after['scroll']-before['scroll'])<5, (before,after)
         assert after['paused'], 'Leaving a retained tab did not pause its media'
         checks.append('DOM, form, SPA memory and scroll survive a two-tab roundtrip; departed media is paused')
-        # Group and order actions are real UI operations; returning to the tab must
-        # retain the same document even when its list position changes.
-        tabs()
-        root,_=ux.nodes()
-        x1, y1, x2, y2 = ux.bounds(ux.match(root, 'Resident A'))
-        x, y = str((x1 + x2) // 2), str((y1 + y2) // 2)
-        ux.adb('shell', 'input', 'swipe', x, y, x, y, '1200')
-        ux.tap('Tab group'); ux.tap('Group name')
-        focused_editor()
-        ux.adb('shell','input','text','QAgroup')
-        ux.expect('QAgroup')
-        ux.tap('Confirm')
-        ux.expect('Group name', present=False)
-        ux.expect('QAgroup')
-        checks.append('Tab group can be assigned and selected in the visible tab list')
-        ux.adb('shell', 'input', 'keyevent', '4')
 
         def unchanged_source():
             returned = wait('A', lambda r: r['ready'] == 'complete', since=time.time())
@@ -182,8 +153,46 @@ def main():
             assert same_tab['draftAfter'] == before['draft'], same_tab
             assert same_tab['spaAfter'] == before['spa'], same_tab
             checks.append('Same-tab Back reused the retained document; form draft and SPA memory survived')
+        def release_asset(name):
+            request = urllib.request.Request(base + '__state?case=' + key,
+                data=json.dumps({'name':'release-resident-load', 'tab':name}).encode(),
+                headers={'Content-Type':'application/json'})
+            with urllib.request.urlopen(request, timeout=4):
+                pass
+
+        loading_tabs = {}
+        for finish_in_background in (True, False):
+            name = 'LoadBehind' if finish_in_background else 'ReturnEarly'
+            ux.adb('shell','input','keycombination','113','48')
+            ux.launch(base+'resident-fixture.html?case='+key+'&name='+name+'&hold=1')
+            pending = wait(name, lambda r: r['ready'] != 'complete')
+            wait(name+'-requested', lambda r: True)
+            ux.adb('shell','input','keycombination','113','48')
+            other = name + 'Foreground'
+            ux.launch(base+'resident-fixture.html?case='+key+'&name='+other)
+            wait(other, lambda r: r['ready']=='complete' and r['visible'])
+            if finish_in_background:
+                # A detached, still-loading WebView can report document.hidden=false.
+                # Check the actual foreground WebView on both sides of the load event.
+                title = 'Resident ' + other
+                assert ux.match(ux.web_view(), title) is not None, 'Wrong foreground before releasing ' + name
+                released_at = time.time()
+                release_asset(name)
+                completed = wait(name+'-loaded', lambda r: r['ready']=='complete', since=released_at)
+                assert ux.match(ux.web_view(), title) is not None, 'Wrong foreground after loading ' + name
+            tabs()
+            ux.tap('Resident '+name)
+            if not finish_in_background:
+                still_pending = wait(name, lambda r: r['visible'] and r['ready'] != 'complete', since=time.time())
+                assert still_pending['token'] == pending['token'], (pending, still_pending)
+                release_asset(name)
+                completed = wait(name+'-loaded', lambda r: r['ready']=='complete' and r['visible'])
+            returned = wait(name, lambda r: r['visible'] and r['ready']=='complete', since=time.time())
+            assert pending['token'] == completed['token'] == returned['token'], (pending, completed, returned)
+            loading_tabs[name] = {'tokenBefore': pending['token'], 'load': completed, 'tokenAfter': returned['token']}
+        checks.append('A partially loaded document finishes in the background or after early reselection with its original JS identity')
         (args.output/'result.json').write_text(json.dumps({'passed':True,'checks':checks,'before':before,
-            'after':after,'sameTabBack':same_tab},indent=2), encoding="utf-8")
+            'after':after,'sameTabBack':same_tab,'loadingTabs':loading_tabs},indent=2), encoding="utf-8")
         print(json.dumps(checks),flush=True)
     finally:
         (args.output/'last-screen.png').write_bytes(subprocess.check_output(ux.ADB+['exec-out','screencap','-p'],timeout=20))

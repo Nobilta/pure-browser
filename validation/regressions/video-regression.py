@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Exercise the signed APK with real touches; assert playback through fixture telemetry.
+"""Exercise the installed APK with real touches; assert playback through fixture telemetry.
 
-Run qa-server.py first. Requires an arm64 emulator with the release APK installed.
+Run qa-server.py first. Install an APK matching the emulator ABI; use --package for Debug.
 Generated screenshots and JSON results are written below validation/results/.
 """
 import argparse
@@ -22,6 +22,34 @@ spec = importlib.util.spec_from_file_location("ux", ROOT / "tools/emulator-ux.py
 ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 
+PORTS = (8875, 8876)
+
+
+def reverse_mapped(adb, port):
+    endpoint = "tcp:" + str(port)
+    return any(line.split()[-2:] == [endpoint, endpoint] for line in adb("reverse", "--list").splitlines())
+
+
+def run_cleanup(steps):
+    """Attempt every cleanup step independently and return the failures."""
+    errors = []
+    for name, step in steps:
+        try:
+            step()
+        except Exception as error:  # noqa: BLE001 - later cleanups must still run
+            errors.append({"step": name, "error": repr(error)})
+    return errors
+
+
+def restore_setting(adb, key, value):
+    if value == "null":
+        adb("shell", "settings", "delete", "system", key)
+    else:
+        adb("shell", "settings", "put", "system", key, value)
+
+
+sensor_value = ux.sensor_value
+
 
 class Regression:
     def __init__(self, serial, variant, expect_enhanced=False):
@@ -30,11 +58,13 @@ class Regression:
         ux.ADB = ["adb", "-s", serial]
         self.sdk = ux.adb("shell", "getprop", "ro.build.version.sdk")
         self.case = "api" + self.sdk + "-" + variant + "-" + str(int(time.time()))
+        self.popup_case = None
         self.output = ROOT / "results"
         self.output.mkdir(exist_ok=True)
         self.checks = []
         self.width = self.height = 0
-        apk_path = ux.adb("shell", "pm", "path", "com.mybrowser").partition(":")[2].strip()
+        self.cleanup_errors = []
+        apk_path = ux.adb("shell", "pm", "path", ux.PACKAGE).partition(":")[2].strip()
         self.apk_hash = ux.adb("shell", "sha256sum", apk_path).split()[0]
 
     def record(self, name, **details):
@@ -42,7 +72,7 @@ class Regression:
         print("PASS:", name, json.dumps(details, ensure_ascii=False), flush=True)
 
     def events(self):
-        url = "http://127.0.0.1:8875/__state?case=" + urllib.parse.quote(self.case)
+        url = "http://127.0.0.1:8875/__state?case=" + urllib.parse.quote(self.popup_case or self.case)
         events = json.load(urllib.request.urlopen(url, timeout=5))
         # Concurrent WebView requests can arrive out of order on a busy emulator.
         # Assertions must use the order in which playback was actually observed.
@@ -106,14 +136,21 @@ class Regression:
     def player_nodes(self, reveal=False):
         action = ["playerReveal", str(self.width // 2), str(self.height // 2)] if reveal else ["playerDump"]
         raw = ux.adb("shell", "env", "CLASSPATH=" + ux.UI_PROBE, "app_process", "-Xusejit:false", "/system/bin",
-                     "com.mybrowser.validation.FastUiDump", *action)
+                     "com.purebrowser.validation.FastUiDump", *action)
         raw = raw[raw.index("<?xml"):raw.index("</hierarchy>") + len("</hierarchy>")]
         return ET.fromstring(raw), raw
+
+    def lock_checked(self, root=None):
+        if root is None:
+            root, _ = self.player_nodes()
+        lock = ux.match(root, "锁定屏幕")
+        assert lock is not None and lock.get("checkable") == "true", "Player lock switch is missing"
+        return lock.get("checked") == "true"
 
     def player_tap(self, label):
         encoded = base64.b64encode(json.dumps(sorted(ux.labels(label))).encode()).decode()
         result = ux.adb("shell", "env", "CLASSPATH=" + ux.UI_PROBE, "app_process", "-Xusejit:false", "/system/bin",
-                        "com.mybrowser.validation.FastUiDump", "playerTap", encoded,
+                        "com.purebrowser.validation.FastUiDump", "playerTap", encoded,
                         str(self.width // 2), str(self.height // 2))
         return "Tapped" in result
 
@@ -172,7 +209,7 @@ class Regression:
     def double_tap(self, x=.5):
         try:
             ux.adb("shell", "env", "CLASSPATH=" + ux.UI_PROBE, "app_process", "-Xusejit:false", "/system/bin",
-                   "com.mybrowser.validation.FastUiDump", "doubleTap", str(int(self.width * x)), str(self.height // 2))
+                   "com.purebrowser.validation.FastUiDump", "doubleTap", str(int(self.width * x)), str(self.height // 2))
         except subprocess.CalledProcessError as error:
             # ART can kill the shell helper during disconnect. Accept only an explicit
             # completed-injection receipt; every caller still asserts real playback state.
@@ -182,12 +219,12 @@ class Regression:
 
     def app_window(self):
         dump = ux.adb("shell", "dumpsys", "window", "windows")
-        start = dump.index("package=com.mybrowser")
+        start = re.search(r"package=" + re.escape(ux.PACKAGE) + r"(?=\s|$)", dump).start()
         return dump[start:dump.find("Window #", start)]
 
     def player_windows(self):
         dump = ux.adb("shell", "dumpsys", "window", "windows")
-        tokens = re.findall(r'Window #\d+ Window\{(\S+) [^}\n]*com\.mybrowser/com\.mybrowser\.MainActivity', dump)
+        tokens = re.findall(r'Window #\d+ Window\{(\S+) [^}\n]*' + re.escape(ux.PACKAGE) + r'/com\.purebrowser\.MainActivity', dump)
         assert tokens, "The fullscreen Activity window is missing"
         return sorted(tokens)
 
@@ -302,9 +339,10 @@ class Regression:
             self.wait(lambda s: not s["paused"] and s["rate"] == 1.5)
             self.record("enhanced toolbar omits mode switching and skip buttons; side double tap still seeks")
             self.button("锁定屏幕")
+            assert self.lock_checked()
             ux.adb("shell", "input", "keyevent", "4")
             self.wait(lambda s: s["fullscreen"] and s["enhanced"])
-            assert ux.match(self.controls(), "锁定屏幕") is not None
+            assert not self.lock_checked(self.controls())
             self.record("custom fullscreen Back unlocks before exiting")
 
         ux.adb("shell", "input", "keyevent", "4")
@@ -320,22 +358,64 @@ class Regression:
         if self.variant == "custom":
             self.website_preference()
 
-    def run(self):
+    def capture_environment(self):
+        return {
+            "settings": {key: ux.adb("shell", "settings", "get", "system", key)
+                         for key in ("accelerometer_rotation", "user_rotation")},
+            "acceleration": sensor_value(ux.adb("emu", "sensor", "get", "acceleration")),
+            "volume": self.volume(),
+            "reverse": [port for port in PORTS if reverse_mapped(ux.adb, port)],
+        }
+
+    def apply_environment(self, environment, created):
         # UiAutomation restores a frozen rotation on disconnect; use the sensor so
         # hierarchy snapshots cannot overwrite the system's portrait lock setting.
         ux.adb("shell", "settings", "put", "system", "accelerometer_rotation", "1")
         ux.adb("shell", "settings", "put", "system", "user_rotation", "0")
         ux.adb("emu", "sensor", "set", "acceleration", "0:9.8:0")
         time.sleep(1)
-        for port in (8875, 8876):
-            ux.adb("reverse", "tcp:" + str(port), "tcp:" + str(port))
-        ux.adb("shell", "am", "force-stop", "com.mybrowser")
+        for port in PORTS:
+            if port not in environment["reverse"]:
+                ux.adb("reverse", "--no-rebind", "tcp:" + str(port), "tcp:" + str(port))
+                created.append(port)
+
+    def restore_environment(self, environment, created):
+        steps = [("setting:" + key, lambda key=key, value=value: restore_setting(ux.adb, key, value))
+                 for key, value in environment["settings"].items()]
+        if environment["acceleration"] is not None:
+            steps.append(("sensor", lambda: ux.adb("emu", "sensor", "set", "acceleration", environment["acceleration"])))
+        steps.append(("volume", lambda: ux.adb("shell", "cmd", "media_session", "volume", "--stream", "3",
+                                               "--set", str(environment["volume"]))))
+        steps += [("reverse:" + str(port), lambda port=port: ux.adb("reverse", "--remove", "tcp:" + str(port)))
+                  for port in created]
+        return run_cleanup(steps)
+
+    def run(self):
+        environment = self.capture_environment()
+        created = []
+        primary = False
+        try:
+            self.apply_environment(environment, created)
+            self.run_checks()
+        except Exception:
+            primary = True
+            raise
+        finally:
+            errors = self.restore_environment(environment, created)
+            if errors:
+                self.cleanup_errors = errors
+                print("CLEANUP FAILED:", json.dumps(errors, ensure_ascii=False), flush=True)
+            if errors and not primary:
+                raise AssertionError("Cleanup failed: " + json.dumps(errors, ensure_ascii=False))
+
+    def run_checks(self):
+        ux.adb("shell", "am", "force-stop", ux.PACKAGE)
         popup = self.variant in ("popup", "popup-cross")
         cross = self.variant in ("cross", "popup-cross", "custom-cross")
         custom = self.variant.startswith("custom")
         page = ("player-popup-fixture.html" if popup else
                 "player-cross-frame.html" if cross else "player-fixture.html")
-        query = "?case=" + self.case + ("&" + self.variant + "=1" if self.variant in ("blob", "square", "custom") else "")
+        query = "&" + self.variant + "=1" if self.variant in ("blob", "square", "custom") else ""
         if custom and self.variant != "custom":
             query += "&custom=1"
         if self.variant == "custom-blob":
@@ -345,7 +425,8 @@ class Regression:
         if self.variant == "popup-cross":
             query += "&cross=1"
         launch_started = time.monotonic()
-        self.page_url = "http://127.0.0.1:8875/" + page + query
+        fixture = "http://127.0.0.1:8875/" + page + "?case="
+        self.page_url = fixture + self.case + query
         ux.launch(self.page_url)
         if popup:
             ux.tap("Open video in new tab", timeout=25)
@@ -357,11 +438,13 @@ class Regression:
         assert inline["controls"] == (not custom), "Non-fullscreen controls were replaced"
         self.record("non-fullscreen playback keeps the original webpage controls")
         if popup:
+            # Background tabs keep reporting paused samples. Only read the new tab's stream.
             for attempt in range(2):
-                after = int(ux.adb("shell", "date", "+%s%3N"))
-                ux.launch("http://127.0.0.1:8875/" + page + query + "&repeat=" + str(attempt))
+                self.popup_case = f"{self.case}-repeat-{attempt}"
+                self.page_url = fixture + self.popup_case + query
+                ux.launch(self.page_url)
                 ux.tap("Open video in new tab", timeout=25)
-                inline = self.wait(lambda s: s["capturedAt"] >= after and s["duration"] > 0 and not s["fullscreen"], timeout=25)
+                inline = self.wait(lambda s: s["duration"] > 0 and not s["fullscreen"], timeout=25)
             self.record("three consecutive popup tabs load without reusing a navigated WebView")
         if self.expect_enhanced:
             assert inline.get("probe"), "Document-start media probe missing from the popup frame"
@@ -433,7 +516,11 @@ class Regression:
                 baseline = self.popup_baseline()
                 self.button("player_" + kind + "_action")
                 self.floating_menu(kind, baseline)
-                self.button("关闭", reveal=False)
+                if kind == "cast":
+                    # The cast picker has no close button; Back dismisses it.
+                    ux.adb("shell", "input", "keyevent", "4")
+                else:
+                    self.button("关闭", reveal=False)
                 ux.expect("player_" + kind + "_menu", present=False)
             self.button("切换横竖屏")
             time.sleep(1)
@@ -443,7 +530,11 @@ class Regression:
                 baseline = self.popup_baseline()
                 self.button("player_" + kind + "_action")
                 self.floating_menu(kind, baseline)
-                self.button("关闭", reveal=False)
+                if kind == "cast":
+                    # The cast picker has no close button; Back dismisses it.
+                    ux.adb("shell", "input", "keyevent", "4")
+                else:
+                    self.button("关闭", reveal=False)
                 ux.expect("player_" + kind + "_menu", present=False)
             self.button("退出全屏")
             self.wait(self.restored_inline)
@@ -481,10 +572,12 @@ class Regression:
         self.button("播放视频")
         self.wait(lambda s: not s["paused"])
 
-        if cast_buttons:
+        # The inline list includes media fetched to create a Blob. Fullscreen casting
+        # requires an exact match for the playing element's currentSrc.
+        if not inline["source"].startswith("blob:"):
             baseline = self.popup_baseline()
             self.button("投屏")
-            ux.expect("选择要投送的内容")
+            ux.expect("选择设备")
             self.wait(lambda s: s["fullscreen"])
             self.floating_menu("cast", baseline)
             time.sleep(4)
@@ -492,11 +585,13 @@ class Regression:
             dismiss_started = time.time()
             ux.adb("shell", "input", "keyevent", "4")
             self.wait(lambda s: s["receivedAt"] > dismiss_started + .5 and s["fullscreen"] and not s["controls"])
-            ux.expect("选择要投送的内容", present=False)
+            ux.expect("选择设备", present=False)
             self.stable_player(baseline)
             self.record("cast picker opens and dismisses without leaving fullscreen")
         else:
-            assert inline["source"].startswith("blob:")
+            root, _ = self.player_nodes(reveal=True)
+            assert ux.match(root, "暂停视频") is not None, "Fullscreen controls are hidden"
+            assert ux.match(root, "投屏") is None, "Blob playback exposed a different cast source"
             self.record("Blob video keeps enhanced controls without a direct cast candidate")
 
         self.button("暂停视频")
@@ -549,9 +644,15 @@ class Regression:
         hold = subprocess.Popen(ux.ADB + ["shell", "input", "swipe",
             str(self.width // 2), str(self.height // 2), str(self.width // 2),
             str(self.height // 2), "3000"], stdout=subprocess.DEVNULL)
-        self.wait(lambda s: s["rate"] == 2)
-        ux.adb("shell", "input", "keyevent", "3")
-        hold.wait(timeout=10)
+        try:
+            self.wait(lambda s: s["rate"] == 2)
+            ux.adb("shell", "input", "keyevent", "3")
+        finally:
+            try:
+                hold.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                hold.kill()
+                hold.wait(timeout=5)
         # Home can still be transitioning into PiP after the held gesture ends.
         # Launching during that transition may leave the Activity pinned underneath
         # a successful am-start receipt, where fullscreen buttons are unavailable.
@@ -559,7 +660,7 @@ class Regression:
         while True:
             activity = ux.adb("shell", "dumpsys", "activity", "activities")
             pinned = "mode=pinned" in activity or "windowingMode=2" in activity or "mWindowingMode=2" in activity
-            foreground = re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*com\.mybrowser/[^\n]*MainActivity', activity)
+            foreground = re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*' + re.escape(ux.PACKAGE) + r'/[^\n]*MainActivity', activity)
             if (pinned and "mLastReportedPictureInPictureMode=true" in activity) or (not pinned and not foreground):
                 break
             assert time.monotonic() < deadline, "Home did not finish leaving the fullscreen Activity"
@@ -569,7 +670,7 @@ class Regression:
         while True:
             activity = ux.adb("shell", "dumpsys", "activity", "activities")
             pinned = "mode=pinned" in activity or "windowingMode=2" in activity or "mWindowingMode=2" in activity
-            foreground = re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*com\.mybrowser/[^\n]*MainActivity', activity)
+            foreground = re.search(r'(?:topResumedActivity|mResumedActivity)[^\n]*' + re.escape(ux.PACKAGE) + r'/[^\n]*MainActivity', activity)
             if foreground and not pinned:
                 break
             assert time.monotonic() < deadline, "Browser did not expand out of PiP on resume"
@@ -634,6 +735,7 @@ class Regression:
         ux.adb("shell", *command, "--stream", "3", "--set", str(before_volume))
 
         self.button("锁定屏幕")
+        assert self.lock_checked()
         before = self.events()[-1]["currentTime"]
         self.double_tap()
         self.swipe((.5, .5), (.8, .5))
@@ -642,11 +744,12 @@ class Regression:
         back_started = time.time()
         ux.adb("shell", "input", "keyevent", "4")
         self.wait(lambda s: s["receivedAt"] > back_started + .4 and s["fullscreen"])
-        assert ux.match(self.controls(), "锁定屏幕") is not None
+        assert not self.lock_checked(self.controls())
         self.record("lock blocks gestures and Back unlocks before exiting")
 
         if ux.adb("shell", "settings", "get", "secure", "navigation_mode").strip() == "2":
             self.button("锁定屏幕")
+            assert self.lock_checked()
             # Immersive mode can consume the first swipe to reveal system bars. Stop
             # as soon as Back unlocks; a second delivered Back would correctly exit.
             for _ in range(2):
@@ -655,10 +758,10 @@ class Regression:
                 # A full WebView hierarchy can outlast Android's transient system
                 # bars. Check the native lock first so a second edge swipe arrives
                 # while Back is enabled, instead of only revealing the bars again.
-                if not ux.visible_now("解锁屏幕"):
+                if not self.lock_checked():
                     break
             self.wait(lambda s: s["fullscreen"])
-            assert ux.match(self.controls(), "锁定屏幕") is not None, "System Back did not unlock the player"
+            assert not self.lock_checked(self.controls()), "System Back did not unlock the player"
             self.record("system edge Back gesture unlocks without exiting the fullscreen video")
 
         self.button("退出全屏")
@@ -701,8 +804,10 @@ class Regression:
         for attempt in range(2):
             if attempt:
                 ux.adb("shell", "am", "force-stop", ux.PACKAGE)
+                restarted_at = time.time()
                 ux.launch(self.page_url)
-                self.wait(lambda state: not state["fullscreen"] and state["duration"] > 0, timeout=25)
+                self.wait(lambda state: state["receivedAt"] > restarted_at
+                          and not state["fullscreen"] and state["duration"] > 0, timeout=25)
             self.enter_fullscreen()
             self.wait(lambda state: state["fullscreen"] and not state["enhanced"]
                       and state["controls"] == (not self.variant.startswith("custom")))
@@ -725,7 +830,7 @@ class Regression:
 
     def save(self, error=None):
         value = {"serial": self.serial, "sdk": self.sdk, "case": self.case,
-                 "apkSha256": self.apk_hash,
+                 "apkSha256": self.apk_hash, "cleanupErrors": self.cleanup_errors,
                  "checks": self.checks, "error": error, "lastPlayback": self.events()[-1:]}
         (self.output / (self.case + ".json")).write_text(
             json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -734,14 +839,19 @@ class Regression:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", required=True)
+    parser.add_argument("--package", default="com.purebrowser")
     parser.add_argument("--variant", choices=["standard", "blob", "cross", "square", "custom", "custom-blob", "custom-cross", "custom-csp", "popup", "popup-cross"], default="standard")
     parser.add_argument("--expect-enhanced", action="store_true", help="Require the known provider to inject the media probe; do not accept cross-frame fallback")
     args = parser.parse_args()
+    ux.PACKAGE = args.package
     test = Regression(args.serial, args.variant, args.expect_enhanced)
     try:
         test.run()
     except Exception as error:
-        test.snapshot("failure")
+        try:
+            test.snapshot("failure")
+        except Exception as snapshot_error:  # noqa: BLE001 - the primary failure stays visible
+            print("FAILURE SNAPSHOT FAILED:", repr(snapshot_error), flush=True)
         test.save(str(error))
         raise
     else:

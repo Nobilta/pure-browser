@@ -5,7 +5,7 @@ Requires an installed app and validation/tools/setup-ui-probe.py. The script sta
 HTTP fixture, installs a uniquely named user script through the review UI, and removes it
 afterwards. No QA server or application test hooks are used. Example:
 python3 validation/regressions/async-page-ownership-regression.py --serial emulator-5554 \
-    --package com.mybrowser.debug --output validation/results/async-page-ownership
+    --package com.purebrowser.debug --output validation/results/async-page-ownership
 """
 import argparse
 import hashlib
@@ -14,6 +14,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import threading
 import time
 from urllib.parse import urlsplit
@@ -24,10 +25,58 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 
 
+def cleanup_run(ux, package, port, filename, server, installed, remove_script, reverse_created,
+                download_started=False, script_name='async script'):
+    """Exit private mode, delete script, download artifacts and owned reverse independently."""
+    unconfirmed = []
+
+    def remove_download_record():
+        ux.menu_item('下载')
+        ux.expect('下载管理')
+        root, _ = ux.nodes()
+        if ux.match(root, filename) is None:
+            back_keyevent(ux)
+            return
+        ux.tap(ux.download_row_action('more', filename))
+        ux.tap(next(iter(ux.resource_labels('download_delete'))))
+        ux.tap(next(iter(ux.resource_labels('ui_delete_records_and_files'))))
+        ux.tap(next(iter(ux.resource_labels('cd_delete'))))
+        ux.expect(filename, present=False, timeout=10)
+
+    steps = [('normal-cold-start', lambda: ux.restore_normal_session(package))]
+    if installed:
+        steps.append(('delete-script', remove_script))
+    if download_started:
+        steps.append(('download-record', remove_download_record))
+    steps.append(('download-file', lambda: ux.adb('shell', 'rm', '-f', '/sdcard/Download/' + filename)))
+    if reverse_created:
+        steps.append(('reverse', lambda: ux.adb('reverse', '--remove', f'tcp:{port}')))
+    steps.append(('server-shutdown', server.shutdown))
+    steps.append(('server-close', server.server_close))
+    cleanup_errors = ux.run_cleanup(steps)
+
+    failed_steps = {item['step'] for item in cleanup_errors}
+    if 'normal-cold-start' in failed_steps:
+        unconfirmed.append('normal-mode')
+    if 'delete-script' in failed_steps:
+        unconfirmed.append('script:' + script_name)
+    if reverse_created:
+        try:
+            if ux.reverse_mapped(port):
+                unconfirmed.append(f'reverse tcp:{port}')
+        except Exception:
+            unconfirmed.append(f'reverse tcp:{port}')
+    return cleanup_errors, unconfirmed
+
+
+def back_keyevent(ux):
+    ux.adb('shell', 'input', 'keyevent', '4')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser')
+    parser.add_argument('--package', default='com.purebrowser')
     parser.add_argument('--output', type=Path, default=ROOT / 'results/async-page-ownership')
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a dedicated test emulator'
@@ -165,9 +214,7 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
         print('PASS:', message, flush=True)
 
     def screenshot(name):
-        (args.output / (name + '.xml')).write_text(ux.nodes()[1], encoding='utf-8')
-        (args.output / (name + '.png')).write_bytes(subprocess.check_output(
-            ux.ADB + ['exec-out', 'screencap', '-p'], timeout=20))
+        ux.snapshot(args.output / name)
 
     def load_opener(mode, expected):
         since = time.monotonic()
@@ -196,8 +243,7 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
 
     def remove_script():
         ux.launch(origin + prefix + '/')
-        ux.open_settings('内容与工具')
-        ux.tap('油猴脚本')
+        ux.open_settings('油猴脚本')
         delete = next(iter(ux.resource_labels('cd_delete')))
         for _ in range(12):
             root, _ = ux.nodes()
@@ -214,8 +260,10 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
             ux.swipe(root, downward=False)
         raise AssertionError('Installed fixture script not found for cleanup')
 
+    reverse_created = False
+    download_started = False
     try:
-        ux.adb('reverse', f'tcp:{port}', f'tcp:{port}')
+        reverse_created = ux.acquire_reverse(port)
         if int(ux.adb('shell', 'getprop', 'ro.build.version.sdk')) >= 33:
             ux.adb('shell', 'pm', 'grant', args.package, 'android.permission.POST_NOTIFICATIONS')
         ux.launch(origin + prefix + '/')
@@ -260,21 +308,21 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
         ux.menu_item('下载')
         root, raw = ux.nodes()
         assert filename not in raw, 'Old page offer entered the new tab downloads: ' + raw
-        assert not any(ux.match(root, label) is not None for label in ux.resource_labels('download_blocked_title')), raw
         back()
         ux.close_menu()
         ux.adb('shell', 'input', 'keycombination', '113', '51')  # Ctrl+W, return to source popup
         ux.expect('Save immediate blob', timeout=15)
-        record('A late Blob offer cannot create a confirmation or intercepted entry in the new tab')
+        record('A late Blob offer cannot create a confirmation or a download entry in the new tab')
 
         ux.tap('Save immediate blob')
         ux.expect(filename, timeout=15)
         screenshot('source-blob-confirmation')
         tap_resource('download_confirm_action')
+        download_started = True
         path = '/sdcard/Download/' + filename
         deadline = time.monotonic() + 20
         while True:
-            found = subprocess.run(ux.ADB + ['shell', 'sha256sum', path], capture_output=True, text=True, timeout=10)
+            found = subprocess.run(ux.ADB + ['shell', 'sha256sum', path], capture_output=True, text=True, encoding="utf-8", timeout=10)
             if found.returncode == 0:
                 assert found.stdout.split()[0] == hashlib.sha256(body).hexdigest(), found.stdout
                 break
@@ -283,11 +331,7 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
         record('Returning to the owning popup still saves a Blob with the exact expected bytes')
         ux.menu_item('下载')
         ux.expect(filename, timeout=10)
-        more = next(iter(ux.resource_labels('download_more')))
-        rows = [n for n in ux.nodes()[0].iter('node')
-                if ux.match(n, filename) is not None and ux.match(n, more) is not None]
-        assert rows, 'Saved download row has no actions'
-        ux.tap_node(ux.match(min(rows, key=lambda n: len(list(n.iter('node')))), more))
+        ux.tap(ux.download_row_action('more', filename))
         tap_resource('download_delete')
         tap_resource('ui_delete_records_and_files')
         tap_resource('cd_delete')
@@ -300,25 +344,23 @@ await report('script-loaded',{{value:await GM.getValue('value',0)}});
         result['error'] = repr(error)
         raise
     finally:
+        primary = sys.exc_info()[0] is not None
         gate.set()
-        cleanup_errors = []
+        cleanup_errors, unconfirmed = cleanup_run(
+            ux, args.package, port, filename, server, installed, remove_script, reverse_created,
+            download_started, script_name)
+        result['cleanupErrors'] = cleanup_errors
+        result['unconfirmed'] = unconfirmed
+        result['passed'] = not primary and not cleanup_errors and not unconfirmed
         try:
-            if private:
-                ux.menu_item(next(iter(ux.resource_labels('menu_incognito_exit_short'))))
-            if installed:
-                remove_script()
-        except Exception as error:
-            cleanup_errors.append(repr(error))
-        subprocess.run(ux.ADB + ['shell', 'rm', '-f', '/sdcard/Download/' + filename], capture_output=True, timeout=10)
-        subprocess.run(ux.ADB + ['reverse', '--remove', f'tcp:{port}'], capture_output=True, timeout=10)
-        server.shutdown()
-        server.server_close()
-        if cleanup_errors:
-            result['cleanupErrors'] = cleanup_errors
-            result['passed'] = False
-        (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
-        if cleanup_errors and 'error' not in result:
-            raise AssertionError('Fixture cleanup failed: ' + repr(cleanup_errors))
+            (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding='utf-8')
+        except Exception as write_error:
+            if not primary:
+                raise
+            print('RESULT WRITE FAILED:', repr(write_error), flush=True)
+        if (cleanup_errors or unconfirmed) and not primary:
+            raise AssertionError('Fixture cleanup failed or unconfirmed: '
+                                 + json.dumps({'errors': cleanup_errors, 'unconfirmed': unconfirmed}))
 
 
 if __name__ == '__main__':

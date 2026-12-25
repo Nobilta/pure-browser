@@ -1,41 +1,54 @@
 #!/usr/bin/env bash
-# Create a reviewable draft; publishing and repository visibility stay explicit.
+# Create one GitHub draft for either the one-time bridge or an ordinary release.
 set -euo pipefail
-RELEASE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$RELEASE_ROOT"
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 release_python="${PYTHON:-python3}"
-sync_gitee=0
-positional=()
-for argument in "$@"; do
-    case "$argument" in
-        --gitee) sync_gitee=1 ;;
-        *) positional+=("$argument") ;;
-    esac
-done
-if [[ ${#positional[@]} != 2 ]]; then
-    echo "Usage: bash release/publish.sh [--gitee] <signed-release.apk> <public-release-notes.txt>" >&2
+release_gh="${GH:-gh}"
+# Native Windows commands print CRLF; command substitution keeps the trailing CR unless stripped.
+export PYTHONUTF8=1
+export PYTHONIOENCODING=utf-8
+repo=Nobilta/pure-browser
+bridge=0
+if [[ "${1:-}" == --bridge ]]; then
+    bridge=1
+    shift
+fi
+if [[ ${1:-} == -* || $bridge == 1 && $# != 1 || $bridge == 0 && $# != 2 ]]; then
+    echo 'Usage: publish.sh --bridge <signed-1.0.0.apk> | publish.sh <signed-release.apk> <notes.txt>' >&2
     exit 1
 fi
-release_apk="${positional[0]}"
-release_notes="${positional[1]}"
-release_gh="${GH:-gh}"
+apk=$1
 git diff --quiet
 git diff --cached --quiet
 [[ -z "$(git ls-files --others --exclude-standard)" ]] || { echo "Commit the source before drafting a release" >&2; exit 1; }
-"$release_python" release/prepare.py --apk "$release_apk" --release-notes "$release_notes"
-release_tag="$("$release_python" -c 'import json; print(json.load(open("outputs/release/package-info.json"))["tag"])')"
-# The public body is the supplied change list prefixed with the APK version.
-release_body="$("$release_python" -c 'import json; print(json.load(open("outputs/release/package-info.json"))["releaseNotes"])')"
-[[ -f "$release_body" ]] || { echo "Composed release notes are missing: $release_body" >&2; exit 1; }
-release_commit="$(git rev-parse HEAD)"
-release_remote="$("$release_gh" api repos/Nobilta/pure-browser/commits/main --jq .sha)"
-[[ "$release_remote" == "$release_commit" ]] || { echo "Push the validated commit to remote main first" >&2; exit 1; }
-# Gates: the commit must have passed CI, and the APK must match the source, be newer than the
-# published release and carry the same signing certificate (see release/gate.py).
-"$release_python" release/gate.py --repo Nobilta/pure-browser --commit "$release_commit" --apk "$release_apk"
-"$release_gh" release create "$release_tag" "$release_apk" outputs/release/update.json outputs/release/SHA256SUMS \
-    --repo Nobilta/pure-browser --target "$release_commit" --title "Pure Browser $release_tag" \
-    --notes-file "$release_body" --draft
-if [[ "$sync_gitee" == 1 ]]; then
-    bash release/sync-gitee.sh
+commit="$(git rev-parse HEAD | tr -d '\r')"
+remote="$( "$release_gh" api "repos/$repo/commits/main" --jq .sha | tr -d '\r')"
+[[ "$remote" == "$commit" ]] || { echo "Push the validated commit to remote main first" >&2; exit 1; }
+gate=(release/gate.py --repo "$repo" --commit "$commit" --apk "$apk")
+if [[ $bridge == 1 ]]; then
+    "$release_python" release/prepare.py --apk "$apk" --verify-prepared
+    migration="$(dirname "$apk")/PureBrowser-v0.27.0-migration.apk"
+    "$release_python" release/bridge.py --apk "$apk" --bridge "$migration"
+    tag=v0.27.0
+    dir=outputs/release/legacy
+    body="$dir/release-notes.md"
+    assets=("$migration" "$dir/update.json" "$dir/MIGRATION-SHA256SUMS")
+    gate+=(--bridge)
+else
+    "$release_python" release/prepare.py --apk "$apk" --release-notes "$2"
+    tag="$("$release_python" -c 'import json; print(json.load(open("outputs/release/package-info.json", encoding="utf-8"))["tag"])' | tr -d '\r')"
+    body=outputs/release/release-notes.md
+    canonical="$(mktemp -d)"
+    trap 'rm -rf "$canonical"' EXIT
+    # Copy the bytes actually published with the bridge, even many releases later.
+    unpublished="$("$release_gh" release view v0.27.0 --repo "$repo" --json isDraft,isPrerelease --jq '.isDraft or .isPrerelease' | tr -d '\r')"
+    [[ "$unpublished" == false ]] || {
+        echo 'Publish the stable v0.27.0 bridge first' >&2; exit 1;
+    }
+    "$release_gh" release download v0.27.0 --repo "$repo" --dir "$canonical" --pattern update.json --pattern MIGRATION-SHA256SUMS
+    "$release_python" release/bridge.py --verify-frozen "$canonical"
+    assets=("$apk" outputs/release/SHA256SUMS "$canonical/update.json")
 fi
+"$release_python" "${gate[@]}"
+"$release_gh" release create "$tag" "${assets[@]}" --repo "$repo" --target "$commit" \
+    --title "Pure Browser $tag" --notes-file "$body" --draft

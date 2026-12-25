@@ -4,7 +4,6 @@
 Use --live to also send a public Wikimedia sample to the default Bing provider.
 """
 import argparse
-import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
@@ -24,12 +23,32 @@ LOCAL_IMAGE = 'http://127.0.0.1:8881/image.svg?token=a%2Bb&label=cat'
 FILE_BODY = b'Pure Browser file type fixture\n'
 
 
-def main():
+def bing_selected_in_image_group(root):
+    """Return True when Bing's option inside the image-engine group is selected in the UI tree."""
+    header = next((found for label in sorted(ux.resource_labels('context_search_image'))
+                   for found in [ux.match(root, label)] if found is not None), None)
+    if header is None:
+        return False
+    header_bottom = ux.bounds(header)[3]
+    candidates = [
+        n for n in root.iter('node')
+        if (n.get('selected') == 'true' or n.get('checked') == 'true') and ux.visible(n)
+        and ux.match(n, 'Bing') is not None and ux.bounds(n)[1] >= header_bottom
+    ]
+    innermost = [
+        n for n in candidates
+        if not any(d is not n and (d.get('selected') == 'true' or d.get('checked') == 'true')
+                   and ux.match(d, 'Bing') is not None for d in n.iter('node'))
+    ]
+    return len(innermost) == 1
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--live', action='store_true')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     assert args.serial.startswith('emulator-'), 'Use a dedicated emulator'
     ux.ADB = ['adb', '-s', args.serial]
     args.output.mkdir(parents=True, exist_ok=True)
@@ -92,7 +111,7 @@ def main():
     def settings():
         ux.launch()
         ux.menu_item(label('menu_settings'))
-        ux.tap(label('settings_general'))
+        ux.tap(label('settings_search_language'))
         ux.tap(label('ui_search_engine'))
         ux.expect(label('search_engine_web'))
 
@@ -106,8 +125,7 @@ def main():
 
     def set_text(resource, value):
         ux.tap(label(resource))
-        ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-               'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(value.encode()).decode())
+        ux.set_text(value)
         assert any(n.get('class') == 'android.widget.EditText' and n.get('text') == value
                    and ux.match(n, label(resource)) is not None
                    for n in ux.nodes()[0].iter('node')), 'Text input was not entered completely'
@@ -120,8 +138,9 @@ def main():
         ux.adb('shell', 'input', 'swipe', x, y, x, y, '1000')
         ux.expect(label('context_search_image'))
 
+    reverse_created = scenario_ok = False
     try:
-        ux.adb('reverse', 'tcp:8881', 'tcp:8881')
+        reverse_created = ux.acquire_reverse(8881)
         ux.adb('shell', 'cmd', 'locale', 'set-app-locales', ux.PACKAGE, '--locales', 'zh-CN')
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         ux.launch()
@@ -145,8 +164,7 @@ def main():
         root = scroll_to('Yandex')
         ux.swipe(root, downward=False)
         root = save('image-search-settings')
-        selected = [n for n in root.iter('node') if n.get('selected') == 'true' or n.get('checked') == 'true']
-        assert any(ux.match(n, 'Bing') is not None for n in selected), 'Bing must be the default image engine'
+        assert bing_selected_in_image_group(root), 'Bing must be the default image engine'
         # The last add row belongs to the image group; the web group may still be partially visible.
         adds = [n for n in root.iter('node') if ux.visible(n) and n.get('clickable') == 'true'
                 and ux.match(n, label('search_engine_add_custom')) is not None]
@@ -183,7 +201,15 @@ def main():
                 and ux.match(n, label('search_engine_delete')) is not None]
         ux.tap_node(ux.match(rows[-1], label('search_engine_delete')))
         ux.expect('Image QA', present=False)
-        record('Web default stays independent and deleting selected image engine returns to Bing')
+        deadline = time.monotonic() + 10
+        while True:
+            root, raw = ux.nodes()
+            if ux.match(root, 'Image QA') is None and bing_selected_in_image_group(root):
+                break
+            assert time.monotonic() < deadline, 'Bing is not selected after deleting custom image engine: ' + raw[-2000:]
+            time.sleep(.3)
+        save('image-engine-bing-restored')
+        record('Web default stays independent and deleting selected image engine actually selects Bing in UI')
         # Close both settings levels and their originating menu.
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
         run_id = str(time.time_ns())[-10:]
@@ -198,7 +224,7 @@ def main():
             deadline = time.monotonic() + 15
             while True:
                 saved = subprocess.run(ux.ADB + ['shell', 'sha256sum', '/sdcard/Download/' + name],
-                                       capture_output=True, text=True)
+                                       capture_output=True, text=True, encoding="utf-8")
                 if saved.returncode == 0 and saved.stdout.split()[0] == expected:
                     break
                 assert time.monotonic() < deadline, name
@@ -214,21 +240,26 @@ def main():
             time.sleep(.3)
         save('file-type-icons')
         record('Five file types have matching bytes and appear in the completed filter')
-        result['passed'] = True
-    except Exception as error:
-        result['error'] = str(error)
-        save('failure')
+        scenario_ok = True
+    except BaseException as error:
+        result['error'] = repr(error)
+        result['snapshotErrors'] = ux.run_cleanup([('snapshot', lambda: save('failure'))])
         raise
     finally:
-        server.shutdown()
-        server.server_close()
-        ux.adb('reverse', '--remove', 'tcp:8881')
+        steps = [('shutdown', server.shutdown), ('server-close', server.server_close)]
+        if reverse_created:
+            steps.append(('reverse', lambda: ux.adb('reverse', '--remove', 'tcp:8881')))
         command = ['shell', 'cmd', 'locale', 'set-app-locales', ux.PACKAGE]
         if locale:
             command += ['--locales', locale]
-        ux.adb(*command)
+        steps.append(('locale', lambda: ux.adb(*command)))
+        errors = ux.run_cleanup(steps)
+        result['cleanupErrors'] = errors
+        result['passed'] = scenario_ok and not errors
         result['lookups'] = lookups
         (args.output / 'result.json').write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        if scenario_ok and errors:
+            raise AssertionError('Image-search cleanup failed: ' + repr(errors))
 
 
 if __name__ == '__main__':

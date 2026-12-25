@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Touch the real soft keyboard while address suggestions and editor actions are visible."""
+"""Touch an English QWERTY soft keyboard while address suggestions and editor actions are visible."""
 import argparse
-import base64
 import importlib.util
 import json
 from pathlib import Path
 import re
-import subprocess
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,15 +17,23 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--package', default='com.purebrowser')
+    parser.add_argument('--section', choices=('all', 'home-qr'), default='all')
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a dedicated emulator'
     ux.ADB = ['adb', '-s', args.serial]
+    ux.PACKAGE = args.package
     args.output.mkdir(parents=True, exist_ok=True)
     installed = ux.adb('shell', 'pm', 'path', ux.PACKAGE).partition(':')[2].strip()
     result = {'passed': False, 'apkSha256': ux.adb('shell', 'sha256sum', installed).split()[0], 'checks': []}
     original = {name: ux.adb('shell', 'settings', 'get', 'system', name)
                 for name in ('accelerometer_rotation', 'user_rotation')}
     old_ime = ux.adb('shell', 'settings', 'get', 'secure', 'show_ime_with_hard_keyboard')
+    camera = 'android.permission.CAMERA'
+    camera_state = re.search(r'^\s*android\.permission\.CAMERA: granted=(true|false)\b',
+                             ux.adb('shell', 'dumpsys', 'package', args.package), re.MULTILINE)
+    assert camera_state, 'Cannot determine the original camera permission'
+    granted_for_test = False
 
     def windows():
         return ux.window_nodes()
@@ -56,9 +62,7 @@ def main():
         ux.tap_node(node)
 
     def set_text(text):
-        raw = ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
-                     '/system/bin', 'com.mybrowser.validation.FastUiDump', 'setText',
-                     base64.b64encode(text.encode()).decode())
+        raw = ux.set_text(text)
         assert 'Text entered' in raw
         expect_text(text)
 
@@ -82,9 +86,7 @@ def main():
         return min(candidates, key=lambda item: item[0])[1:] if candidates else None
 
     def snapshot(name):
-        _, raw = windows()
-        (args.output / (name + '.xml')).write_text(raw, encoding="utf-8")
-        (args.output / (name + '.png')).write_bytes(subprocess.check_output(ux.ADB + ['exec-out', 'screencap', '-p'], timeout=20))
+        ux.snapshot(args.output / name, state=windows())
 
     def record(name):
         result['checks'].append(name)
@@ -92,17 +94,39 @@ def main():
         (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
 
     def position(bottom):
-        ux.open_settings('Appearance')
+        ux.open_settings('外观与操作')
+        return ux.select_toolbar_position(bottom)
+
+    def home_qr(bottom):
+        labels = ux._translations[0]
+        ux.expect(labels['omnibar_hint'])
         root, _ = ux.nodes()
-        row = next(n for n in root.iter('node') if n.get('checkable') == 'true'
-                   and ux.match(n, 'Address bar at bottom') is not None)
-        previous = row.get('checked') == 'true'
-        if previous != bottom:
-            ux.tap_node(row)
-        return previous
+        parents = {child: node for node in root.iter() for child in node}
+
+        def action(node):
+            while node.get('clickable') != 'true':
+                node = parents[node]
+            return node
+
+        targets = [node for node in root.iter('node') if ux.visible(node)
+                   and node.get('content-desc') in ux.resource_labels('qr_scan')]
+        assert len(targets) == 1, 'Homepage must expose a single named QR action'
+        search = action(ux.match(root, labels['omnibar_hint']))
+        scanner = action(targets[0])
+        assert ux.bounds(search)[2] <= ux.bounds(scanner)[0], 'Search and QR targets must be separate'
+        snapshot('home-' + ('bottom' if bottom else 'top') + '-qr')
+        ux.tap_node(scanner)
+        ux.expect(labels['qr_pick_image'])
+        ux.adb('shell', 'input', 'keyevent', '4')
+        ux.expect(labels['omnibar_hint'])
+        assert ux.match(ux.nodes()[0], labels['qr_pick_image']) is None
+        record(('bottom' if bottom else 'top') + ': one tap opens the QR scanner, Back restores homepage search')
 
     old_position = None
     try:
+        if camera_state[1] == 'false':
+            ux.adb('shell', 'pm', 'grant', args.package, camera)
+            granted_for_test = True
         ux.adb('reverse', 'tcp:8875', 'tcp:8875')
         ux.adb('shell', 'settings', 'put', 'secure', 'show_ime_with_hard_keyboard', '1')
         ux.adb('shell', 'settings', 'put', 'system', 'accelerometer_rotation', '0')
@@ -113,6 +137,32 @@ def main():
             if old_position is None:
                 old_position = previous
             label = 'bottom' if bottom else 'top'
+            ux.launch('about:blank')
+            home_qr(bottom)
+            if args.section == 'home-qr':
+                continue
+            if not bottom:
+                hint = '搜索或输入网址'
+                ux.expect(hint)
+                root, _ = ux.nodes()
+                assert not any(n.get('class') == 'android.widget.EditText' for n in root.iter('node'))
+                ux.tap(hint)
+                expect_text('')
+                root, _ = ux.nodes()
+                assert not any(n.get('content-desc') in ux.resource_labels('home_quick_links') for n in root.iter('node'))
+                soft_key('q')
+                expect_text('q')
+                assert ux.match(ux.nodes()[0], ux._translations[0]['cd_menu']) is None
+                snapshot('home-top-editing')
+                ux.adb('shell', 'input', 'keyevent', '4')
+                wait(lambda root: not any('inputmethod' in n.get('resource-id', '') and ux.visible(n) for n in root.iter('node')))
+                ux.adb('shell', 'input', 'keyevent', '4')
+                ux.expect(hint)
+                root, _ = ux.nodes()
+                assert not any(n.get('class') == 'android.widget.EditText' for n in root.iter('node'))
+                snapshot('home-top-restored')
+                record('home: central entry opens top editor, hides shortcuts, types with real IME and returns to homepage')
+
             url = 'http://127.0.0.1:8875/browser-ux.html?case=omnibar-' + label + '-' + str(time.time_ns())
             ux.launch(url)
             ux.expect('Pure UX First Page')
@@ -121,7 +171,7 @@ def main():
             for index, letter in enumerate('qwe'):
                 soft_key(letter)
                 expect_text('qwe'[:index + 1])
-            count = len(re.findall(r'Window #\d+ Window\{[^}\n]*com\.mybrowser/com\.mybrowser\.MainActivity',
+            count = len(re.findall(r'Window #\d+ Window\{[^}\n]*' + re.escape(ux.PACKAGE) + r'/com\.purebrowser\.MainActivity',
                                   ux.adb('shell', 'dumpsys', 'window', 'windows')))
             assert count == 1, 'Suggestions created a second application window'
             snapshot(label + '-typing')
@@ -170,14 +220,9 @@ def main():
             clear()
             # Tapping blank page space dismisses editing without navigating the page.
             root, _ = windows()
-            # While editing, the same-window page overlay owns taps and the
-            # covered WebView is intentionally absent from accessibility.
-            candidates = [n for n in root.iter('node') if ux.visible(n)
-                          and n.get('class') == 'android.view.View' and n.get('clickable') == 'true'
-                          and not any(c.get('text') or c.get('content-desc') for c in n.iter('node'))]
-            area = lambda n: (ux.bounds(n)[2] - ux.bounds(n)[0]) * (ux.bounds(n)[3] - ux.bounds(n)[1])
-            assert candidates, 'Page editing overlay is missing'
-            ux.tap_node(max(candidates, key=area))
+            overlay = ux.match(root, ux.resource_strings('values')['ui_finish_address_editing'])
+            assert overlay is not None and overlay.get('clickable') == 'true', 'Page editing overlay is missing'
+            ux.tap_node(overlay)
             ux.expect('Edit address')
             record(label + ': the real IME Go key navigates; an outside page tap cancels editing')
         result['passed'] = True
@@ -186,15 +231,19 @@ def main():
         snapshot('failure')
         raise
     finally:
-        if result['passed'] and old_position is not None:
-            position(old_position)
-            ux.launch('http://127.0.0.1:8875/browser-ux.html?case=omnibar-complete')
-        for name, value in original.items():
-            ux.adb('shell', 'settings', 'delete' if value == 'null' else 'put', 'system', name,
-                   *([] if value == 'null' else [value]))
-        ux.adb('shell', 'settings', 'delete' if old_ime == 'null' else 'put', 'secure',
-               'show_ime_with_hard_keyboard', *([] if old_ime == 'null' else [old_ime]))
-        (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
+        try:
+            if result['passed'] and old_position is not None:
+                position(old_position)
+                ux.launch('http://127.0.0.1:8875/browser-ux.html?case=omnibar-complete')
+            for name, value in original.items():
+                ux.adb('shell', 'settings', 'delete' if value == 'null' else 'put', 'system', name,
+                       *([] if value == 'null' else [value]))
+            ux.adb('shell', 'settings', 'delete' if old_ime == 'null' else 'put', 'secure',
+                   'show_ime_with_hard_keyboard', *([] if old_ime == 'null' else [old_ime]))
+        finally:
+            if granted_for_test:
+                ux.adb('shell', 'pm', 'revoke', args.package, camera)
+            (args.output / 'result.json').write_text(json.dumps(result, indent=2), encoding="utf-8")
 
 
 if __name__ == '__main__':

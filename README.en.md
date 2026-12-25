@@ -7,69 +7,68 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%2010%2B%20%C2%B7%20arm64--v8a-3ddc84)](#install)
 
-Pure Browser is an open-source Android browser built on the system WebView. It uses Material Design 3 for its interface and includes reader mode, enhanced video playback, ad blocking and developer tools.
+Pure Browser is an open-source Android browser built on the system WebView. Read a translation alongside the original, listen to articles with the screen locked or save pages for offline reading. A single encrypted backup brings your tabs, passwords and userscripts to a new phone. No browser account is required.
 
-**[Download the latest version](https://github.com/Nobilta/pure-browser/releases/latest)** · [Screenshots](#screenshots) · [Report an issue](https://github.com/Nobilta/pure-browser/issues)
+**[Download the latest version](https://github.com/Nobilta/pure-browser/releases/latest)** · [Core features](#core-features) · [Screenshots](#screenshots) · [Install and migrate](#install) · [Report an issue](https://github.com/Nobilta/pure-browser/issues)
 
-Requires Android 10 or later on an ARM64 device running 64-bit Android.
+Requires an ARM64 device running 64-bit Android 10 or later. The interface is available in English, Simplified Chinese and Traditional Chinese.
+
+> This README describes the current source. Version 1.0.0 and the 0.27.0 migration release are published and available from GitHub Releases. **Keep your old app and its data** until you have followed the [migration steps](#install).
 
 ## Core features
 
-- **Enhanced video player**: playback speed, brightness and volume gestures, picture-in-picture and DLNA casting. With background playback enabled, fullscreen video can keep playing while the screen is locked and enter picture-in-picture when you return to the home screen.
-- **Reading and translation**: reader mode extracts the article with adjustable text size, line spacing and paper colours. Translate full pages into a bilingual view or translate selected text, using the built-in service without signing in or a custom API.
-- **Ad blocking and userscripts**: bundled subscriptions including EasyList and EasyPrivacy, optional app-banner and cookie-notice filters, custom subscriptions, manual element blocking and userscript installation.
-- **Tabs, bookmarks and history**: tab search and groups, find in page, bookmark folders and drag sorting, bulk actions, bookmark import and export, and history search.
-- **Downloads**: choose a filename and folder before downloading, search and filter tasks, view details, pause or resume selected tasks, replace expired links with verified resume, and set concurrency and total HTTP speed limits. Supports HTTP(S), FTP and HLS VOD downloads.
-- **Developer tools**: inspect the console, network requests, DOM tree and source, Cookies, Local Storage and Session Storage, with console filtering and command history, element picking and temporary edits, and Local/Session Storage editing.
-- **QR codes and images**: create a QR code for the current page or scan codes offline with the camera or an image. Long-press an image to save, share or search by image, with independently selectable or custom image search providers.
-- **Local files and printing**: read common text files with Markdown rendering, formatted JSON highlighting, XML/configuration highlighting, CSV/TSV tables, original-text switching and text search. Render local HTML, view its original source and load related resources from a user-authorized folder. Print web pages or save them as PDF through the system print sheet.
-- **Personalisation and fullscreen**: customise the home page, address bar position, light or dark theme, and per-site browser identity. Supports Simplified Chinese, Traditional Chinese and English, settings import and export, and fullscreen browsing with the toolbar and system bars hidden.
-- **Incognito and privacy**: incognito visits do not enter browsing history, and session data is cleared when you leave. Explicitly saved bookmarks, settings, download records and files remain. Accepted incognito downloads can finish, but cannot be resumed or retried across sessions after leaving. Website permissions and browsing data cleanup are also available.
+- **Home and browsing** Customise your homepage and shortcuts. Setup selects Bing by default. You can switch search engines or add your own. Pin the top address bar, let it hide as you scroll or keep the bar at the bottom. Choose dark mode, browse in fullscreen and set a user agent per site. Enable **Pull to refresh** in **Settings → Appearance and controls**. It is off by default.
+- **Tabs, bookmarks and history** Long-press the tabs button to open a tab. The grid opens at your current tab. Search tabs or swipe to close them. Enable swipe gestures on the bottom bar to switch tabs. You can also restore regular tabs on startup. Find text on a page, search history, organise bookmark folders by dragging, and manage, import or export bookmarks in bulk.
+- **Reading and listening** The reader shows the original article with adjustable text size, line spacing and background. Return to the page with your position and translation intact. Read aloud in either view with your device’s speech engine. The browser prefers offline voices that match the article’s language. Playback continues when you leave the reader.
+- **Translation** Select text on a web page or in the reader and tap **Translate selection**. For full pages, replace the original text or read both languages paragraph by paragraph. Translation continues as you scroll and as new content appears. Translate without signing in or configure your own translation service.
+- **Video and casting** Swipe in fullscreen to seek or adjust brightness and volume. Press and hold to speed up temporarily. Choose 0.5×–5× playback, adjust the picture fit, play in the background, use picture-in-picture or cast via DLNA. Set enhanced controls per site and configure default speed and background playback independently.
+- **Downloads and offline reading** Download files over HTTP(S) or FTP and save on-demand HLS videos. Choose the filename and folder, search and filter tasks, pause or resume in bulk and replace expired links with a check before resuming. Limit concurrent downloads and set a shared HTTP/FTP speed limit. Save a page as a single MHTML file, save just the article or print to PDF through Android.
+- **Passwords** Generate, save and update passwords in a locally encrypted vault with an optional master password. On a top-level HTTPS login page, tap a field to fill the only matching account if WebView supports script isolation. Otherwise, confirm or choose an account. You decide when to submit the form. In incognito mode, you can save passwords manually. The browser won’t prompt you.
+- **Backup and restore** In **Settings → Backup and restore**, choose from 15 groups including bookmarks, history, tabs, passwords, userscripts and their data. All groups are selected by default and saved in one encrypted file. If some data is unreadable, review the list and choose whether to back up the rest. You can preview the restore. Groups left out of the backup keep their local data.
+- **Ad blocking and userscripts** Ad blocking is off by default. Enable it to download lists such as EasyList and EasyPrivacy. Toggle it per site, add subscriptions, hide app banners and cookie notices or block elements manually. Edit highlighted scripts and use GM storage, value change listeners, cross-origin requests and menu commands. See the [userscript guide](docs/features.md#用户脚本) for details.
+- **Local files and source** Local HTML opens as a rendered page. If the browser can’t verify the access granted by your file manager, Android asks you to select the HTML file again. When linked files need additional access, a one-time bottom prompt offers to choose a folder, and **More tools** lets you load or change the asset folder anytime. **More tools → View source** offers line numbers, syntax highlighting, search and line wrapping. The text viewer renders Markdown, formats JSON, highlights XML and configuration files, and displays CSV/TSV tables. Search and copy text in either the preview or the original. See [local files](docs/features.md#本地文件) for size limits and how long files are displayed.
+- **Developer tools** Filter console messages, reuse past commands, inspect network requests and pick or temporarily edit DOM elements. View, edit and bulk-delete cookies and entries in Local Storage and Session Storage. Edit long values one page at a time.
+- **QR codes and images** Create a QR code for the current page or scan one offline with the camera or a saved image. Long-press an image to save it, share it or search using a separate or custom image search engine.
+- **Secure DNS and site information** Choose DNSPod, Alibaba Cloud, Cloudflare, Google or a custom DNS over HTTPS (DoH) service. Test latency and select which domains use secure DNS. Addresses without a scheme default to HTTP for private IPs and localhost, and HTTPS for public hosts. Tap the site icon to manage permissions or inspect the SSL certificate and its SHA-256 fingerprint when available.
+- **Incognito and privacy** Incognito history stays in the current session and clears on exit. Saved bookmarks, settings, download records and files remain. Accepted downloads can finish, but resuming or retrying them requires the original session. Manage site permissions and clear browsing data.
 
-See the [feature guide](docs/features.md) for usage, WebView compatibility, supported HLS formats and incognito isolation limits.
+See the [feature guide](docs/features.md) for instructions, WebView compatibility, HLS support and incognito isolation limits.
 
 ## Screenshots
 
-Browsing, menu, tabs and bilingual translation:
+| Home | Browsing | Menu |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/en/home.png" width="210" alt="Home with search and a QR scanner shortcut"> | <img src="docs/screenshots/en/browsing.png" width="210" alt="Webpage with the top address bar"> | <img src="docs/screenshots/en/menu.png" width="210" alt="Page actions in the browser menu"> |
 
-| Browsing | Menu | Tabs | Bilingual translation |
-|---|---|---|---|
-| <img src="docs/screenshots/en/browsing.png" width="155" alt="Browsing a page"> | <img src="docs/screenshots/en/menu.png" width="155" alt="Browser menu"> | <img src="docs/screenshots/en/tabs.png" width="155" alt="Tab panel"> | <img src="docs/screenshots/en/translation.png" width="155" alt="Bilingual page translation"> |
+| Tab previews | Reader mode | Bilingual view |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/en/tabs.png" width="210" alt="Current tab highlighted in the preview grid"> | <img src="docs/screenshots/en/reader.png" width="210" alt="Reader with narration and formatting controls"> | <img src="docs/screenshots/en/translation.png" width="210" alt="Chinese text with English translations below each paragraph"> |
 
-Local text, userscripts and developer tools:
+**Enhanced video playback in landscape**
 
-| Local text | User scripts | Developer tools |
-|---|---|---|
-| <img src="docs/screenshots/en/text.png" width="210" alt="Reading a local text file"> | <img src="docs/screenshots/en/userscripts.png" width="210" alt="User scripts manager"> | <img src="docs/screenshots/en/debug.png" width="210" alt="Developer tools console"> |
-
-Enhanced video playback in landscape:
-
-<img src="docs/screenshots/en/video.png" width="680" alt="Enhanced video playback in landscape">
+<img src="docs/screenshots/en/video.png" width="680" alt="Fullscreen controls for seeking, playback speed and casting">
 
 ## Install
 
-1. Open the [latest release](https://github.com/Nobilta/pure-browser/releases/latest) on your phone and download `PureBrowser-v<version>-release.apk` from **Assets**.
-2. Open the APK. If prompted, allow app installs from the source you used to download it.
-3. Follow the Android installation prompts.
+Open [GitHub Releases](https://github.com/Nobilta/pure-browser/releases) on your phone and download the APK from **Assets** for the relevant version. Open the APK and follow Android’s prompts. Allow installs from that source if asked.
 
-> **Download failing on some networks?**
-> GitHub serves release assets from `release-assets.githubusercontent.com`, which can time out or stall at 0%
-> on some networks. Use the Gitee mirror for the same release instead:
-> <https://gitee.com/Nobilta/pure-browser/releases>
-> If Gitee is unavailable too, prefix the GitHub download URL with `https://ghproxy.net/` as a fallback.
-> Verify the file against `SHA256SUMS` from the same release (`sha256sum -c SHA256SUMS`).
+Version 1.0.0 uses the new package name `com.purebrowser` and installs alongside the old `com.mybrowser` app. Both releases are available. Follow the steps below.
 
-To upgrade, install the new version over the existing app to keep your bookmarks and settings.
-**You do not need to uninstall first.** The app also checks for updates at startup; you can turn this off
-or check manually in **Settings → About**.
-In-app updates prefer Gitee and automatically fall back to GitHub when the network or service is unavailable, for both checks and downloads. There is no source selection to configure.
+| Your situation | Steps |
+|---|---|
+| New installation | Install `PureBrowser-v1.0.0-release.apk` directly. |
+| Using the old app | Install `PureBrowser-v0.27.0-migration.apk` over the old app. Open it and follow the prompts to install the bundled 0.99.0 receiver and transfer your data. Once the transfer finishes, upgrade the receiver with `PureBrowser-v1.0.0-release.apk`. |
+| Already using 1.0.0 alongside the old app | Install the 0.27.0 migration APK over the old app and choose **Export backup**. Select the groups, set a backup password and save the file. In the new app, go to **Settings → Backup and restore → Restore browser backup**, select the encrypted file and check which groups will be restored. |
 
-See the [changelog](docs/changelog.md) for the update history.
+**Check your data in the new app before uninstalling the old one.** Keep your backup password safe. Restoring replaces local data for the groups in the backup. The backup excludes website sessions and storage, site and system permissions, and incognito sessions. Only download records transfer, so keep the downloaded files separately. See [backup and migration](docs/features.md#浏览器备份与迁移).
+
+Install future updates over the new app. In **Settings → About and updates**, check manually or disable startup checks. The app checks CNB first, then GitHub if CNB fails or has no newer version. It verifies the file hash, package name, version, signature and device compatibility before installation. For manual downloads, compare the APK hash with `SHA256SUMS` from the same release.
+
+[Changelog](docs/changelog.md) · [Distribution channels](docs/releasing.md#平台职责与切换准备)
 
 ## Build from source
 
-The project uses Kotlin, Jetpack Compose and Rust. Builds support macOS, Linux and Windows;
-on Windows run the scripts from Git Bash.
+The project uses Kotlin, Jetpack Compose and Rust. Builds support macOS, Linux and Windows. On Windows, run the scripts from Git Bash.
 Follow the [development setup guide](docs/building.md#环境与版本来源) to install the JDK, Android SDK/NDK, Rust, Node.js and Python.
 
 ```bash
@@ -87,7 +86,7 @@ On Windows Git Bash, use `PYTHON=python ./build-and-test.sh --quick` if you need
 `--release` requires signing credentials. See the [testing guide](docs/testing.md) for checks, device regressions and script organisation.
 
 See the [architecture guide](docs/architecture.md) for the code structure and follow the [UI design system](docs/design-system.md) when changing the interface.
-Changes involving incognito must follow the [incognito design contract](docs/incognito-policy.md): share explicitly saved outputs and preferences, isolate session data, and preserve ordinary features and accepted downloads.
+Changes involving incognito must follow the [incognito design contract](docs/incognito-policy.md). Keep sessions isolated while sharing explicitly saved data and preferences, and preserve normal features and accepted downloads.
 
 ## Feedback and contributions
 

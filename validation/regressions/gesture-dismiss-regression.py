@@ -6,13 +6,13 @@ the dismissal gesture, because until 0.14 there was not one.
 
 Two things here need a real gesture rather than a synthesised swipe. The first is finger tracking:
 the surface's position is read back *while* the finger is still down, which a sheet that only
-reacts on release would pass with a plain swipe and still be wrong. The second is that the two ways
-a sheet can be dismissed — pulled past a share of its own height, or thrown fast — are separable,
-so each is driven on its own and neither can stand in for the other.
+reacts on release would pass with a plain swipe and still be wrong. The second is to check which
+anchor wins when the finger stops before release. Fast flings are a separate manual check.
 
 Requires the app to be installed and the UI probe pushed (validation/tools/setup-ui-probe.py).
 """
 import argparse
+from contextlib import contextmanager
 import importlib.util
 import json
 import time
@@ -24,10 +24,38 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 
 
+class HeldGesture:
+    """One finger held on the sheet; release it exactly once even when the body raises."""
+
+    def __init__(self, send, x, y):
+        self._send = send
+        self.x, self.y = int(x), int(y)
+        self.released = False
+
+    def move(self, new_y):
+        self.y = int(new_y)
+        self._send('MOVE', self.x, self.y)
+
+    def release(self):
+        if not self.released:
+            self.released = True
+            self._send('UP', self.x, self.y)
+
+
+@contextmanager
+def held_gesture(send, x, y):
+    gesture = HeldGesture(send, x, y)
+    send('DOWN', gesture.x, gesture.y)
+    try:
+        yield gesture
+    finally:
+        gesture.release()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser')
+    parser.add_argument('--package', default='com.purebrowser')
     parser.add_argument('--output', type=Path, required=True)
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a dedicated emulator'
@@ -105,57 +133,57 @@ def main():
         ux.adb('shell', 'input', 'motionevent', kind, str(int(x)), str(int(y)))
 
     def press_and_move(steps, hold):
-        """Press the sheet's header and move down in steps; returns the header tops around it."""
+        """Press the sheet's header, move down in steps and release; returns the header tops around it."""
         point = header_point()
         assert point is not None, 'sheet header not found'
         x, y = point
         before = sheet_bounds()[1]
-        motionevent('DOWN', x, y)
-        time.sleep(0.2)
-        moved = 0
-        for step in steps:
-            moved = step
-            motionevent('MOVE', x, y + moved)
-            time.sleep(0.35)
-        time.sleep(hold)
-        during = sheet_bounds()[1] if sheet_present() else None
-        return before, during, moved, (x, y + moved)
+        with held_gesture(motionevent, x, y) as gesture:
+            time.sleep(0.2)
+            moved = 0
+            for step in steps:
+                moved = step
+                gesture.move(y + moved)
+                time.sleep(0.35)
+            time.sleep(hold)
+            during = sheet_bounds()[1] if sheet_present() else None
+        return before, during, moved
 
     def surface_height():
-        """Height of the sheet's surface, from its content column and the insets above it."""
-        rect = sheet_bounds()
-        screen_height = int(ux.adb('shell', 'wm', 'size').split()[-1].split('x')[1])
-        # The column starts inside the surface: a 16dp top offset plus the sheet's own 12dp padding.
-        return screen_height - rect[1] + int(28 * 2.625)
+        """The content column's parent includes the handle and bottom inset."""
+        root, _ = ux.window_nodes()
+        menu = ux.match(root, 'browser_menu')
+        surface = next(node for node in root.iter('node') if menu in node)
+        _, top, _, bottom = ux.bounds(surface)
+        return bottom - top
 
     # --- the sheet follows a held finger ------------------------------------------------
     open_menu()
-    before, during, moved, end = press_and_move([40, 80, 120, 160], hold=0.6)
+    before, during, moved = press_and_move([40, 80, 120, 160], hold=0.6)
     # Touch slop is taken before the sheet starts moving, so the travel is the drag minus that.
     followed = before is not None and during is not None and (during - before) > moved * 0.5
     check('sheet follows a held finger', followed,
           f'header top {before} -> {during} while {moved}px of drag was held')
-    motionevent('UP', end[0], end[1])
     time.sleep(1.5)
     settled = sheet_present()
     check('short drag settles the sheet back', settled,
           f'sheet still presented after releasing a {moved}px drag' if settled
           else f'a {moved}px drag dismissed the sheet below the threshold')
-    ux.close_menu()
+    if settled:
+        ux.close_menu()
     time.sleep(1.0)
 
-    # --- pulled past a share of its height: dismissed, however slowly it was pulled -------
+    # With zero release velocity, anchoredDraggable picks the nearest anchor. BrowserSheetNavigation
+    # enables only Expanded and Hidden, so the midpoint separates dismissal from rebound.
     open_menu()
     height = surface_height()
-    far = int(height * 0.45)
-    before, during, moved, end = press_and_move([far // 4, far // 2, far * 3 // 4, far], hold=0.0)
-    motionevent('UP', end[0], end[1])
+    far = int(height * 0.60)
+    before, during, moved = press_and_move([far // 4, far // 2, far * 3 // 4, far], hold=0.0)
     time.sleep(1.6)
+    crossed = during is not None and during - before > height / 2
     pulled = not sheet_present()
-    check('a long pull dismisses the sheet', pulled,
-          f'{moved}px of a {height}px surface (>33%) dismissed it, released from top {during}'
-          if pulled else
-          f'{moved}px of a {height}px surface did not dismiss it, released from top {during}')
+    check('a long pull dismisses the sheet', crossed and pulled,
+          f'{moved}px requested on a {height}px surface, top {before} -> {during}, dismissed={pulled}')
     if not pulled:
         ux.close_menu()
         time.sleep(1.0)
@@ -172,22 +200,21 @@ def main():
     # finger's. A fast flick is therefore verified by hand rather than claimed by this stage.
     open_menu()
     height = surface_height()
-    short = int(height * 0.30)
+    short = int(height * 0.45)
     x, y = header_point()
-    motionevent('DOWN', x, y)
-    time.sleep(0.15)
-    motionevent('MOVE', x, y + short)
-    time.sleep(0.6)
-    held = sheet_bounds()[1]
-    motionevent('UP', x, y + short)
+    before = sheet_bounds()[1]
+    with held_gesture(motionevent, x, y) as gesture:
+        time.sleep(0.15)
+        gesture.move(y + short)
+        time.sleep(0.6)
+        held = sheet_bounds()[1]
     time.sleep(1.5)
-    reached = held is not None and (held - 210) > short * 0.5
-    back = sheet_present()
-    check('a drag short of the threshold settles back where it was pulled from', reached and back,
-          f'pulled to {held} (from 210, {short}px asked) and released below the {int(height * 0.33)}px'
-          f' threshold, so it settled back' if reached and back
-          else f'travel accepted={reached} (reached {held}), settled back={back}')
-    if not back:
+    reached = held is not None and short * 0.5 < held - before < height / 2
+    after = sheet_bounds()
+    check('a drag short of the threshold settles back where it was pulled from',
+          reached and after is not None and after[1] == before,
+          f'{short}px requested on a {height}px surface, top {before} -> {held} -> {after and after[1]}')
+    if after is not None:
         ux.close_menu()
 
     result['passed'] = all(item['passed'] for item in result['checks'])

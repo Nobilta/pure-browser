@@ -3,19 +3,15 @@
   if (win.__pureBrowserVideoV2) return win.__pureBrowserVideoV2;
   var doc = win.document, bridge = win.mybrowserMediaProbe;
   var frameId = Date.now().toString(36) + Math.random().toString(36).slice(2);
-  var ids = new WeakMap(), speeds = new WeakMap(), nextId = 0;
+  var mediaStates = new WeakMap(), nextId = 0;
   var selected = null, boost = null, nativeControls = null, disposed = false, suspended = false;
   var scheduled = null, pulse = null, observer = null;
-  // The picture fit and mirror the user chose for the video the takeover owns. The rules live in
-  // the takeover's own stylesheet, so leaving fullscreen drops them; this is only what to write
-  // when that stylesheet is built or rebuilt.
-  var transform = null, resizeHandler = null, resizeRetry = null, resizeRetryCount = 0;
+  var resizeHandler = null, resizeRetry = null, resizeRetryCount = 0;
   // The last error a command hit, reported in every state message so the app can log a refused
   // takeover once instead of leaving the user with a silent fallback to the page's own controls.
   var lastCommandError = '';
   var controlsAttribute = 'data-pure-browser-controls', stageAttribute = 'data-pure-browser-stage';
   var rootAttribute = 'data-pure-browser-fullscreen', rejectedControls = null;
-  var hasOwn = Function.call.bind(Object.prototype.hasOwnProperty);
   var MIN_RATE = 0.5, MAX_RATE = 5;
   var buffering = false, lastPosition = 0, lastPositionAt = 0, seekingSince = 0;
   function finite(value, fallback) { return Number.isFinite(Number(value)) ? Number(value) : fallback; }
@@ -24,27 +20,42 @@
     return Number.isFinite(value) && value >= MIN_RATE && value <= MAX_RATE &&
       Math.abs(value * 10 - Math.round(value * 10)) < 1e-4;
   }
-  function id(video) {
-    if (!ids.has(video)) ids.set(video, 'v' + (++nextId));
-    return ids.get(video);
+  // Preferences belong to the loaded media, not its site or a reusable player element.
+  // A blank currentSrc during loading is not another video; the next loaded source decides.
+  function mediaState(video) {
+    var state = mediaStates.get(video), source = video.currentSrc || '';
+    if (!state) {
+      state = { id: 'v' + (++nextId), source: source, rate: null, defaultApplied: false, transform: null };
+      mediaStates.set(video, state);
+    } else if (source && state.source && source !== state.source) {
+      var hadRate = state.rate !== null;
+      state = { id: 'v' + (++nextId), source: source, rate: null, defaultApplied: false, transform: null };
+      mediaStates.set(video, state);
+      if (boost && boost.video === video) restoreBoost();
+      if (hadRate) { video.defaultPlaybackRate = 1; video.playbackRate = 1; }
+      if (nativeControls && nativeControls.video === video) refreshTransform();
+    } else if (source) state.source = source;
+    return state;
   }
+  function id(video) { return mediaState(video).id; }
   function videos() { return Array.prototype.slice.call(doc.querySelectorAll('video,audio'), 0, 64); }
   // A WebView exposes no byte counter for a media response, so the only stream-scoped source is
   // what the page itself feeds a SourceBuffer. Counting appends is enough to tell how fast this
   // page's stream is arriving; progressive downloads fall back to the native meter.
-  var appendOriginal = null, addSourceBufferOriginal = null, createObjectUrlOriginal = null;
+  var appendOriginal = null, addSourceBufferOriginal = null, removeSourceBufferOriginal = null;
+  var createObjectUrlOriginal = null;
   // A page can run several players at once (ads, preloads). Bytes are therefore counted per
   // SourceBuffer and summed only for the buffers of the MediaSource this video is showing, so a
   // second player's traffic never lands in this video's rate. The registry is small and bounded:
   // pages create a handful of MediaSources, and the oldest entry is dropped past that.
   var sourceBytes = new WeakMap();
-  var sourceMedia = new WeakMap();
   var mediaRegistry = [];
-  function mediaEntry(media) {
+  function mediaEntry(media, createIfMissing) {
     for (var i = 0; i < mediaRegistry.length; i++) {
       if (mediaRegistry[i].media === media) return mediaRegistry[i];
     }
-    var entry = { media: media, url: null, buffers: [] };
+    if (createIfMissing === false) return null;
+    var entry = { media: media, url: null, buffers: [], removedBytes: 0 };
     mediaRegistry.unshift(entry);
     if (mediaRegistry.length > 8) mediaRegistry.pop();
     return entry;
@@ -84,12 +95,32 @@
           var buffer = add.apply(this, arguments);
           try {
             var entry = mediaEntry(this);
-            if (entry) { entry.buffers.push(buffer); sourceMedia.set(buffer, this); }
+            if (entry) entry.buffers.push(buffer);
           } catch (_) {}
           return buffer;
         };
         tracked.__pureBrowser = true;
         mediaPrototype.addSourceBuffer = tracked;
+      }
+      if (mediaPrototype && typeof mediaPrototype.removeSourceBuffer === 'function' &&
+          !mediaPrototype.removeSourceBuffer.__pureBrowser) {
+        removeSourceBufferOriginal = mediaPrototype.removeSourceBuffer;
+        var remove = removeSourceBufferOriginal;
+        var untracked = function(buffer) {
+          // A refused removal leaves the buffer and its accounting attached to this MediaSource.
+          var result = remove.apply(this, arguments);
+          try {
+            var entry = mediaEntry(this, false), index = entry ? entry.buffers.indexOf(buffer) : -1;
+            if (index >= 0) {
+              // Preserve the cumulative count while dropping the registry's strong reference.
+              entry.removedBytes += sourceBytes.get(buffer) || 0;
+              entry.buffers.splice(index, 1);
+            }
+          } catch (_) {}
+          return result;
+        };
+        untracked.__pureBrowser = true;
+        mediaPrototype.removeSourceBuffer = untracked;
       }
       if (win.URL && typeof win.URL.createObjectURL === 'function' &&
           !win.URL.createObjectURL.__pureBrowser) {
@@ -111,6 +142,7 @@
     var pairs = [
       [win.SourceBuffer && win.SourceBuffer.prototype, "appendBuffer", appendOriginal],
       [win.MediaSource && win.MediaSource.prototype, "addSourceBuffer", addSourceBufferOriginal],
+      [win.MediaSource && win.MediaSource.prototype, "removeSourceBuffer", removeSourceBufferOriginal],
       [win.URL, "createObjectURL", createObjectUrlOriginal],
     ];
     for (var i = 0; i < pairs.length; i++) {
@@ -119,7 +151,8 @@
         if (original && target && target[name] && target[name].__pureBrowser) target[name] = original;
       } catch (_) {}
     }
-    appendOriginal = null; addSourceBufferOriginal = null; createObjectUrlOriginal = null;
+    appendOriginal = null; addSourceBufferOriginal = null; removeSourceBufferOriginal = null;
+    createObjectUrlOriginal = null;
   }
   // Bytes this video's own delivery has produced. Zero means the page exposes no counter, and the
   // native meter then falls back to its process-wide sample instead of reporting a guess.
@@ -129,6 +162,7 @@
       if (video) {
         var entry = registryEntryFor(video.currentSrc) || registryEntryFor(video.src);
         if (entry) {
+          total = entry.removedBytes;
           for (var i = 0; i < entry.buffers.length; i++) {
             total += sourceBytes.get(entry.buffers[i]) || 0;
           }
@@ -163,16 +197,11 @@
     }
     seekingSince = 0;
     if (lastPositionAt === 0) { lastPosition = video.currentTime; lastPositionAt = now; return; }
-    if (video.currentTime - lastPosition > 0.2) {
+    // Looping can wrap without a seeked event. The new position starts a fresh stall interval.
+    if (video.currentTime < lastPosition || video.currentTime - lastPosition > 0.2) {
       buffering = false; lastPosition = video.currentTime; lastPositionAt = now; return;
     }
     if (now - lastPositionAt > 1500 && video.readyState < 3) buffering = true;
-  }
-  function visible(video) {
-    try {
-      var rect = video.getBoundingClientRect(), style = win.getComputedStyle(video);
-      return rect.width > 1 && rect.height > 1 && style.display !== 'none' && style.visibility !== 'hidden';
-    } catch (_) { return false; }
   }
   function fullscreenRoot(video) {
     var root = doc.fullscreenElement || doc.webkitFullscreenElement;
@@ -199,27 +228,34 @@
     return !!controlPath(video, root);
   }
   function rank(video) {
-    var score = fullscreen(video) ? 10000 : 0;
+    var score = fullscreen(video) ? 10000 : 0, rect = null, visible = false;
+    try { rect = video.getBoundingClientRect(); } catch (_) {}
+    try {
+      var style = win.getComputedStyle(video);
+      visible = !!rect && rect.width > 1 && rect.height > 1 &&
+        style.display !== 'none' && style.visibility !== 'hidden';
+    } catch (_) {}
     if (!video.paused && !video.ended) score += 1000;
-    if (visible(video)) score += 300;
+    if (visible) score += 300;
     if (video === selected) score += 60;
     if (video.readyState >= 2) score += 100;
     if (video.currentTime > 0) score += 80;
     if (!video.muted) score += 25;
-    try {
-      var rect = video.getBoundingClientRect();
-      score += Math.min(150, Math.max(0, rect.width * rect.height / 10000));
-    } catch (_) {}
-    return score;
+    if (rect) score += Math.min(150, Math.max(0, rect.width * rect.height / 10000));
+    return { video: video, score: score, visible: visible };
   }
-  function pick() {
-    var found = videos();
+  function pick(found) {
     if (nativeControls && found.indexOf(nativeControls.video) >= 0 &&
         fullscreenRoot(nativeControls.video) === nativeControls.root) {
-      return nativeControls.video;
+      return rank(nativeControls.video);
     }
-    found.sort(function(a, b) { return rank(b) - rank(a); });
-    return found[0] || null;
+    var best = null;
+    for (var i = 0; i < found.length; i++) {
+      var candidate = rank(found[i]);
+      // Strict comparison retains document order when candidates have the same score.
+      if (!best || candidate.score > best.score) best = candidate;
+    }
+    return best;
   }
   function addUrl(list, value) {
     if (!value) return;
@@ -230,14 +266,36 @@
       return url;
     } catch (_) {}
   }
+  function mediaTitle(video, media) {
+    if (!video) return '';
+    function clean(value) { return String(value || '').replace(/\s+/g, ' ').trim().slice(0, 1024); }
+    // Only names explicitly attached to this element. Nearby headings and page metadata can
+    // describe another player, an advertisement, or the page rather than the selected video.
+    var title = clean(video.getAttribute('title'));
+    if (title) return title;
+    var labels = clean(video.getAttribute('aria-labelledby')).split(' ').filter(Boolean);
+    title = clean(labels.map(function(id) {
+      var label = doc.getElementById(id);
+      return label ? label.textContent : '';
+    }).join(' '));
+    if (title) return title;
+    // MediaSession is document-wide and has no element identity. Use it only when there is
+    // exactly one media element, so another player's metadata cannot name the selected video.
+    var session = win.navigator && win.navigator.mediaSession;
+    return media.length === 1 && media[0] === video && session && session.metadata
+      ? clean(session.metadata.title) : '';
+  }
   function snapshot() {
     if (nativeControls && !controlsIntact(nativeControls)) {
       rejectedControls = { video: nativeControls.video, root: nativeControls.root };
       restoreBoost(); restoreControls();
     }
-    var video = pick(), urls = [], sourceUrl = null, rangeStart = 0, rangeEnd = 0;
+    var media = videos(), candidate = pick(media), video = candidate && candidate.video;
+    var urls = [], sourceUrl = null, rangeStart = 0, rangeEnd = 0;
+    var preferences = video ? mediaState(video) : null;
     updateBuffering(video);
     if (video) {
+      if (video !== selected) candidate.score += 60;
       selected = video;
       sourceUrl = addUrl(urls, video.currentSrc) || null;
       if (!sourceUrl) addUrl(urls, video.src);
@@ -258,16 +316,19 @@
     } catch (_) {}
     return {
       type: 'state', frameId: frameId, frameUrl: win.location.href,
-      videoId: video ? id(video) : null, hasMedia: !!video,
+      mainFrame: win === win.top, pageTitle: String(doc.title || '').slice(0, 4096),
+      videoId: video ? id(video) : null, hasMedia: !!video, mediaTitle: mediaTitle(video, media),
       // An element can remain in the DOM after its player is closed or unloaded.
       // Keep it controllable in-page, but stop advertising a resumable system session.
       playbackAvailable: !!video && video.readyState >= 1 && !video.error && !video.ended &&
-        (!video.paused || String(video.tagName).toLowerCase() === 'audio' || visible(video)),
+        (!video.paused || String(video.tagName).toLowerCase() === 'audio' || candidate.visible),
       hasVideo: !!video && String(video.tagName).toLowerCase() === 'video', muted: !!video && video.muted,
       playing: !!video && !video.paused && !video.ended,
-      fullscreen: !!video && fullscreen(video), score: video ? rank(video) : 0,
+      fullscreen: !!video && fullscreen(video), score: candidate ? candidate.score : 0,
       nativeControlsAvailable: canUseNativeControls(video),
       urls: urls, sourceUrl: sourceUrl, playbackRate: video ? finite(video.playbackRate, 1) : null,
+      videoMirror: !!(preferences && preferences.transform && preferences.transform.mirror),
+      videoFit: preferences && preferences.transform ? preferences.transform.fit : 'NATURAL',
       position: video ? Math.max(0, finite(video.currentTime, 0)) : 0,
       duration: video ? Math.max(0, finite(video.duration, 0)) : 0,
       seekStart: Math.max(0, finite(rangeStart, 0)), seekEnd: Math.max(0, finite(rangeEnd, 0)),
@@ -521,9 +582,8 @@
         if (computed !== 'none' && computed !== '') {
           saved.mirrorVideo = element;
           saved.mirrorProperty = declaration.property;
-          // A value of our own is not this element's original, so it is not what to restore later.
-          saved.mirrorValue = previousValue === declaration.value ? '' : previousValue;
-          saved.mirrorPriority = saved.mirrorValue ? previousPriority : '';
+          saved.mirrorValue = previousValue;
+          saved.mirrorPriority = previousPriority;
           return true;
         }
         setInlineDeclaration(element, declaration.property, previousValue, previousPriority);
@@ -534,6 +594,7 @@
 
   function refreshTransform() {
     var saved = nativeControls;
+    var transform = saved ? mediaState(saved.video).transform : null;
     if (saved && saved.baseStyle) {
       saved.style.textContent = saved.baseStyle +
         transformRules(saved.selector, saved.root, transform);
@@ -665,9 +726,23 @@
       } else if (message.type === 'setPlaybackRate') {
         var rate = Number(message.rate);
         if (validRate(rate)) {
-          restoreBoost(); speeds.set(video, rate);
+          var prefs = mediaState(video);
+          restoreBoost(); prefs.rate = rate; prefs.defaultApplied = true;
           video.defaultPlaybackRate = rate; video.playbackRate = rate;
           ok = Math.abs(video.playbackRate - rate) < 0.001;
+        }
+      } else if (message.type === 'applyDefaultPlaybackRate') {
+        // Default speed initializes a video once and never overwrites a rate the user chose
+        // for this media. Source changes create a fresh mediaState above.
+        var state = mediaState(video), defaultRate = Number(message.rate);
+        if (validRate(defaultRate)) {
+          if (state.rate !== null || state.defaultApplied || (boost && boost.video === video)) {
+            ok = true;
+          } else {
+            video.defaultPlaybackRate = defaultRate; video.playbackRate = defaultRate;
+            ok = Math.abs(video.playbackRate - defaultRate) < 0.001;
+            if (ok) state.defaultApplied = true;
+          }
         }
       } else if (message.type === 'beginBoost') {
         var boostRate = Number(message.rate);
@@ -700,9 +775,9 @@
       } else if (message.type === 'nativeControls') {
         if (canUseNativeControls(video)) ok = hideControls(video);
       } else if (message.type === 'setVideoTransform') {
-        // The choice is kept beyond the takeover that is showing it: the next takeover on this
-        // page writes the same preset, which is what makes it survive a fullscreen round trip.
-        transform = { mirror: message.mirror === true,
+        // Retain this media's choice across fullscreen round trips, without applying it to
+        // another element or the next source loaded by this player.
+        mediaState(video).transform = { mirror: message.mirror === true,
           fit: validFit(message.fit) ? message.fit : 'NATURAL' };
         // refreshTransform both writes the ratio rules and applies or clears the mirror, and it
         // answers for the mirror: what the cascade accepted, read back from the element.
@@ -724,10 +799,11 @@
     var video = event.target;
     if (suspended && event.type === 'play' && video && typeof video.pause === 'function') video.pause();
     if (video && String(video.tagName).toLowerCase() === 'video') {
+      var preferences = mediaState(video);
       if (boost && boost.video === video &&
           (event.type === 'emptied' || event.type === 'ended' || event.type === 'pause' || boost.source !== video.currentSrc)) restoreBoost();
-      if ((!boost || boost.video !== video) && speeds.has(video)) {
-        var rate = speeds.get(video);
+      if ((!boost || boost.video !== video) && preferences.rate !== null) {
+        var rate = preferences.rate;
         if (Math.abs(video.playbackRate - rate) > 0.001) video.playbackRate = rate;
       }
       if (video === selected) {
@@ -755,8 +831,26 @@
   doc.addEventListener('visibilitychange', visibilityChanged);
   win.addEventListener('pagehide', pageHide);
   try {
-    observer = new win.MutationObserver(schedule);
-    observer.observe(doc.documentElement || doc, { childList: true, subtree: true });
+    observer = new win.MutationObserver(function(records) {
+      function mediaNode(node) { return !!node && /^(video|audio|source)$/i.test(node.nodeName || node.tagName); }
+      function containsMedia(nodes) {
+        for (var i = 0; i < nodes.length; i++) {
+          var node = nodes[i];
+          if (mediaNode(node) || (node.querySelector && node.querySelector('video,audio,source'))) return true;
+        }
+        return false;
+      }
+      for (var i = 0; i < records.length; i++) {
+        var record = records[i];
+        if (mediaNode(record.target) || (record.type === 'childList' &&
+            (containsMedia(record.addedNodes) || containsMedia(record.removedNodes)))) {
+          schedule(); return;
+        }
+      }
+    });
+    observer.observe(doc.documentElement || doc, {
+      childList: true, subtree: true, attributes: true, attributeFilter: ['src']
+    });
   } catch (_) {}
   if (bridge) bridge.onmessage = function(event) {
     var message;
@@ -765,20 +859,20 @@
   };
   function pauseAll() {
     restoreBoost();
-    videos().forEach(function(video) { try { video.pause(); } catch (_) {} });
+    // Explicit pause/parking must cover the whole document, beyond the recurring probe's budget.
+    Array.prototype.forEach.call(doc.querySelectorAll('video,audio'), function(media) {
+      try { media.pause(); } catch (_) {}
+    });
   }
   function suspend(value) {
     suspended = !!value;
-    if (suspended) {
-      restoreBoost();
-      Array.prototype.slice.call(doc.querySelectorAll('video,audio'), 0, 128).forEach(function(media) { media.pause(); });
-    }
+    if (suspended) pauseAll();
   }
   var api = {
     snapshot: snapshot, post: post, command: command, suspend: suspend, pauseAll: pauseAll,
     dispose: function() {
       restoreBoost(); restoreControls(); unwatchDelivery(); disposed = true;
-      transform = null;
+      mediaStates = new WeakMap();
       refreshTransform();
       win.clearTimeout(scheduled); win.clearTimeout(pulse); win.clearTimeout(resizeRetry);
       resizeRetry = null; resizeRetryCount = 0;

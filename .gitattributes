@@ -1,6 +1,7 @@
 * text=auto
 
 *.bat text eol=crlf
+gradlew text eol=lf
 *.sh text eol=lf
 *.kt text eol=lf
 *.kts text eol=lf
@@ -18,6 +19,6 @@
 *.png binary
 
 # Preserve upstream rule comments verbatim; their published hashes include trailing spaces.
-app/src/main/assets/filters/easylist.txt whitespace=-blank-at-eol
-app/src/main/assets/filters/easylist-china.txt whitespace=-blank-at-eol
-app/src/main/assets/filters/easyprivacy.txt whitespace=-blank-at-eol
+validation/fixtures/filter-lists/easylist.txt whitespace=-blank-at-eol
+validation/fixtures/filter-lists/easylist-china.txt whitespace=-blank-at-eol
+validation/fixtures/filter-lists/easyprivacy.txt whitespace=-blank-at-eol

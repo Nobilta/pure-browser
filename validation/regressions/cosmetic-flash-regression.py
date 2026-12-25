@@ -11,6 +11,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -40,7 +41,19 @@ def run(args):
         assert time.monotonic() < deadline, 'Emulator did not finish booting'
         time.sleep(.5)
     assert ux.adb('shell', 'getprop', 'ro.kernel.qemu') == '1'
-    ux.adb('root'); ux.adb('wait-for-device'); ux.adb('reverse', f'tcp:{PORT}', f'tcp:{PORT}')
+    was_root = ux.adb('shell', 'id', '-u').strip() == '0'
+    server = None
+    server_thread = None
+    reverse_added = False
+    saved = {}
+    output = ROOT / 'results'; output.mkdir(exist_ok=True)
+    result = {'serial': args.serial, 'package': args.package, 'baseline': args.expect_flash,
+              'cases': [], 'error': None,
+              'androidApi': ux.adb('shell', 'getprop', 'ro.build.version.sdk')}
+    directory = '/data/user/0/' + args.package
+    snapshot_name = 'c05ce71c00000001-' + hashlib.sha256(RULES.encode()).hexdigest() + '.txt'
+    fixture_path = directory + '/files/filter_subscriptions/' + snapshot_name
+    fixture_snapshot = None
     reports = {}; blocked_requests = []
 
     class Handler(BaseHTTPRequestHandler):
@@ -73,26 +86,8 @@ def run(args):
             reports[report['run']] = report
             self.send_response(204); self.end_headers()
 
-    server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    output = ROOT / 'results'; output.mkdir(exist_ok=True)
-    result = {'serial': args.serial, 'package': args.package, 'baseline': args.expect_flash,
-              'cases': [], 'error': None,
-              'androidApi': ux.adb('shell', 'getprop', 'ro.build.version.sdk')}
-    apk = ux.adb('shell', 'pm', 'path', args.package).partition(':')[2].strip()
-    result['apkSha256'] = ux.adb('shell', 'sha256sum', apk).split()[0]
-    result['webView'] = ux.adb('shell', 'dumpsys', 'webviewupdate')
-    directory = '/data/user/0/' + args.package
-    saved = {}
-    snapshot_name = 'c05ce71c00000001-' + hashlib.sha256(RULES.encode()).hexdigest() + '.txt'
-
     def read_remote(path):
-        # exec-out can return exit code 0 with "cat: ... not found" on stdout.
-        # adb pull reliably distinguishes an absent file from actual XML bytes.
-        with tempfile.TemporaryDirectory() as temp:
-            local = Path(temp) / 'data'
-            attempt = subprocess.run(ux.ADB + ['pull', path, str(local)], capture_output=True)
-            return local.read_bytes() if attempt.returncode == 0 else None
+        return ux.snapshot_device_file(path, accessible_root=directory)
 
     def write_remote(path, data):
         with tempfile.TemporaryDirectory() as temp:
@@ -106,7 +101,7 @@ def run(args):
         if path not in saved:
             saved[path] = read_remote(path)
         original = saved[path]
-        root = ET.fromstring(original) if original else ET.Element('map')
+        root = ET.fromstring(original.data) if original.exists else ET.Element('map')
         for key, value in updates.items():
             for child in list(root):
                 if child.get('name') == key: root.remove(child)
@@ -119,7 +114,8 @@ def run(args):
         path = directory + '/shared_prefs/filter_settings.xml'
         if path not in saved:
             saved[path] = read_remote(path)
-        original = ET.fromstring(saved[path]) if saved[path] else ET.Element('map')
+        snapshot = saved[path]
+        original = ET.fromstring(snapshot.data) if snapshot.exists else ET.Element('map')
         manifest = next((x.text for x in original if x.get('name') == 'subscriptions_manifest'), '[]')
         records = json.loads(manifest)
         records = [r for r in records if r.get('id') != 'c05ce71c00000001']
@@ -152,10 +148,20 @@ def run(args):
         print('PASS:', label, 'frames:', report['samples'], 'visible ad frames:', report['genericVisible'], flush=True)
 
     try:
+        if not was_root:
+            ux.adb('root'); ux.adb('wait-for-device')
+        reverse_added = ux.acquire_reverse(PORT)
+        fixture_snapshot = ux.snapshot_device_file(fixture_path, accessible_root=directory)
+        server = ThreadingHTTPServer(('127.0.0.1', PORT), Handler)
+        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+        server_thread.start()
+        apk = ux.adb('shell', 'pm', 'path', args.package).partition(':')[2].strip()
+        result['apkSha256'] = ux.adb('shell', 'sha256sum', apk).split()[0]
+        result['webView'] = ux.adb('shell', 'dumpsys', 'webviewupdate')
         ux.launch(); ux.adb('shell', 'am', 'force-stop', args.package)
         ux.adb('shell', 'mkdir', '-p', directory+'/files/filter_subscriptions', directory+'/shared_prefs')
         preferences('browser_preferences', {'incognito_enabled':False, 'auto_check_updates':False})
-        write_remote(directory+'/files/filter_subscriptions/'+snapshot_name, RULES.encode())
+        write_remote(fixture_path, RULES.encode())
         configure(); case('cold first paint, dynamic insertion and head replacement')
         if not args.expect_flash:
             case('strict CSP still permits browser cosmetic filtering', '/strict-csp')
@@ -165,11 +171,12 @@ def run(args):
             case('document exception also permits network', '/document', False, False, False)
             case('popup first paint', '/opener', popup=True)
             ux.menu_item(ux._translations[0]['site_settings'])
-            ux.tap('Temporarily disable filtering for this site')
-            ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(.5)
-            case('temporary site exception', generic_hidden=False, scoped_hidden=False, network_blocked=False)
-            ux.menu_item(ux._translations[0]['site_settings']); ux.tap('Resume filtering for this site')
-            ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(.5)
+            ux.tap(ux._translations[0]['site_filtering'])
+            ux.tap(ux._translations[0]['site_save_reload']); time.sleep(.5)
+            case('saved site exception', generic_hidden=False, scoped_hidden=False, network_blocked=False)
+            ux.menu_item(ux._translations[0]['site_settings'])
+            ux.tap(ux._translations[0]['site_filtering'])
+            ux.tap(ux._translations[0]['site_save_reload']); time.sleep(.5)
             case('resuming site filtering')
             ux.menu_item(ux._translations[0]["menu_incognito_short"])
             case('private profile first paint')
@@ -179,20 +186,46 @@ def run(args):
     except Exception as error:
         result['error'] = repr(error); raise
     finally:
-        ux.adb('shell', 'am', 'force-stop', args.package)
-        for path, data in saved.items():
-            if data is None: ux.adb('shell', 'rm', '-f', path)
-            else: write_remote(path, data)
-        ux.adb('shell', 'rm', '-f', directory+'/files/filter_subscriptions/'+snapshot_name)
-        server.shutdown(); server.server_close()
-        ux.adb('reverse', '--remove', f'tcp:{PORT}')
+        primary = sys.exc_info()[0] is not None
+        steps = []
+        steps.append(('stop', lambda: ux.adb('shell', 'am', 'force-stop', args.package)))
+        for path, snapshot in saved.items():
+            steps.append(('preferences:' + path, lambda path=path, snapshot=snapshot:
+                ux.restore_device_file(snapshot, lambda data: write_remote(path, data),
+                    lambda: ux.adb('shell', 'rm', '-f', path))))
+        if fixture_snapshot is not None:
+            steps.append(('fixture', lambda: ux.restore_device_file(
+                fixture_snapshot, lambda data: write_remote(fixture_path, data),
+                lambda: ux.adb('shell', 'rm', '-f', fixture_path))))
+        if server is not None:
+            steps.extend([('fixture-server', server.shutdown), ('fixture-server-close', server.server_close)])
+            if server_thread is not None:
+                steps.append(('fixture-thread', lambda: server_thread.join(timeout=2)))
+        if reverse_added:
+            steps.append(('reverse', lambda: ux.adb('reverse', '--remove', f'tcp:{PORT}')))
+        if not was_root:
+            def restore_adbd():
+                subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=30)
+                subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=30)
+            steps.append(('adbd', restore_adbd))
+        cleanup_errors = ux.run_cleanup(steps)
+        result['cleanupErrors'] = cleanup_errors
+        if cleanup_errors:
+            result['passed'] = False
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
         name = 'cosmetic-flash-' + ('baseline-' if args.expect_flash else '') + args.serial + '.json'
-        (output/name).write_text(json.dumps(result, ensure_ascii=False, indent=2))
+        try:
+            (output/name).write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding='utf-8')
+        except Exception:
+            if not primary:
+                raise
+        if cleanup_errors and not primary:
+            raise AssertionError('Cosmetic-flash cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser')
+    parser.add_argument('--package', default='com.purebrowser')
     parser.add_argument('--expect-flash', action='store_true')
     run(parser.parse_args())

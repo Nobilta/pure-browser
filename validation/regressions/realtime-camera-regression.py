@@ -17,7 +17,7 @@ spec.loader.exec_module(ux)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--serial', required=True)
-    parser.add_argument('--package', default='com.mybrowser.debug')
+    parser.add_argument('--package', default='com.purebrowser.debug')
     parser.add_argument('--output', type=Path, default=ROOT / 'results/realtime-camera')
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a local emulator with front and rear cameras'

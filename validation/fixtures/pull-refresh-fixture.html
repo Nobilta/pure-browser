@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Pull refresh lab</title>
+<style>
+  html, body { margin: 0; }
+  body { font: 18px/1.5 sans-serif; color: #202124; background: #fff; padding: 16px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  #status { font-weight: 700; margin: 0 0 12px; }
+  #inner { height: 260px; overflow-y: auto; border: 1px solid #789; padding: 8px; }
+  #inner div { height: 52px; line-height: 52px; }
+  #frame { display: block; width: 100%; height: 260px; border: 1px solid #789; }
+  #frame[hidden] { display: none; }
+  #rail { display: flex; overflow-x: auto; gap: 12px; margin-top: 12px; }
+  #rail span { flex: none; width: 320px; height: 60px; line-height: 60px; border: 1px solid #789; }
+  .tall { height: 4200px; background: repeating-linear-gradient(#fff 0 80px, #f3f6f9 80px 160px); }
+  .tall p { margin: 0; padding: 16px; }
+</style>
+<body>
+<h1>Pull refresh lab</h1>
+<p id="status">loads 0</p>
+<div id="inner" hidden></div>
+<iframe id="frame" hidden title="Frame list"></iframe>
+<div id="rail" hidden></div>
+<main class="tall"><p>Pull from the top of this page.</p></main>
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const name = (params.get('case') || 'default').slice(0, 80);
+  // localStorage survives the reload this page is counting; each run uses its own case.
+  const key = 'pure-pull-refresh:' + name;
+  const loads = Number(localStorage.getItem(key) || 0) + 1;
+  localStorage.setItem(key, String(loads));
+  document.getElementById('status').textContent = 'loads ' + loads;
+  document.title = 'Pull refresh lab ' + loads;
+  const inner = document.getElementById('inner');
+  if (params.get('list') === '1') {
+    inner.hidden = false;
+    for (let i = 1; i <= 40; i++) {
+      const row = document.createElement('div');
+      row.textContent = 'List row ' + i;
+      inner.append(row);
+    }
+  }
+  const rail = document.getElementById('rail');
+  if (params.get('rail') === '1') {
+    rail.hidden = false;
+    for (let i = 1; i <= 8; i++) {
+      const tile = document.createElement('span');
+      tile.textContent = 'Rail ' + i;
+      rail.append(tile);
+    }
+  }
+  const frame = document.getElementById('frame');
+  let frameTimer;
+  if (params.get('frame') === '1') {
+    frame.hidden = false;
+    const rows = Array.from({length: 40}, (_, i) => '<div style="height:52px;line-height:52px">Frame row ' + (i + 1) + '</div>').join('');
+    frame.srcdoc = '<!doctype html><meta charset="utf-8"><style>html,body{height:100%;margin:0}#box{height:100%;overflow-y:auto}</style><div id="box">' + rows + '</div>';
+    frame.addEventListener('load', () => {
+      const box = frame.contentDocument && frame.contentDocument.getElementById('box');
+      if (!box) return;
+      box.scrollTop = 600;
+      box.addEventListener('scroll', () => {
+        clearTimeout(frameTimer);
+        frameTimer = setTimeout(() => report('frame-scroll'), 120);
+      });
+      report('frame-ready');
+    });
+  }
+  const report = event => fetch('/__state?case=' + encodeURIComponent(name), {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({
+      event, loads, url: location.href,
+      innerTop: inner.hidden ? null : inner.scrollTop,
+      frameTop: (() => {
+        try { return frame.hidden ? null : frame.contentDocument.getElementById('box').scrollTop; }
+        catch (error) { return null; }
+      })(),
+      railLeft: rail.hidden ? null : rail.scrollLeft,
+      scrollY: window.scrollY,
+      historyLength: history.length,
+      selection: window.getSelection ? String(window.getSelection()).slice(0, 80) : '',
+      at: Date.now(),
+    }),
+  }).catch(() => {});
+  report('load');
+  if (!inner.hidden) {
+    inner.scrollTop = 600;
+    report('inner-ready');
+  }
+  let innerTimer;
+  inner.addEventListener('scroll', () => {
+    clearTimeout(innerTimer);
+    innerTimer = setTimeout(() => report('inner-scroll'), 120);
+  });
+  let pageTimer;
+  addEventListener('scroll', () => {
+    clearTimeout(pageTimer);
+    pageTimer = setTimeout(() => report('page-scroll'), 120);
+  }, {passive: true});
+  let railTimer;
+  rail.addEventListener('scroll', () => {
+    clearTimeout(railTimer);
+    railTimer = setTimeout(() => report('rail-scroll'), 120);
+  });
+  document.addEventListener('selectionchange', () => report('selection'));
+})();
+</script>
+</body>
+</html>

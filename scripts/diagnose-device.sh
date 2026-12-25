@@ -3,7 +3,7 @@
 set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PACKAGE="${PACKAGE:-com.mybrowser}"
+PACKAGE="${PACKAGE:-com.purebrowser}"
 if [[ "${1:-}" == "--help" ]]; then
     echo "Usage: [ANDROID_SERIAL=<device>] [PACKAGE=<package>] bash scripts/diagnose-device.sh"
     exit 0
@@ -33,10 +33,11 @@ mkdir -p "$PROJECT_DIR/validation/results"
 adb logcat -d > "$log_file"
 search_log() {
     # ripgrep is convenient but not installed everywhere, and not by default on Windows.
+    # Always force text mode (-a) so NUL bytes in logcat never silence matches as binary.
     if command -v rg >/dev/null 2>&1; then
-        rg -n "$1" "$log_file"
+        rg -a -n "$1" "$log_file"
     else
-        grep -nE "$1" "$log_file"
+        grep -a -nE "$1" "$log_file"
     fi
 }
 

@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 
 BASELINE = "26.0.2"
-SOURCE = Path(__file__).resolve().parents[1] / "url_utils/src/source.rs"
+SOURCE = Path(__file__).resolve().parents[1] / "url_utils/src/source/character.rs"
 JAVA_SOURCE = """
 class CharacterTables {
     public static void main(String[] args) {

@@ -1,3 +1,4 @@
+const { readAsset } = require('./assets.cjs');
 'use strict';
 const test = require('node:test');
 const assert = require('node:assert');
@@ -18,7 +19,7 @@ test('DOM pagination survives eviction of the parent and child ids', () => {
   }
   const ns = '__pureDomTest';
   window.__bridge = { postMessage: () => {} };
-  const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/devtools-capture.js'), 'utf8')
+  const source = readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge')
     .replace('__TOKEN__', 'token')
     .replace('__NAMESPACE__', ns);
@@ -76,7 +77,7 @@ test('an old node id is rejected after the node is replaced with a same-tag node
   const { window } = dom;
   window.__bridge = { postMessage: () => {} };
   const ns = '__pureDomIdentity';
-  const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/devtools-capture.js'), 'utf8')
+  const source = readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge')
     .replace('__TOKEN__', 'token')
     .replace('__NAMESPACE__', ns);
@@ -118,7 +119,7 @@ test('deep DOM nodes get short unique ids instead of truncated paths', () => {
   }
   window.__bridge = { postMessage: () => {} };
   const ns = '__pureDomDeep';
-  const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/devtools-capture.js'), 'utf8')
+  const source = readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'token').replace('__NAMESPACE__', ns);
   window.eval(source);
   const api = window[ns];
@@ -143,7 +144,7 @@ test('source snapshots have a new id after reset so an export can reject a mixed
   const { window } = dom;
   window.__bridge = { postMessage: () => {} };
   const ns = '__pureSourceTest';
-  const source = fs.readFileSync(path.join(__dirname, '../..', 'app/src/main/assets/devtools-capture.js'), 'utf8')
+  const source = readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'token').replace('__NAMESPACE__', ns);
   window.eval(source);
   const api = window[ns];
@@ -162,7 +163,7 @@ function whitespaceFixture(html, check) {
   const dom = new JSDOM(html, {url: 'http://127.0.0.1:8875/dom', runScripts: 'outside-only'});
   const { window } = dom;
   window.__bridge = {postMessage() {}};
-  window.eval(fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/devtools-capture.js'), 'utf8')
+  window.eval(readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'token').replace('__NAMESPACE__', '__whitespace'));
   const api = window.__whitespace;
   function children(selector, offset = 0) {
@@ -231,7 +232,7 @@ test('inspection and edits preserve actual node identity, full values, children 
   const { window } = dom;
   window.__bridge = { postMessage() {} };
   window.CSS = { supports: (name, value) => name === 'color' && value.trim() === 'red' };
-  window.eval(fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/devtools-capture.js'), 'utf8')
+  window.eval(readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'test').replace('__NAMESPACE__', '__dom'));
   const api = window.__dom;
   const selected = window.document.querySelectorAll('.same')[1];
@@ -284,7 +285,7 @@ test('XML element details retain attributes and layout without offering unsuppor
     getPropertyValue: name => name === 'display' ? 'block' : '',
   });
   window.__bridge = { postMessage() {} };
-  window.eval(fs.readFileSync(path.join(__dirname, '../../app/src/main/assets/devtools-capture.js'), 'utf8')
+  window.eval(readAsset('devtools-capture.js')
     .replace('__BRIDGE__', '__bridge').replace('__TOKEN__', 'test').replace('__NAMESPACE__', '__dom'));
   const api = window.__dom;
   const root = JSON.parse(api.domRoot()).root;
@@ -300,4 +301,90 @@ test('XML element details retain attributes and layout without offering unsuppor
   assert.equal(JSON.parse(api.domEdit(root.id, 'style', 'color', null)).invalid, true);
   assert.equal(window.document.documentElement.hasAttribute('style'), false);
   dom.window.close();
+});
+
+test('oversized DOM details report a limit without returning truncated editable values', () => {
+  const dom = new JSDOM('<!doctype html><html><body><div></div></body></html>', { url: 'https://details.test/', runScripts: 'outside-only' });
+  const { window } = dom;
+  window.__bridge = { postMessage() {} };
+  window.eval(readAsset('devtools-capture.js').replace('__BRIDGE__', '__bridge')
+    .replace('__TOKEN__', 'detail-budget').replace('__NAMESPACE__', '__details'));
+  const api = window.__details;
+  const root = JSON.parse(api.domRoot()).root;
+  const body = JSON.parse(api.domChildren(root.id, 0, 100)).nodes.find(n => n.name === 'body');
+  const node = JSON.parse(api.domChildren(body.id, 0, 100)).nodes[0];
+  const element = window.document.querySelector('div');
+  element.setAttribute('data-large', '\\'.repeat(150000)); // Escaped JSON exceeds the transport budget.
+  assert.deepStrictEqual(JSON.parse(api.domDetails(node.id)), { error: 'detail_limit' });
+  element.setAttribute('data-large', 'a'.repeat(8000));
+  const result = JSON.parse(api.domDetails(node.id));
+  assert.strictEqual(result.attributes.find(a => a.name === 'data-large').value.length, 8000);
+  dom.window.close();
+});
+
+test('path record eviction rejects stale ids and re-registers rediscovered live nodes', () => {
+  const dom = new JSDOM('<!doctype html><html><body><section></section></body></html>', {
+    url: 'https://record-budget.test/', runScripts: 'outside-only',
+  });
+  const { window } = dom;
+  window.__bridge = { postMessage() {} };
+  window.eval(readAsset('devtools-capture.js').replace('__BRIDGE__', '__bridge')
+    .replace('__TOKEN__', 'record-budget').replace('__NAMESPACE__', '__records'));
+  const api = window.__records;
+  const section = window.document.querySelector('section');
+  for (let i = 0; i < 40100; i++) section.appendChild(window.document.createElement('span'));
+  const root = JSON.parse(api.domRoot()).root;
+  const body = JSON.parse(api.domChildren(root.id, 0, 100)).nodes.find(n => n.name === 'body');
+  const parent = JSON.parse(api.domChildren(body.id, 0, 100)).nodes[0];
+  const first = JSON.parse(api.domChildren(parent.id, 0, 100)).nodes[0];
+  for (let start = 100; start < 40100; start += 100) {
+    assert.strictEqual(JSON.parse(api.domChildren(parent.id, start, 100)).nodes.length, 100);
+  }
+  assert.strictEqual(JSON.parse(api.domHtml(first.id)).invalid, true);
+  const found = JSON.parse(api.domChildren(parent.id, 0, 100)).nodes[0];
+  assert.strictEqual(found.id, first.id);
+  assert.ok(!JSON.parse(api.domHtml(first.id)).invalid);
+  dom.window.close();
+});
+
+test('adopted nodes are rejected by cached and path fallback resolution', () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="adopted">old</div></body></html>', {
+    url: 'https://origin.test/', runScripts: 'outside-only',
+  });
+  const other = new JSDOM('<!doctype html><html><body></body></html>', {
+    url: 'https://other.test/', runScripts: 'outside-only',
+  });
+  try {
+    dom.window.__bridge = { postMessage() {} };
+    dom.window.eval(readAsset('devtools-capture.js').replace('__BRIDGE__', '__bridge')
+      .replace('__TOKEN__', 'adopted').replace('__NAMESPACE__', '__adopted'));
+    const api = dom.window.__adopted;
+    const root = JSON.parse(api.domRoot()).root;
+    const body = JSON.parse(api.domChildren(root.id, 0, 100)).nodes.find(n => n.name === 'body');
+    const row = JSON.parse(api.domChildren(body.id, 0, 100)).nodes.find(n => n.name === 'div');
+    const original = dom.window.document.getElementById('adopted');
+    const originalParent = original.parentNode;
+    const adopted = other.window.document.adoptNode(original);
+    other.window.document.body.appendChild(adopted);
+    assert.strictEqual(adopted, original);
+    assert.strictEqual(adopted.isConnected, true);
+    assert.strictEqual(adopted.ownerDocument, other.window.document);
+    assert.strictEqual(JSON.parse(api.domHtml(row.id)).invalid, true,
+      'the cached connected node must belong to the captured document');
+
+    // Force path resolution to encounter that same connected, adopted node. This isolates
+    // the fallback guard after the cache miss above instead of relying on isConnected alone.
+    const ownChildren = Object.getOwnPropertyDescriptor(originalParent, 'childNodes');
+    Object.defineProperty(originalParent, 'childNodes', { configurable: true, value: [adopted] });
+    try {
+      assert.strictEqual(JSON.parse(api.domHtml(row.id)).invalid, true,
+        'the path fallback must also reject a node adopted by another document');
+    } finally {
+      if (ownChildren) Object.defineProperty(originalParent, 'childNodes', ownChildren);
+      else delete originalParent.childNodes;
+    }
+  } finally {
+    other.window.close();
+    dom.window.close();
+  }
 });

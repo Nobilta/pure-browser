@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Blob Download Child Frame</title>
+<body style="margin:0;font:18px system-ui">
+<button id="child-go" style="display:block;padding:24px;font:inherit;width:100%">Child iframe saves own Blob</button>
+<div id="child-pct" style="padding:12px">child-idle</div>
+<script>
+var params = new URLSearchParams(location.search);
+var key = params.get('case') || String(Date.now());
+var SIZE = 6 * 1024 * 1024;
+
+window.buildChildBlob = function () {
+  var bytes = new Uint8Array(SIZE);
+  for (var i = 0; i < SIZE; i++) bytes[i] = i & 255;
+  return new Blob([bytes], { type: 'application/octet-stream' });
+};
+
+document.getElementById('child-go').addEventListener('click', function () {
+  var status = document.getElementById('child-pct');
+  var blob = window.buildChildBlob();
+  status.textContent = 'child-ready ' + blob.size;
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = key + '-child.bin';
+  document.body.appendChild(a);
+  a.click();
+});
+// Expose readiness only after both buildChildBlob and the self-download listener exist.
+document.getElementById('child-pct').textContent = 'child-frame-ready';
+</script>
+</body></html>

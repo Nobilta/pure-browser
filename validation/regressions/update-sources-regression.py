@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import subprocess
+import sys
 import time
 import xml.etree.ElementTree as ET
 
@@ -21,24 +22,19 @@ def main():
     args = parser.parse_args()
     assert args.serial.startswith('emulator-'), 'Use a dedicated local emulator'
     ux.ADB = ['adb', '-s', args.serial]
-    ux.PACKAGE = 'com.mybrowser'
+    ux.PACKAGE = 'com.purebrowser'
     args.output.mkdir(parents=True, exist_ok=True)
-    ux.adb('root')
-    ux.adb('wait-for-device')
-    assert ux.adb('shell', 'id', '-u') == '0', 'This suite needs a rootable emulator'
-    ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
+    was_root = ux.adb('shell', 'id', '-u').strip() == '0'
     directory = '/data/user/0/' + ux.PACKAGE + '/shared_prefs'
     path = directory + '/app_updates.xml'
-    owner = ux.adb('shell', 'stat', '-c', '%u:%g', '/data/user/0/' + ux.PACKAGE)
-    exists = subprocess.run(ux.ADB + ['shell', 'test', '-f', path], check=False).returncode == 0
-    original = subprocess.check_output(ux.ADB + ['exec-out', 'cat', path]) if exists else None
-    apk = ux.adb('shell', 'pm', 'path', ux.PACKAGE).partition(':')[2].strip()
     result = {
-        'apkSha256': ux.adb('shell', 'sha256sum', apk).split()[0],
-        'sdk': ux.adb('shell', 'getprop', 'ro.build.version.sdk'),
         'checks': [], 'passed': False,
-        'notTested': ['Real upgrade installation', 'Physical devices'],
+        'notTested': ['Real upgrade installation', 'Physical devices', 'CNB-only success before its first public manifest'],
     }
+    original = None
+    owner = None
+    root_requested = False
+    touched = False
 
     def write_preferences(data):
         ux.adb('shell', 'mkdir', '-p', directory)
@@ -69,9 +65,9 @@ def main():
             raise AssertionError('Update dialog did not reach the expected result: ' + name)
         prefs = ET.fromstring(ux.adb('shell', 'cat', path))
         assert prefs.find("string[@name='manifest']") is None, 'Checks must not save a manifest cache'
-        # Exact request ordering is asserted by UpdateRepositoryTransferTest. With Gitee's
+        # Exact request ordering is asserted by UpdateRepositoryTransferTest. With CNB's
         # backoff active, a successful request here can only come from the GitHub path.
-        result['checks'].append({'name': name, 'giteeBackoff': 'GITEE' in blocked,
+        result['checks'].append({'name': name, 'cnbBackoff': 'CNB' in blocked,
                                  'outcome': 'checked' if expected_source else 'rate-limited'})
         (args.output / (name + '.xml')).write_text(raw, encoding='utf-8')
         (args.output / (name + '.png')).write_bytes(subprocess.check_output(
@@ -79,17 +75,49 @@ def main():
         print('PASS:', name, flush=True)
 
     try:
-        check('gitee-primary', [], 'GITEE')
-        check('github-fallback', ['GITEE'], 'GITHUB')
-        check('both-rate-limited', ['GITEE', 'GITHUB'], None)
-        result['passed'] = True
-    finally:
-        (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        if not was_root:
+            root_requested = True
+            ux.adb('root')
+            ux.adb('wait-for-device')
+        assert ux.adb('shell', 'id', '-u') == '0', 'This suite needs a rootable emulator'
+        original = ux.snapshot_device_file(path, accessible_root='/data/user/0/' + ux.PACKAGE)
+        owner = ux.adb('shell', 'stat', '-c', '%u:%g', '/data/user/0/' + ux.PACKAGE)
+        apk = ux.adb('shell', 'pm', 'path', ux.PACKAGE).partition(':')[2].strip()
+        result.update(apkSha256=ux.adb('shell', 'sha256sum', apk).split()[0],
+                      sdk=ux.adb('shell', 'getprop', 'ro.build.version.sdk'))
         ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)
-        if original is None:
-            ux.adb('shell', 'rm', '-f', path)
-        else:
-            write_preferences(original)
+        touched = True
+        check('default-source-order', [], 'ANY')
+        check('github-fallback', ['CNB'], 'GITHUB')
+        check('both-rate-limited', ['CNB', 'GITHUB'], None)
+        result['passed'] = True
+    except Exception as error:
+        result['error'] = repr(error)
+        raise
+    finally:
+        primary = sys.exc_info()[0] is not None
+        steps = []
+        if touched:
+            steps.append(('stop', lambda: ux.adb('shell', 'am', 'force-stop', ux.PACKAGE)))
+            steps.append(('preferences', lambda: ux.restore_device_file(
+                original, write_preferences, lambda: ux.adb('shell', 'rm', '-f', path))))
+        if root_requested:
+            def restore_adbd():
+                subprocess.run(ux.ADB + ['unroot'], check=True, capture_output=True, timeout=30)
+                subprocess.run(ux.ADB + ['wait-for-device'], check=True, capture_output=True, timeout=30)
+            steps.append(('adbd', restore_adbd))
+        cleanup_errors = ux.run_cleanup(steps)
+        if cleanup_errors:
+            result['passed'] = False
+            result['cleanupErrors'] = cleanup_errors
+            print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
+        try:
+            (args.output / 'result.json').write_text(json.dumps(result, indent=2) + '\n', encoding='utf-8')
+        except Exception:
+            if not primary:
+                raise
+        if cleanup_errors and not primary:
+            raise AssertionError('Update-source cleanup failed: ' + json.dumps(cleanup_errors, ensure_ascii=False))
 
 
 if __name__ == '__main__':

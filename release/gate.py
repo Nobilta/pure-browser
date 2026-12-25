@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Release gates: refuse to draft a release whose commit, version or signer is unverified.
 
-Only release/publish.sh calls this. Every gate either states what it checked or stops with the
+The publish script runs the gates. CI shares the source version reader. Every gate either states what it checked or stops with the
 reason; the two "previous release" gates are skipped while the repository has no published
 release to compare with.
 """
@@ -18,7 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'release'))
-from prepare import verified_signer  # noqa: E402
+from source import require_source
+from prepare import android_tool, run, verified_signer  # noqa: E402
 
 
 class GateError(Exception):
@@ -61,27 +62,42 @@ def previous_release(repo: str) -> str | None:
     return releases[0]['tagName'] if releases else None
 
 
-def require_version(source: Path, info: dict) -> None:
-    """Compare version metadata; this alone does not prove the APK's source revision."""
+def source_version(source: Path) -> tuple[int, str]:
     text = source.read_text(encoding='utf-8')
-    code = re.search(r'versionCode\s*=\s*(\d+)', text)
-    name = re.search(r'versionName\s*=\s*"([^"]+)"', text)
+    code = re.search(r'newVersionCode\s*=\s*(\d+)', text)
+    name = re.search(r'newVersionName\s*=\s*"([^"]+)"', text)
     if not code or not name:
         raise GateError('cannot read versionCode/versionName from ' + str(source))
-    if int(code.group(1)) != info['versionCode'] or name.group(1) != info['versionName']:
+    return int(code.group(1)), name.group(1)
+
+
+def require_version(source: Path, info: dict) -> None:
+    """Compare version metadata; this alone does not prove the APK's source revision."""
+    code, name = source_version(source)
+    if code != info['versionCode'] or name != info['versionName']:
         raise GateError('APK is %s (%d) but the source declares %s (%s): rebuild before releasing'
-                        % (info['versionName'], info['versionCode'], name.group(1), code.group(1)))
+                        % (info['versionName'], info['versionCode'], name, code))
 
 
 def require_newer(repo: str, tag: str | None, info: dict, workdir: Path) -> None:
     if tag is None:
         print('gate: no published release yet, skipping the version and signer comparisons')
         return
-    gh('release', 'download', tag, '--repo', repo, '--pattern', 'update.json', '--dir', str(workdir), '--clobber')
-    published = json.loads((workdir / 'update.json').read_text(encoding='utf-8'))
-    if info['versionCode'] <= int(published['versionCode']):
-        raise GateError('versionCode %d is not higher than the published %s'
-                        % (info['versionCode'], published['versionCode']))
+    # A bridge uses a distinct package name. Compare published ordinary APKs on their own track.
+    suffix = 'migration' if tag == 'v0.27.0' else 'release'
+    name = f'PureBrowser-{tag}-{suffix}.apk'
+    gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', str(workdir), '--clobber')
+    badging = run(android_tool('aapt2'), 'dump', 'badging', str(workdir / name))
+    package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
+    if not package or tag != 'v' + package[3]:
+        raise GateError('Published APK identity disagrees with its release')
+    if info['versionCode'] <= int(package[2]) or version_parts(info['versionName']) <= version_parts(package[3]):
+        raise GateError('Version name and code must both increase')
+
+
+def version_parts(name):
+    numbers = [int(n) for n in name.split('.')]
+    return tuple(numbers + [0] * (3 - len(numbers)))
 
 
 def require_same_signer(repo: str, tag: str | None, info: dict, workdir: Path) -> None:
@@ -91,19 +107,19 @@ def require_same_signer(repo: str, tag: str | None, info: dict, workdir: Path) -
     published_apks = sorted(workdir.glob('*.apk'))
     if not published_apks:
         raise GateError('published release ' + tag + ' has no APK to compare signatures with')
-    if len(published_apks) != 1:
-        raise GateError('expected one official APK in published release ' + tag)
-    try:
-        signer = verified_signer(published_apks[0])
-    except (ValueError, OSError, subprocess.CalledProcessError) as error:
-        raise GateError('cannot verify the published APK ' + published_apks[0].name) from error
-    if signer != info['signerSha256']:
-        raise GateError('signer %s differs from the published %s: an update could not be installed in place'
-                        % (info['signerSha256'][:16], signer[:16]))
+    for apk in published_apks:
+        try:
+            signer = verified_signer(apk)
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            raise GateError('cannot verify the published APK ' + apk.name) from error
+        if signer != info['signerSha256']:
+            raise GateError('signer %s differs from the published %s: an update could not be installed in place'
+                            % (info['signerSha256'][:16], signer[:16]))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--bridge', action='store_true')
     parser.add_argument('--repo', required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--apk', type=Path, required=True)
@@ -114,6 +130,11 @@ def main() -> None:
     info = json.loads(args.info.read_text(encoding='utf-8'))
     if Path(info['apk']).resolve() != args.apk.resolve():
         raise GateError('the prepared attachments are for %s, not %s' % (info['apk'], args.apk))
+    try:
+        require_source(args.apk, commit=args.commit)
+    except ValueError as error:
+        raise GateError(str(error)) from error
+    print('gate: signed APK build inputs match ' + args.commit[:12])
     with tempfile.TemporaryDirectory() as directory:
         workdir = Path(directory)
         tag = previous_release(args.repo)
@@ -121,6 +142,9 @@ def main() -> None:
         print('gate: CI succeeded for ' + args.commit[:12])
         require_version(args.source, info)
         print('gate: APK %s (%d) matches the source' % (info['versionName'], info['versionCode']))
+        if args.bridge:
+            # bridge.py has verified these exact identities and the signed embedded bytes.
+            info = dict(info, versionCode=115, versionName='0.27.0')
         require_newer(args.repo, tag, info, workdir)
         require_same_signer(args.repo, tag, info, workdir)
         if tag is not None:

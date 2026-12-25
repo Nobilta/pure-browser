@@ -3,14 +3,16 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Reader fixture</title>
+<script>
+const speechParams = new URLSearchParams(location.search);
+if (speechParams.has('lang')) document.documentElement.lang = speechParams.get('lang');
+</script>
 <h1>Reader fixture</h1>
 <p>This page exists so the reader typography bar can be checked on a real WebView: the article
 below is long enough to pass Readability's character threshold, and the image gives the page
 context sheet something to long-press.</p>
 <img src="/fixture-image.png" alt="fixture" width="320">
-<p>Pure Browser renders an article in the live document, so the address bar still points at this
-page. The floating bar should change the size and the paper colour without
-reloading anything.</p>
+<p>Pure Browser renders an article in a separate reading view and keeps the original page alive. The reading controls change the size and paper colour without reloading either document.</p>
 <p>Reading on a phone is mostly about two numbers: how large the text is and how much space sits between letters. A third choice, the paper colour, decides whether the page is white, warm, or
 near-black, and it is independent of the app theme so a dark room does not force a dark article
 for someone who prefers paper.</p>
@@ -18,11 +20,8 @@ for someone who prefers paper.</p>
 real text rather than a single line. Lines should wrap evenly and the article should stay centred
 inside the page.</p>
 <p>Typography controls are written through to a preference file. Leaving the reader and entering it
-again, or restarting the app, should preserve the last choice. The same values are handed to the
-controller before Readability runs, so the first paint already has the requested paper instead of
-flashing the default and then changing.</p>
-<p>When the article is long enough, scrolling should remain native: the bar floats above the page
-and does not intercept touches outside its own bounds.</p>
+again, or restarting the app, should preserve the last choice. The same values reach the separate viewer before the article becomes visible, so the first paint already has the requested paper instead of flashing the default and then changing.</p>
+<p>When the article is long enough, scrolling should remain native: the controls sit below the article viewport and do not cover its final line.</p>
 <p>最后一节是中文，用来确认字号与配色在两种文字下都保持一致，也不会被站点样式覆盖。读者模式
 隐藏原页面而不是销毁它，所以退出后原来的表单、脚本状态和滚动位置都还在。</p>
 <table><caption>Reader end-of-article check</caption><tbody>
@@ -30,17 +29,18 @@ and does not intercept touches outside its own bounds.</p>
 <tr><td>Last table row</td><td>Reader final row stays visible</td></tr>
 </tbody></table>
 <script>
-const readerCase = new URLSearchParams(location.search).get('case');
-if (readerCase) setInterval(() => {
-  const article = document.querySelector('#__pure_reader');
-  const last = article && article.querySelector('table tr:last-child');
-  if (!last) return;
-  const viewport = visualViewport;
-  fetch('/__state?case=' + encodeURIComponent(readerCase), {
-    method: 'POST', headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({bottom: last.getBoundingClientRect().bottom,
-      viewportHeight: viewport.height, scale: viewport.scale, dpr: devicePixelRatio,
-      atEnd: scrollY + innerHeight >= document.documentElement.scrollHeight - 2})
-  }).catch(() => {});
-}, 400);
+if (speechParams.get('content') === 'zh') {
+  const chineseParagraphs = [
+    '这是一篇介绍手机浏览器的中文文章，其中包含 Android 与 WebView 等英文术语。正文没有依赖网页声明的语言，朗读功能应当根据主要内容选择已经安装的中文离线音色。浏览器仍然保留原来的网页，不会为了朗读重新加载页面。',
+    '阅读界面允许用户调整字号、行距和纸张颜色。文字大小变化之后，每一段内容都应该自然换行，底部工具栏不会遮住最后一行。返回原来的网页时，表单内容和滚动位置保持不变，可以接着完成刚才的操作。',
+    '语音引擎负责把正文转换成声音，浏览器负责播放、暂停和段落跳转。包含英文产品名称的中文文章仍然属于中文正文。没有可用的离线中文音色时，应当明确说明原因，由用户选择其他音色或安装语音数据，不自动使用在线服务。',
+    '用户可以拖动速度滑块连续调整朗读节奏，例如选择一点一三倍速度。锁屏和切换应用后，播放状态仍然可以通过系统媒体控制查看。停止朗读则会清理这篇文章的临时音频，下一次启动不会恢复旧的朗读内容。',
+    '这个通用测试页面使用不同的语言元数据。缺少语言声明，以及从英文网站模板继承的错误声明，都不能阻止浏览器识别主要的中文正文。内容中的少量 English 技术名称用于确认中英混合段落也能正常处理。',
+    '书签、设置和用户主动保存的文件有各自的保存规则，临时阅读内容只属于当前文章。切换来源标签或离开当前文档时，朗读会结束。关闭朗读控制面板则继续播放，用户可以通过底部的小型控制栏再次打开面板。',
+    '测试结束后仍然需要在真实设备上确认语音质量。模拟器可以检查是否选择了正确语言、是否成功合成音频以及系统播放状态，但不能代替真实耳机和扬声器的听感，也不能代表所有手机厂商的语音引擎。'
+  ];
+  document.querySelectorAll('p').forEach((paragraph, index) => {
+    paragraph.textContent = chineseParagraphs[index];
+  });
+}
 </script>

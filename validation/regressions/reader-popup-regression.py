@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that reader style changes reach a background popup, and that toggling off/on works."""
+"""Check independent reader exit, source popup preservation and shared reading preferences."""
 import argparse
 import importlib.util
 import io
@@ -53,6 +53,7 @@ def main():
         time.sleep(.9)
 
     def select(title):
+        ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(.6)
         tabs()
         ux.tap(title)
         time.sleep(1.2)
@@ -93,25 +94,25 @@ def main():
                 break
             tap_pill()
         select('Reader fixture')
+        ux.menu_item('Reader mode'); time.sleep(1)
         assert colour('popup-auto') != WARM, 'Popup did not take the Auto paper'
-        record('Paper change from another tab reaches the background popup')
+        record('A popup reader uses the saved Auto paper preference')
 
         select('Reader popup opener')
+        ux.menu_item('Reader mode'); time.sleep(1)
         tap_pill()  # Auto -> Warm
         assert colour('opener-warm') == WARM, 'Opener did not apply the warm paper'
         select('Reader fixture')
+        ux.menu_item('Reader mode'); time.sleep(1)
         assert colour('popup-warm') == WARM, 'Background popup kept the previous paper'
-        record('Warm paper reaches the background popup document')
+        record('A popup reader uses the Warm preference chosen on another article')
 
-        # Leaving and re-entering uses the persistent controller; the second call is not a
-        # reinjection, which is the path this change exists to prove.
-        ux.menu_item('Reader mode')
-        time.sleep(1.5)
-        assert colour('popup-exited') != WARM, 'Reader did not exit'
-        ux.menu_item('Reader mode')
-        time.sleep(2)
-        assert colour('popup-reentered') == WARM, 'Re-entering did not restore the reader'
-        record('Reader exit and re-entry reuse the persistent controller')
+        ux.adb('shell', 'input', 'keyevent', '4'); time.sleep(1)
+        assert colour('popup-exited') != WARM, 'Reader did not return to source popup'
+        ux.expect('Reader fixture')
+        ux.menu_item('Reader mode'); time.sleep(2)
+        assert colour('popup-reentered') == WARM, 'Re-entering did not retain the reading preference'
+        record('System Back returns to the source popup; re-entry preserves paper preference')
         result['passed'] = True
     finally:
         ux.adb('shell', 'settings', 'put', 'system', 'font_scale', original_font or '1.0')

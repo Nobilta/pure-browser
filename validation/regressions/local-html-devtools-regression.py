@@ -15,7 +15,7 @@ ux = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ux)
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--serial', required=True)
-parser.add_argument('--package', default='com.mybrowser')
+parser.add_argument('--package', default='com.purebrowser')
 parser.add_argument('--debug-webview', action='store_true')
 parser.add_argument('--boundaries-only', action='store_true', help='Only check page responses, storage budgets and UI semantics')
 parser.add_argument('--output', type=Path, default=ROOT / 'results/local-html-devtools')
@@ -82,8 +82,7 @@ def field(label, value):
     deadline = time.monotonic() + 5
     while wait_editor(label).get('focused') != 'true':
         assert time.monotonic() < deadline, 'Input did not receive focus: ' + label
-    ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false', '/system/bin',
-           'com.mybrowser.validation.FastUiDump', 'setText', base64.b64encode(value.encode()).decode())
+    ux.set_text(value)
     assert wait_editor(label).get('text') == value, 'Wrong input contents: ' + label
 
 
@@ -106,13 +105,9 @@ def tool_tab(label):
 
 
 def enable_capture():
-    root, _ = ux.nodes()
-    if ux.match(root, 'Capturing') is None:
-        tool_tab('Elements')
-        if ux.match(ux.nodes()[0], 'Enable and reload') is None:
-            ux.tap('Capture stopped')
-        ux.tap('Enable and reload')
-    ux.expect('Capturing')
+    if ux.match(ux.nodes()[0], 'Stop capture') is None:
+        ux.tap(ux._translations[0]['dev_enhanced_enable'])
+    ux.expect('Stop capture')
 
 
 def command(code, expected=None):
@@ -136,20 +131,22 @@ def devtools():
 
 
 def open_file(action):
-    command = ['am', 'start', '-W', '-n', ux.PACKAGE + '/com.mybrowser.MainActivity',
+    command = ['am', 'start', '-W', '-n', ux.PACKAGE + '/com.purebrowser.MainActivity',
                '-a', 'android.intent.action.' + action, '-t', 'text/html', '--grant-read-uri-permission']
     # am does not migrate EXTRA_STREAM to ClipData; data carries the read grant.
     command += ['-d', uri]
     if action == 'SEND':
         command += ['--eu', 'android.intent.extra.STREAM', uri]
     ux.adb('shell', *shell_user, *command)
+    ux.expect('Local HTML file · ' + name, timeout=15)
+    ux.expect('Use this folder', present=False)
     expect_page('SCRIPT AND CSS PASSED')
     expect_page('本地 HTML 渲染')
     expect_page('SIBLING 404')
 
 
 def clear_storage():
-    ux.tap('More actions')
+    ux.expect('More actions', present=False)
     ux.tap('Clear')
     ux.tap('Clear')
     ux.expect('No data')
@@ -203,8 +200,8 @@ def boundary_checks():
     tool_tab('Storage')
     ux.tap('Refresh storage')
     ux.tap('qa-safe')
-    ux.tap('Edit')
     ux.tap('Remove')
+    ux.confirm_dialog('Remove')
     contains('Loaded: 0')
     ux.expect('No data', present=False)
     shot('oversized-storage-key')
@@ -256,7 +253,8 @@ try:
     if args.boundaries_only:
         result['passed'] = True
         raise SystemExit(0)
-    ux.tap('Run local action')
+    ux.expect('Run local action', timeout=12)
+    ux.tap('Run local action', timeout=10)
     expect_page('CLICK PASSED')
     ux.tap('Refresh')
     expect_page('SCRIPT AND CSS PASSED')
@@ -279,7 +277,8 @@ try:
         time.sleep(.2)
     expect_page('SCRIPT AND CSS PASSED', timeout=15)
     expect_page('SIBLING 404')
-    ux.tap('Run local action')
+    ux.expect('Run local action', timeout=12)
+    ux.tap('Run local action', timeout=10)
     expect_page('CLICK PASSED')
     record('Renderer termination recreates the WebView with its local HTML binding and working scripts')
     open_file('SEND')
@@ -288,10 +287,13 @@ try:
     expect_page('Route ?popup', timeout=10)
     expect_page('SCRIPT AND CSS PASSED')
     expect_page('SIBLING 404')
-    ux.tap('Show original')
-    ux.expect('Preview')
+    ux.menu_item('More tools')
+    ux.tap('View source')
+    ux.tap_resource('dev_more')
+    ux.popup_option('Wrap lines')
+    ux.adb('shell', 'input', 'keyevent', '4')
     contains('<!doctype html>')
-    ux.tap('Preview')
+    ux.adb('shell', 'input', 'keyevent', '4')
     expect_page('Route ?popup')
     ux.tap('Refresh')
     expect_page('Route ?popup')
@@ -421,8 +423,8 @@ try:
     tool_tab('Storage')
     ux.tap('Refresh storage')
     ux.tap('long-qa')
-    ux.tap('Edit')
     ux.tap('Remove')
+    ux.confirm_dialog('Remove')
     ux.expect('No data')
     ux.tap('Add')
     field('dev_storage_name', 'qa-key')
@@ -491,8 +493,15 @@ try:
     root, _ = ux.nodes()
     html = next(n for n in root.iter('node') if ux.visible(n) and n.get('text', '').startswith('<html'))
     ux.tap_node(html)
-    ux.tap('Copy node HTML')
-    contains('Copied the first 65,536 characters')
+    # Android's clipboard overlay may take focus. Observe the transient label in
+    # the original dialog using a single accessibility connection.
+    ux.expect('Copy node HTML')
+    left, top, right, bottom = ux.bounds(ux.match(ux.nodes()[0], 'Copy node HTML'))
+    labels = sorted(ux.resource_labels('dev_dom_copied_truncated'))
+    encoded = base64.b64encode(json.dumps(labels).encode()).decode()
+    ux.adb('shell', 'env', 'CLASSPATH=' + ux.UI_PROBE, 'app_process', '-Xusejit:false',
+           '/system/bin', 'com.purebrowser.validation.FastUiDump', 'tapAndAwaitLabel', encoded,
+           str((left + right) // 2), str((top + bottom) // 2))
     record('Copying a large DOM node reports its truncation')
     ux.tap('Back')
     ux.tap('DOM source')
@@ -505,16 +514,46 @@ try:
                 return found[0]
             assert time.monotonic() < deadline, 'Source range missing'
     first = source_range()
-    ux.tap('Next')
+    ux.expect('Previous', present=False)
+    ux.expect('Next', present=False)
+    def source_rows():
+        return [n.get('text') for n in ux.nodes()[0].iter('node')
+                if ux.visible(n) and 'source-page' in n.get('text', '')]
+    def scroll_source(forward):
+        root, _ = ux.nodes()
+        listing = max((n for n in root.iter('node') if n.get('scrollable') == 'true'),
+                      key=lambda n: ux.bounds(n)[3] - ux.bounds(n)[1])
+        left, top, right, bottom = ux.bounds(listing)
+        x = str((left + right) // 2)
+        inset = (bottom - top) // 6
+        start, end = bottom - inset, top + inset
+        if not forward:
+            start, end = end, start
+        ux.adb('shell', 'input', 'swipe', x, str(start), x, str(end), '100')
+        time.sleep(.4)
+    for _ in range(80):
+        scroll_source(True)
+        if source_range() != first:
+            break
     second = source_range()
-    assert second != first, 'Source did not advance'
+    assert second != first, 'Scrolling did not automatically load the next source chunk'
+    time.sleep(1)
+    before = source_rows()
+    assert before, 'Source content missing after loading the next chunk'
     tool_tab('Network')
     tool_tab('Elements')
-    assert source_range() == second, 'Switching tabs reset the source chunk'
-    ux.tap('Previous')
-    assert source_range() == first, 'Source history did not return to the first chunk'
+    assert source_range() == second, 'Switching tabs discarded loaded source'
+    assert source_rows() == before, 'Switching tabs reset the source reading position'
+    for _ in range(80):
+        scroll_source(False)
+        root, _ = ux.nodes()
+        if any(n.get('text', '').startswith('<html') for n in root.iter('node') if ux.visible(n)):
+            break
+    else:
+        raise AssertionError('Could not scroll back to the beginning of the source')
+    assert source_range() == second, 'Scrolling back discarded already loaded chunks'
     shot('source-restored')
-    record('Source chunk and history survive switching tool tabs')
+    record('DOM source loads more on scroll without page controls; loaded chunks and reading position survive tab changes')
     result['passed'] = True
 except Exception as error:
     result['error'] = str(error)

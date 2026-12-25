@@ -1,8 +1,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const fs = require('node:fs');
 const { JSDOM } = require('jsdom');
-const source = fs.readFileSync(require('node:path').join(__dirname, '../../app/src/main/assets/cosmetic-style.js'), 'utf8');
+const { readAsset } = require('./assets.cjs');
+const source = readAsset('cosmetic-style.js');
 const tick = () => new Promise(resolve => setImmediate(resolve));
 
 test('adopted filtering replaces and removes only its own sheet', () => {

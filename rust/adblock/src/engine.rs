@@ -77,20 +77,11 @@ impl Engine {
 /// This keeps validation aligned with `MATCHER::load` (16 KiB line cap, capacity refusals,
 /// cosmetic selector validation) instead of counting parser successes that never load.
 pub fn list_stats(content: &str) -> Option<(usize, usize)> {
-    // Feed the actual loaders, but drop prose that the parser can represent as an
-    // unanchored wildcard (`Forbidden`, `Service Unavailable`) and would otherwise count.
-    let filtered: String = content
-        .lines()
-        .filter(|line| match Rule::parse(line) {
-            Ok(rule) => is_usable_network(&rule),
-            Err(_) => true,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut network = Matcher::new();
-    let loaded = network.load(&filtered);
+    // Reject prose during the real load, without parsing twice or copying the list.
+    // Drop the network index before building the cosmetic index: only its count is needed.
+    let loaded = Matcher::new().load_matching(content, is_usable_network);
     let mut cosmetic = CosmeticMatcher::new();
-    cosmetic.load(&filtered);
+    cosmetic.load(content);
     let network_count = loaded.blocking_rules + loaded.exceptions;
     let cosmetic_count = cosmetic.rule_count();
     (network_count + cosmetic_count > 0).then_some((network_count, cosmetic_count))
