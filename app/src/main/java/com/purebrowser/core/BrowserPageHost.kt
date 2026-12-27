@@ -4,6 +4,7 @@ import android.app.Activity
 import android.view.ViewGroup
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.purebrowser.devtools.DevToolsController
@@ -39,7 +40,16 @@ internal class BrowserPageHost(
 ) : AutoCloseable {
     constructor(activity: Activity, onReleased: (WebView) -> Unit) : this(activity, {}, onReleased)
     private val pool = WebViewPool(activity, onBeforeDestroy)
-    var current: WebView? by mutableStateOf(null)
+    private var _current by mutableStateOf<WebView?>(null)
+    /** Bumped on every foreground change or suspend detachment so A->B->A within one Compose frame still re-attaches. */
+    var attachmentRevision by mutableIntStateOf(0)
+        private set
+    var current: WebView?
+        get() = _current
+        set(value) {
+            _current = value
+            attachmentRevision++
+        }
     var ownerTabId: String? = null
     var readyTabId: String? = null
     val media = MediaTrackerRegistry()
@@ -120,10 +130,15 @@ internal class BrowserPageHost(
         fileListener: PageFileDownload.Listener,
         passwords: com.purebrowser.password.PasswordController,
         onMediaSignal: (WebView, MediaPlaybackTracker, MediaPlaybackTracker.Signal) -> Unit,
+        scriptHost: com.purebrowser.userscript.UserScriptHost = com.purebrowser.userscript.UserScriptHost.NONE,
     ) {
         val runtime = runtimes.getValue(view)
-        CosmeticFilterRuntime(view, filter, sites).also {
-            runtime.cosmetic = it
+        // Install browser-internal and userscript runtimes before CosmeticFilterRuntime so they
+        // capture pristine JSON.parse and setTimeout before adblock scriptlets wrap them.
+        val cosmeticRuntime = CosmeticFilterRuntime(view, filter, sites)
+        UserScriptRuntime(view, scripts, scope, isPrivate, scriptHost,
+            afterRegistrationChange = cosmeticRuntime::refreshBootstrapRegistration).also {
+            runtime.scripts = it
             it.install()
         }
         media.install(view, onMediaSignal)
@@ -134,14 +149,14 @@ internal class BrowserPageHost(
             it.install()
             it.startScript()
         }
-        UserScriptRuntime(view, scripts, scope, isPrivate).also {
-            runtime.scripts = it
-            it.install()
-        }
         com.purebrowser.password.PasswordRuntime(view, passwords).also {
             runtime.passwords = it
             it.install()
             it.setEnabled(passwords.enabled)
+        }
+        cosmeticRuntime.also {
+            runtime.cosmetic = it
+            it.install()
         }
         devTools.attach(view)
     }
@@ -156,6 +171,7 @@ internal class BrowserPageHost(
     fun cosmeticFor(view: WebView) = runtimes[view]?.cosmetic
     fun pickerFor(view: WebView) = runtimes[view]?.picker
     fun filesFor(view: WebView) = runtimes[view]?.files
+    fun onTabClosed(tabId: String) { runtimes.values.forEach { it.scripts?.onTabClosed(tabId) } }
     fun fileOwner(url: String) = runtimes.values.firstNotNullOfOrNull { it.files?.takeIf { file -> file.owns(url) } }
 
     /** The same document can commit in the foreground and finish in a parked tab. */
@@ -197,8 +213,8 @@ internal class BrowserPageHost(
                 runtimes[view]?.passwords?.onPopupContentsAttached()
                 media.trackerOf(view)?.onPopupContentsAttached()
                 scriptsFor(view)?.onPopupContentsAttached()
-                cosmeticFor(view)?.onPopupContentsAttached()
                 filesFor(view)?.onPopupContentsAttached()
+                cosmeticFor(view)?.onPopupContentsAttached()
             }
         } finally {
             // A destroyed Activity still receives transport completion; native teardown waits for it.
@@ -213,6 +229,7 @@ internal class BrowserPageHost(
         view.onPause()
         view.webViewClient = ParkedWebViewClient(onRendererGone)
         (view.parent as? ViewGroup)?.removeView(view)
+        attachmentRevision++
     }
 
     /** Detach channels before wiping a private profile or destroying its native contents. */

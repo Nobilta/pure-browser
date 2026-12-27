@@ -127,6 +127,9 @@ internal object BrowserMotion {
     const val LOCAL_SCALE = .96f
     val FLOATING_BAR_DISTANCE = 16.dp
 
+    // A single impulse moves only the counter, by about 4dp at the chrome spring's peak.
+    const val TAB_SWIPE_VELOCITY_DP_PER_SECOND = 400f
+
     @Composable
     fun floatingBarEnter(): EnterTransition {
         val distance = with(LocalDensity.current) { FLOATING_BAR_DISTANCE.roundToPx() }
@@ -161,6 +164,14 @@ internal fun LazyGridItemScope.userItemMotion(): Modifier = Modifier.animateItem
     placementSpec = BrowserMotion.chromeSpatial(),
     fadeOutSpec = BrowserMotion.itemFadeOut(),
 )
+
+/** Still visible while leaving, but no longer an action target. */
+internal fun Modifier.withoutTransitionInput(): Modifier =
+    clearAndSetSemantics {}.pointerInput(Unit) {
+        awaitPointerEventScope {
+            while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
+        }
+    }
 
 /** Routes and their own list/detail panes share the same bottom-anchored transition. */
 @Composable
@@ -197,11 +208,7 @@ internal fun <T> BrowserPageTransition(
     ) { page ->
         // The outgoing page is still drawn, but its actions no longer belong to the visible page.
         val input = if (transition.targetState == EnterExitState.PostExit) {
-            Modifier.clearAndSetSemantics {}.pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
-                }
-            }
+            Modifier.withoutTransitionInput()
         } else Modifier
         Box(input, propagateMinConstraints = true) { content(page) }
     }

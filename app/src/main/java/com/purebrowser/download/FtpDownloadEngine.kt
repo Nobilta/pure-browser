@@ -75,6 +75,7 @@ internal data class FtpTarget(
 internal class FtpDownloadEngine(
     private val rateLimiter: DownloadRateLimiter = DownloadRateLimiter(),
     private val resolve: (String) -> List<java.net.InetAddress> = com.purebrowser.network.BrowserNetwork::lookup,
+    private val connectTimeoutMs: Int = FTP_CONNECT_TIMEOUT_MS,
 ) : DownloadTransport {
 
     override suspend fun download(
@@ -90,7 +91,7 @@ internal class FtpDownloadEngine(
         }
         val destination = File(tempDirectory, "part-0")
         val progress = TransferProgress(onProgress)
-        val session = FtpSession(target.host, target.port, resolve)
+        val session = FtpSession(target.host, target.port, resolve, connectTimeoutMs)
         // A blocking socket read ignores Thread.interrupt, so the only reliable cancellation is
         // closing the sockets the transfer is waiting on. A completion handler would run only
         // once this coroutine finishes, which is exactly what the blocked read prevents: the
@@ -188,6 +189,7 @@ private class FtpSession(
     private val host: String,
     private val port: Int,
     private val resolve: (String) -> List<java.net.InetAddress>,
+    private val connectTimeoutMs: Int,
 ) : Closeable {
     // Both sockets are created here and connected afterwards, so a task that is cancelled while
     // one of them is still connecting has something to close — closing is the only way to stop a
@@ -209,7 +211,7 @@ private class FtpSession(
                 control
             }
             try {
-                socket.connect(InetSocketAddress(address, port), CONNECT_TIMEOUT_MS)
+                socket.connect(InetSocketAddress(address, port), connectTimeoutMs)
                 socket.soTimeout = READ_TIMEOUT_MS
                 socket.tcpNoDelay = true
                 reader = BufferedInputStream(socket.getInputStream())
@@ -286,7 +288,7 @@ private class FtpSession(
         // connection already reached it, so only the port is worth taking from the reply.
         val opened = openData()
         try {
-            opened.connect(InetSocketAddress(control.inetAddress, numbers[4] * 256 + numbers[5]), CONNECT_TIMEOUT_MS)
+            opened.connect(InetSocketAddress(control.inetAddress, numbers[4] * 256 + numbers[5]), connectTimeoutMs)
             opened.soTimeout = READ_TIMEOUT_MS
         } catch (error: Exception) {
             forgetData(opened)
@@ -353,11 +355,13 @@ private class FtpSession(
     }
 
     private companion object {
-        const val CONNECT_TIMEOUT_MS = 30_000
         const val READ_TIMEOUT_MS = 30_000
         const val MAX_REPLY_LENGTH = 4 * 1024
     }
 }
+
+/** The engine's connect budget; tests pass a short one instead of waiting out an unroutable address. */
+internal const val FTP_CONNECT_TIMEOUT_MS = 30_000
 
 private const val ANONYMOUS_USER = "anonymous"
 private const val ANONYMOUS_PASSWORD = "anonymous@"

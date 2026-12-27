@@ -320,4 +320,134 @@ class TabManagerTest {
             assertFalse("fresh tab must have a new id", manager.currentTab!!.id == firstId)
         } finally { manager.cleanup() }
     }
+
+    @Test
+    fun pinningMovesTabToFrontPreservesSelectionAndBlocksClose() {
+        val manager = TabManager()
+        try {
+            val a = manager.currentTab!!.id
+            manager.currentTab!!.url = "https://a.example"
+            val b = manager.createTab("https://b.example")
+            val c = manager.createTab("https://c.example")
+            assertEquals(c, manager.currentTab!!.id)
+            assertFalse(manager.isCurrentTabPinned)
+
+            assertTrue(manager.setPinned(2, true))
+            assertEquals(listOf(c, a, b), manager.tabs.map { it.id })
+            assertEquals(0, manager.currentIndex)
+            assertTrue(manager.isCurrentTabPinned)
+
+            assertTrue(manager.setPinned(2, true))
+            assertEquals(listOf(c, b, a), manager.tabs.map { it.id })
+            assertEquals(0, manager.currentIndex)
+
+            // Pinned tabs cannot be closed via closeTab.
+            manager.closeTab(0)
+            assertEquals(listOf(c, b, a), manager.tabs.map { it.id })
+
+            // Unpinning moves the tab to the start of the unpinned section.
+            assertTrue(manager.setPinned(0, false))
+            assertEquals(listOf(b, c, a), manager.tabs.map { it.id })
+            assertEquals(1, manager.currentIndex)
+            assertFalse(manager.isCurrentTabPinned)
+
+            manager.closeTab(1)
+            assertEquals(listOf(b, a), manager.tabs.map { it.id })
+        } finally { manager.cleanup() }
+    }
+
+    @Test
+    fun clearUnpinnedTabsPreservesPinnedTabsAndClearAllWipesAll() {
+        val manager = TabManager()
+        try {
+            val a = manager.currentTab!!.id
+            manager.currentTab!!.url = "https://a.example"
+            val b = manager.createTab("https://b.example", openerTabId = a)
+            val c = manager.createTab("https://c.example", openerTabId = b)
+            assertTrue(manager.setPinned(0, true)) // a is pinned
+            manager.switchToIndex(manager.tabs.indexOfFirst { it.id == c })
+
+            val removed = manager.clearUnpinnedTabs()
+            assertEquals(listOf(b, c), removed)
+            assertEquals(listOf(a), manager.tabs.map { it.id })
+            assertEquals(0, manager.currentIndex)
+            assertTrue(manager.isCurrentTabPinned)
+
+            // All tabs pinned -> clearUnpinnedTabs closes nothing.
+            assertTrue(manager.clearUnpinnedTabs().isEmpty())
+            assertEquals(listOf(a), manager.tabs.map { it.id })
+
+            // Unconditional clearAllTabs (incognito exit) still wipes pinned tabs.
+            manager.clearAllTabs()
+            assertEquals(1, manager.count)
+            assertFalse(manager.currentTab!!.pinned)
+            assertNotEquals(a, manager.currentTab!!.id)
+        } finally { manager.cleanup() }
+    }
+
+    @Test
+    fun pinnedStateRoundTripsAndLocalFileReferenceStaysOutOfBackupAndMigration() = runBlocking {
+        val context = RuntimeEnvironment.getApplication()
+        val prefsName = "pinned_local_html_test"
+        context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).edit().clear().commit()
+        val original = TabManager()
+        val backupRestored = TabManager()
+        val sessionRestored = TabManager()
+        try {
+            val normal = original.currentTab!!.id
+            original.currentTab!!.url = "https://normal.example"
+            val pinned = original.createTab("https://pinned.example")
+            val local = original.createTab("https://doc.local.pure-browser.invalid/note.html")
+            original.currentTab!!.title = "note.html"
+            original.currentTab!!.localDocumentUri = android.net.Uri.parse("content://html.test/note.html")
+            original.setPinned(original.tabs.indexOfFirst { it.id == pinned }, true)
+            original.setPinned(original.tabs.indexOfFirst { it.id == local }, true)
+            original.switchToIndex(original.tabs.indexOfFirst { it.id == normal })
+            assertEquals(android.net.Uri.parse("content://html.test/note.html"), original.captureMetadata().localHtmlPins.single().uri)
+
+            val snapshot = original.snapshotMetadata()
+            val exportedRows = snapshot.getString("tabs").orEmpty()
+            assertFalse(exportedRows.contains("content://"))
+            assertFalse(exportedRows.contains("local.pure-browser.invalid"))
+            assertTrue(backupRestored.restoreMetadata(snapshot))
+            assertEquals(listOf(pinned, local, normal), backupRestored.tabs.map { it.id })
+            assertEquals(listOf(true, false, false), backupRestored.tabs.map { it.pinned })
+            assertEquals(normal, backupRestored.currentTab!!.id)
+
+            original.saveMetadata(context, prefsName).join()
+            val encodedLocal = context.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+                .getString("pinned_local_html", "").orEmpty()
+            assertEquals("content://html.test/note.html", org.json.JSONArray(encodedLocal).getJSONObject(0).getString("uri"))
+            assertFalse(encodedLocal.contains("local.pure-browser.invalid"))
+            assertTrue(sessionRestored.restoreMetadata(context, prefsName))
+            assertEquals(listOf(pinned, local, normal), sessionRestored.tabs.map { it.id })
+            assertEquals(listOf(true, true, false), sessionRestored.tabs.map { it.pinned })
+            assertEquals(android.net.Uri.parse("content://html.test/note.html"), sessionRestored.tabs[1].localDocumentUri)
+            assertEquals("note.html", sessionRestored.tabs[1].title)
+            assertEquals(normal, sessionRestored.currentTab!!.id)
+
+            val unavailable = org.json.JSONArray(sessionRestored.snapshotMetadata().getString("tabs")).getJSONObject(1)
+            assertEquals("", unavailable.getString("url"))
+            assertEquals("", unavailable.getString("title"))
+            assertFalse(unavailable.has("pinned"))
+            assertTrue(sessionRestored.setPinned(1, false))
+            assertNull(sessionRestored.tabs.first { it.id == local }.localDocumentUri)
+            assertTrue(sessionRestored.captureMetadata().localHtmlPins.isEmpty())
+
+            TabManager.replaceMetadata(context, prefsName, snapshot)
+            assertFalse(context.getSharedPreferences(prefsName, Context.MODE_PRIVATE).contains("pinned_local_html"))
+
+            // Out-of-order JSON with pinned entries is normalized to pinned-first while preserving selection.
+            val normalized = TabManager()
+            try {
+                assertTrue(normalized.restoreMetadata(Bundle().apply {
+                    putString("tabs", """[{"id":"u1","url":"https://u1.example"},{"id":"p1","url":"https://p1.example","pinned":true}]""")
+                    putInt("current", 0)
+                }))
+                assertEquals(listOf("p1", "u1"), normalized.tabs.map { it.id })
+                assertEquals(listOf(true, false), normalized.tabs.map { it.pinned })
+                assertEquals("u1", normalized.currentTab!!.id)
+            } finally { normalized.cleanup() }
+        } finally { original.cleanup(); backupRestored.cleanup(); sessionRestored.cleanup() }
+    }
 }

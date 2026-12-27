@@ -15,7 +15,7 @@
 | Android NDK | 27.2.12479018 | CI 配置、[NDK 解析脚本](../rust/resolve-android-ndk.sh) |
 
 `compileSdk`、`targetSdk` 和 `minSdk` 分别决定编译 API、平台兼容行为及最低安装版本，以版本目录为准；测试设备的 API 单独选择。
-版本目录与 `app/build.gradle.kts` 都不设置 `buildToolsVersion`，仓库内只有 CI 的 `BUILD_TOOLS` 固定 Build Tools 37.0.0，本地构建使用的 Build Tools 版本没有在仓库内固定（已知例外）。
+版本目录与 `app/build.gradle.kts` 都不设置 `buildToolsVersion`，仓库内只有 CI 的 `BUILD_TOOLS` 固定 Build Tools 37.0.0，本地构建使用的 Build Tools 版本没有在仓库内固定（**已知例外**）。
 Gradle 与 Rust 锁文件、依赖校验文件固定构建依赖，Gradle 通过仓库的 `gradlew` 运行。
 托管 CI 在 `ci.yml` 的 `Configure hosted build tools` 步骤生成 `central-mirror.gradle`，Gradle 与 Robolectric 通过 Google 托管的 Maven Central 镜像下载依赖。本地构建使用仓库默认地址。
 更新 Gradle 依赖或插件版本后，需同步刷新锁文件与校验清单并重新跑自动化验证：
@@ -26,7 +26,7 @@ Gradle 与 Rust 锁文件、依赖校验文件固定构建依赖，Gradle 通过
 ```
 
 Rust 公共后缀表快照位于 `rust/site_identity/data/rules.txt`（来源与版本见同目录 `NOTICE` 及 `rust/site_identity/Cargo.toml` 的 `psl` 开发依赖），对照测试位于 `rust/site_identity/src/suffix.rs` 的 `every_pinned_rule_and_its_neighbours_match_the_reference`（对固定规则及其相邻探测域名与参考实现比对）。
-Gradle 自动按 `validation/package-lock.json` 安装脚本工具，并将可读 `app/src/main/assets` 生成到对应构建目录的 `generated/browserAssets`。生成目录不提交；直接 Gradle 构建同样需要 Node/npm。Rust 最终只打包 `libbrowser_native.so`，普通包与过渡包使用相同内容。
+Gradle 自动按 `validation/package-lock.json` 安装脚本工具，并将可读 `app/src/main/assets` 生成到对应构建目录的 `generated/browserAssets`。生成目录不提交；直接 Gradle 构建同样需要 Node/npm。Rust 最终只打包 `libbrowser_native.so`。当前仅交付普通正式包，过渡包与接收包已冻结，见[发布指南](releasing.md#ci-与本地分工)。
 
 请在有效的 Git 工作区内构建。JDK、Node、Python、Rust、Git 和 adb 应在当前 shell 的 PATH 中可用。运行迁移和备份主机夹具前，先安装 `validation/requirements.txt` 中的 Python 依赖，例如 `python3 -m pip install -r validation/requirements.txt`。用 `java -version`、
 `node --version`、`python3 --version`（Windows 用 `python --version`）、`rustc --version`、`git --version` 和 `adb version` 确认。
@@ -82,9 +82,9 @@ adb -s emulator-5554 shell am start -W -n com.purebrowser.debug/com.purebrowser.
 APK 只保留应用支持的英文、简体中文和繁体中文资源，依赖库的其他翻译在打包时过滤；过滤订阅只预设地址，不打包离线规则。固定规则夹具位于 `validation/fixtures/filter-lists/`，只供宿主回归和独立 instrumentation APK 使用。
 `rust/Cargo.toml` 的 `[profile.release]` 设置了 `strip = true`，Cargo 构建时已剥离符号。`rust/build.sh` 将生成的 `libbrowser_native.so` 复制到打包目录，再对副本执行目标 NDK 的 `llvm-strip --strip-unneeded`，保留 JNI 动态导出和运行段。
 
-`generateReleaseIdentity` 为 Debug 和三种发行包生成 `assets/build-source.json`。其中 `sourceSha256` 由 `release/source.py` 的 `fingerprint` 计算，`abi` 来自 `mybrowser.abi`。设备验收另核对整包 SHA-256，相同源码的不同变体不能互换。
+`generateReleaseIdentity` 为 Debug 和 Release生成 `assets/build-source.json`。其中 `sourceSha256` 由 `release/source.py` 的 `fingerprint` 计算，`abi` 来自 `mybrowser.abi`。设备验收另核对整包 SHA-256，相同源码的不同变体不能互换。
 
-Debug 包名为 `com.purebrowser.debug`，可与正式版共存。`app/build.gradle.kts` 的 `migrationPermission` 在调试包中为 `com.purebrowser.debug.permission.MIGRATE`，过渡包和接收包使用 `com.purebrowser.permission.MIGRATE`。回归总控检查 `com.purebrowser`，需要已签名的 Release 测试包；
+Debug 包名为 `com.purebrowser.debug`，可与正式版共存。回归总控检查 `com.purebrowser`，需要已签名的 Release 测试包；
 单独脚本的默认包名并不统一：部分脚本（如 `page-tools-regression.py`、`reader-screen-regression.py`）默认 `com.purebrowser.debug`，
 其余默认 `com.purebrowser`，用 `--package` 或 `--debug` 切换前先读它的 `--help`。
 
@@ -98,21 +98,7 @@ Debug 包名为 `com.purebrowser.debug`，可与正式版共存。`app/build.gra
 # Windows Git Bash：PYTHON=python ./build-and-test.sh --release
 ```
 
-需要向旧包用户提供迁移时，完成上述新版签名构建后运行：
-
-```bash
-python3 release/bridge.py --apk PureBrowser-v1.0.0-release.apk
-```
-
-首发使用同一份源码与签名构建三个版本。[迁移接收范围](features.md#浏览器备份与迁移)由 `app/build.gradle.kts` 的源集和清单控制。
-
-| 版本 | 包名 | Gradle 参数与输出 |
-|---|---|---|
-| 正式版 `newVersionName` 1.0.0（`newVersionCode` 116） | `com.purebrowser` | 默认使用 `src/regular`，交付 `PureBrowser-v1.0.0-release.apk` |
-| 接收版 `receiverVersionName` 0.99.0（`receiverVersionCode` 115） | `com.purebrowser` | `-Ppure.migrationReceiver=true`，输出到 `app/build/migrationReceiver`，仅内置 |
-| 过渡版 0.27.0（`versionCode` 115） | `com.mybrowser` | `-Ppure.migrationApk` 指定接收版，输出到 `app/build/migrationBridge`，交付 `PureBrowser-v0.27.0-migration.apk` |
-
-过渡版、接收版与 Debug 同时编译 `src/migration/java` 并合并[迁移清单](../app/src/migration/AndroidManifest.xml)。普通版只用主清单和 `src/regular/java` 的启动逻辑。脚本逐字节比对 `assets/new-browser.apk` 与签名接收版，核对三包的身份、入口、签名、源码摘要、对齐和 ARM64 JNI 库，生成旧更新入口清单。正式版没有 `PackageMigrationActivity` 和启动探测。
+正式版包名固定为 `com.purebrowser`，版本号以 `app/build.gradle.kts` 的 `newVersionName` / `newVersionCode` 为唯一来源，交付 `PureBrowser-v<版本>-release.apk`（0.27.0 过渡包已冻结发布，主分支不再构建过渡版或接收版）。
 
 正式交付使用已有签名，unsigned APK 仅是中间构建产物。脚本包含完整自动检查、lint、
 R8、签名和对齐验证，按源码版本生成根目录交付 APK 与 `outputs/release/` 元数据。
@@ -206,5 +192,5 @@ AVD 数据与 SDK 系统镜像分别占用空间，删除 AVD 不会删除共享
 
 `rust/site_identity/data/rules.txt` 固定为 psl 2.1.232 的完整 ICANN／PRIVATE 数据。构建脚本生成按反向标签查找的紧凑表，
 更新数据时同步固定版本的测试依赖，并通过全部规则、通配和例外的等价测试。
-OkHttp 的 `PublicSuffixDatabase.list` 不打包：`BrowserNetwork.cancellableClient`、`secureDnsClient()` 与 `RendererHttp.client` 都不配置 cookie jar，沿用 OkHttp 默认的 `CookieJar.NO_COOKIES`，DoH 同时解析公有与私有域名。
+OkHttp 的 `PublicSuffixDatabase.list` 不打包：`network/BrowserNetwork.kt` 的普通与安全 DNS 客户端以及 `RendererHttp.client` 都不配置 cookie jar，沿用 OkHttp 默认的 `CookieJar.NO_COOKIES`，DoH 同时解析公有与私有域名。
 若将来启用 OkHttp CookieJar 或限制 DoH 公有／私有域名，必须恢复该依赖资产或同步替换其查询路径。

@@ -45,15 +45,15 @@
 
 ### 1.4 状态至少两个信号
 
-颜色不能是唯一的状态信号。每个状态至少有两个可感知信号：
+颜色不单独承担状态识别，每个交互状态至少组合两个可感知信号（具体 token、几何与语义见 [§3.2](#32-状态矩阵) 与各组件契约）：
 
-- 开启磁贴：浅蓝底 + 加粗标签；开关用 `checked`，翻译按钮用开启状态描述；
+- 开启磁贴：浅蓝底 + 加粗标签 + `checked` / 状态描述语义；
 - 开关：滑块位置 + 轨道颜色 + `Role.Switch`；
-- 当前标签：细描边 + 勾号 + `selected` 语义；
-- 禁用：内容 38% + 不可聚焦 + 无点击语义；
-- 焦点：外侧蓝环，与选中填充在几何上分开。
+- 当前标签：加粗描边 + 标题 `SemiBold` + `selected` 语义（见 [§4.9](#49-标签卡)）；
+- 禁用：内容降为 38% + 不可聚焦 + 无点击语义；
+- 焦点：控件外侧蓝环，与选中填充在几何上分离（见 [§3.3](#33-焦点规范)）。
 
-这些信号让色弱用户、读屏用户和键盘用户都能辨认状态，并在不同输入方式之间保持一致。
+这保证色弱、读屏和键盘用户在各类输入方式下获得一致的状态反馈。
 
 ### 1.5 界面气质
 
@@ -86,7 +86,7 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 | `surfaceContainerHigh` | `#F2F4F7` | `#24282D` | 磁贴、按钮、输入框、地址栏填充 |
 | `onSurface` | `#1B1F24` | `#ECEEF2` | 正文、图标 |
 | `onSurfaceVariant` | `#5A6270` | `#A4ABB5` | 说明、次要图标、占位符 |
-| `outline` | `#767676` | `#A6A6A6` | 当前标签的选中描边 |
+| `outline` | `#767676` | `#A6A6A6` | Material 标准组件默认描边 |
 | `outlineVariant` | `#E4E8EE` | `#3A3F46` | 容器边界、分割线 |
 | `error` | `#B3261E` | `#FFB4AB` | 错误、删除、危险动作 |
 | `onError` | `#FFFFFF` | `#690005` | `error` 填充上的文字/图标 |
@@ -104,7 +104,7 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 
 > 为什么深色 Sheet 用 `#1A1D21` 而不是页面同色：深色页面 `#121417` 上，Sheet 需要靠“表面本身更亮”来分层，而不是只靠 48% 遮罩。遮罩过重会发闷。
 
-`primary` 在浅/深色共用 `#1F6FEB`；`primaryContainer` 仍按模式取色（`#D9E5FB` / `#2A3F5D`），因为浅蓝底在深色表面会过亮。链接和弹窗文字动作使用 `linkText`：浅色 `#1D5BD6`（白底 5.97、按下态 `#E3E3E3` 4.65），深色 `#82A9F2`（`#1A1D21` 7.17、`#121417` 7.83）。`linkText` 可以放在填充控件上（静态对 `#F2F4F7` 5.41、对 `#24282D` 6.29）；填充上的按下态用下划线/透明度，不叠 12% 背景层；叠层会把浅色降到约 4.26。
+`primary` 在浅/深色共用 `#1F6FEB`；`primaryContainer` 按模式取色（浅蓝底在深色表面过亮）。链接和弹窗文字动作使用 `linkText` 以保证深浅底色对比度（实测比值统一见 [§6.1](#61-对比度关键组合)）；`linkText` 放在填充控件上时，按下态用下划线或透明度，不叠 12% 状态层（叠层会把浅色对比度压到约 4.26:1，低于正文门槛）。
 
 **连接状态**：正常 HTTPS 使用 `onSurfaceVariant` 的中性图标与准确文案，不用绿色暗示“网站可信”；HTTP / 混合内容使用 `warning`；证书异常使用 `error`。三者都配图标与文案，不只靠颜色。`secure` 只用于开发工具状态码、语法等非安全背书场景。
 
@@ -118,11 +118,9 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 |---|---|---|---|---|---|
 | **容器** | 设置分组卡、站点摘要、密码卡片 | `surfaceContainerLow` | 1dp `cardBorder` | — | 内部行可点；整卡可点时保持容器表面 |
 | **控件** | 菜单磁贴、资料库入口、底部按钮、地址栏、搜索框、主/次按钮 | `surfaceContainerHigh` | 无（焦点环除外） | 按组件契约显示填充、字重和标记 | 有 hover / pressed / focus / selected / disabled |
-| **例外：标签卡** | 标签网格 | `surfaceContainerLow` | 1dp `outlineVariant` | 1dp `outline` + 勾号 | 缩略图是内容，选中的浅蓝会污染缩略图，因此不用浅蓝填充 |
+| **例外：标签卡** | 标签网格 | `surfaceContainerLow` | 1dp `outlineVariant` | 2dp `onSurface` 描边（见 [§4.9](#49-标签卡)） | 缩略图是网页内容，浅蓝填充会污染画面，且 2dp `onSurface` 可与键盘焦点环区分 |
 
-为什么标签卡例外：标签卡的主体是网页缩略图，浅蓝填充会改变内容的颜色感知；用细描边 + 勾号既能定位当前标签，又不影响缩略图。组件注释保留这一理由，便于维护时理解它与普通磁贴的区别。
-
-说明：表中的“选中”用于可切换控件（磁贴、pill、标签卡）；普通按钮没有勾号。翻译入口额外显示当前页面的开启状态，点击仍进入面板，见 §3.6。
+说明：表中的“选中”用于可切换控件（磁贴、pill、标签卡）；普通按钮没有勾号。翻译入口额外显示当前页面的开启状态，点击仍进入面板，见 [§3.6](#36-非开关状态)。
 
 规则的使用方式：
 
@@ -175,7 +173,7 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 
 - 同心圆角：内层圆角 = 外层圆角 − 内边距，且不小于 4dp。例如 16dp 标签卡 + 4dp 内边距 → 内层 12dp。
 - 五个圆角档位由 `PureBrowserShapes`（`ui/theme/Theme.kt`）定义，组件通过 `MaterialTheme.shapes` 读取，没有组件自写圆角值。Sheet 顶角在 `BrowserSheetWindow` 取 `extraLarge` 并把底部两角置 0；Material 3 的 `AlertDialogDefaults.shape` 通过 `DialogTokens` 读取 `MaterialTheme.shapes.extraLarge`，所以 Dialog 四角也取自 `PureBrowserShapes.extraLarge`。
-- 间距与触控尺寸没有共享 token（已知例外）：各值写在组件调用点上——`browserRowToggleable` 的 `minHeight = 56.dp` 与 `browserRowSelectable` 的 `heightIn(min = 56.dp)`，`BrowserListItem` 的 56dp（双行 72dp），`BrowserTileCard` 的 `heightIn(min = 56.dp)`，`BrowserButtons` 的 `heightIn(min = 48.dp)`，`MenuSheet` 资料库入口的 `heightIn(min = 62.dp)`，`BrowserToolbar` 私有的 `ChromeActionSize = 48.dp`。调整这些值时同步本表。
+- 间距与触控尺寸没有共享 token（**已知例外**）：各值写在组件调用点上——`browserRowToggleable` 的 `minHeight = 56.dp` 与 `browserRowSelectable` 的 `heightIn(min = 56.dp)`，`BrowserListItem` 的 56dp（双行 72dp），`BrowserTileCard` 的 `heightIn(min = 56.dp)`，`BrowserButtons` 的 `heightIn(min = 48.dp)`，`MenuSheet` 资料库入口的 `heightIn(min = 62.dp)`，以及 `ui/shell/BrowserToolbar.kt` 中的 48dp 工具栏热区。调整这些值时同步本表。
 - 文字容器随系统字号增高，允许换行；不用缩小字号维持单行。
 
 ### 2.5 表面、边界与阴影
@@ -214,7 +212,7 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 | 场景 | 入场 | 退场 | 定义位置与表现 |
 |---|---|---|---|
 | Sheet 展开／收起 | `BrowserMotion.sheetArrive()`：`spring(dampingRatio 0.9, stiffness 450)`，阻尼复用 `FOLLOWING_DAMPING`，刚度为 `SHEET_ARRIVE_STIFFNESS` | `BrowserMotion.sheetDepart()`：`spring(dampingRatio 1.0, stiffness 2200)`，刚度为 `SHEET_DEPART_STIFFNESS` | `BrowserSheetWindow` 用 `SheetMotionScheme` 包住唯一的 `ModalBottomSheet(` 调用，只替换它读取的两个 motion token：`DefaultSpatial` 用于展开和下拉松手后回到原位，`FastEffects` 用于收起；其余 token 仍委托给 `MaterialTheme.motionScheme`。范围只限这个 Sheet：Sheet 之外仍用 Material 的 `spring(dampingRatio 0.9, stiffness 700)` 与 `spring(dampingRatio 1.0, stiffness 3800)`。例外：展开与下拉松手共用 `DefaultSpatial`，不能分开调；Sheet 内部读取这两个 token 的 Material 组件也跟随 Sheet 的值 |
-| Sheet 遮罩 | `spring(dampingRatio 1.0, stiffness 1600)` | 同一条 | 组件的 `Scrim`，色值取 `scrim`（浅色 32%、深色 48%） |
+| Sheet 遮罩 | `spring(dampingRatio 1.0, stiffness 1600)` | 同一条 | 组件的 `Scrim`，色值取 `scrim`（见 [§2.1](#21-颜色角色)） |
 | 同一 Sheet 中的子页 | 180ms | 140ms | `BrowserPageTransition` 在路由、设置分类、朗读选择和开发者工具详情中共用 `BrowserMotion.pageArrive()` 与 `pageReturn()`。前进从右侧轻移 `PAGE_CHANGE_DISTANCE`（24dp）并淡入，同时旧页向左淡出；每一级返回均从左侧进入；`AnimatedContent` 显式传入 `SizeTransform(clip = true)`，高度按 `BrowserMotion.sheetResize(deltaDp)` 连续变化：时长 = `SHEET_RESIZE_BASE_MS`（130ms）+ 每 dp `SHEET_RESIZE_MS_PER_DP`（0.55ms），夹在 130–450ms（`SHEET_RESIZE_MAX_MS`），缓动 `CubicBezierEasing(0, 0, .6, 1)`，顶边在所有页面保持同一速率；`contentAlignment = Alignment.BottomCenter` 固定底边、只动顶边；宽屏常驻分类切换只淡化正文 |
 | 确认、编辑弹窗 | 120ms | 100ms | 窗口动画 `res/anim/browser_dialog_enter.xml` 与 `browser_dialog_exit.xml`；画在窗口内的小表面用 `BrowserMotion.localArrive()` 与 `localDepart()`。以中心为原点从 96% 轻放大并淡入，关闭对称缩小淡出；操作立即提交一次，动画只负责显示 |
 
@@ -222,7 +220,7 @@ Pure Browser 的第一眼是白色网页画布，壳层像一条安静的边；�
 
 **遮罩**
 
-Sheet 的遮罩由 `ModalBottomSheet` 绘制，色值取 `scrim`（浅色 32%、深色 48%），铺满窗口后方，不随 Sheet 位移移动；它的显隐跟随 Sheet 的锚点状态，Sheet 收起时一起结束。组件不设置 `backgroundDimEnabled`，也不使用平台 `FLAG_DIM_BEHIND`，所以窗口出现时没有一帧额外的变暗。
+Sheet 的遮罩由 `ModalBottomSheet` 绘制，色值取 `scrim`（见 [§2.1](#21-颜色角色)），铺满窗口后方，不随 Sheet 位移移动；它的显隐跟随 Sheet 的锚点状态，Sheet 收起时一起结束。组件不设置 `backgroundDimEnabled`，也不使用平台 `FLAG_DIM_BEHIND`，所以窗口出现时没有一帧额外的变暗。
 
 **手势与中断**
 
@@ -268,7 +266,9 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 - 地址栏位置由设置决定，默认顶部；不同布局按可用空间安排导航入口。
 - 顶部模式：首页浏览态隐藏顶部地址栏，由中央搜索入口唤起；网页地址在顶部，后退、前进、主页、标签、菜单在底部。底部模式：常规手机单行依次为后退、地址、标签、菜单，三个按钮采用 48dp 热区，左右与上下各留 8dp。为给地址留出更多空间，该布局不提供前进入口；窗口 ≥600dp 时单行补齐前进与主页。常规手机单行底栏可以长按标签按钮新建标签打开主页。
-- 窗口 <360dp 或系统字号 >150%：地址独占一行，导航行按后退、前进、主页、标签、菜单均匀分布，保留完整热区；编辑地址时把两侧空间让给输入，按钮槽位、外边距和地址框间距同步平滑变化，可在中途反向。
+- `CombinedBrowserToolbar`（`ui/shell/BrowserToolbar.kt`）在窗口 <360dp 或系统字号 >150% 时切换为双排布局：地址独占一行，导航行按后退、前进、主页、标签、菜单均匀分布。
+- 底部地址栏编辑过渡由 `CombinedBrowserToolbar` 内的 `BrowserMotion.chromeSpatial()`（`visibilityThreshold = 0.001f`）统一驱动。单排按钮随槽位宽度等比缩放并淡出，双排导航行以 `Alignment.Top` 随高度变化淡出。外边距同时过渡，反向操作从当前位置继续。过渡中的按钮不接收点击、键盘焦点或读屏操作，仅在浏览态完全展开后恢复交互。
+- `BrowserToolbar` 与 `CombinedBrowserToolbar` 共用 `rememberTabSwipe`。开启 `swipeTabs` 后，识别横拖并累计到 `TabSwipeThreshold`（72dp），松手时请求切换。`switchToTab` 返回成功后才请求 `TextHandleMove` 触感。`TabCountIcon` 沿手势方向轻移后回位，初速度由 `BrowserMotion.TAB_SWIPE_VELOCITY_DP_PER_SECOND`（400dp/s）定义，使用 `chromeSpatial()`。按钮热区和网页位置保持不动。
 - 浏览态：地址栏显示网页标题；无标题时显示 URL 主机名；本地文件显示文件身份。站点真实性以连接信息为准。
 - 底部浏览态地址框在完整热区内上下各收 2dp，普通字号视觉高度为 44dp，让胶囊更轻、与导航图标更协调。布局和点击热区仍最小 48dp，文字随系统字号撑高；按压反馈裁切到可见胶囊，键盘焦点环沿可见轮廓绘制。顶部模式与地址编辑态保持最小 48dp。
 - 地址编辑：顶部和底部模式的输入框左右外边距统一为 18dp；建议面板铺满可用宽度，行内保留 16dp 留白。完整 URL、全选，保留清空和前往；不提供外侧关闭按钮。系统返回或点击网页结束编辑，读屏可使用网页背景上的「结束网址编辑」动作。输入与候选同窗口，不重建 WebView 或标签状态。
@@ -281,7 +281,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 - 证书详情集中展示网站、协议、证书身份、颁发者、有效期、SHA-256 指纹和公钥；指纹与 PEM 公钥用可选择的等宽文本，允许换行和滚动。不重复提供网站设置、通用加密说明或通用验证失败卡片；证书异常标题及具体原因保留。
 - 网页加载进度条 2dp `primary`，贴地址栏面向网页的一侧：顶部模式在下缘，底部模式在上缘；内容留白放在进度条内侧，进度条不包进地址框的 padding；加载完成隐藏。
 - 底部地址栏滚动时保持地址和按钮布局，不替换成另一排工具按钮。窄屏或大字号时分行，整组导航保持可达。应用留白与真实系统 Insets 分别计算，不人为增加系统安全区。
-- `FindBar.stacked` 在可用宽度低于 320dp，或低于 412dp 且字号超过 130% 时，将匹配状态移到输入框下方。上一项、下一项和关闭按钮保持在右侧。
+- `FindBar`（`ui/shell/FindBar.kt`）在可用宽度低于 320dp，或低于 412dp 且字号超过 130% 时，将匹配状态移到输入框下方。上一项、下一项和关闭按钮保持在右侧。
 - 顶部模式可开启「固定顶栏」，滚动不再收起地址栏；底部模式不显示此选项。网页全屏与视频全屏仍按自己的模式隐藏浏览器栏。
 
 **断点**
@@ -292,10 +292,10 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 | 600–839dp | 3 列，面板最宽 640dp |
 | ≥840dp | 4 列，面板最宽 840dp |
 
-- `BrowserBottomSheet.sheetMaxWidth` 默认取 `SheetMaxWidth`（640dp）。标签面板的例外由 `tabSheetMaxWidthDp` 和 `tabGridColumns` 决定，预览采样 `tabPreviewCapture` 复用相同断点。字号超过 `LARGE_TEXT_SCALE`（150%）时上限回到 640dp，网格内容宽度不足 600dp 显示 1 列，否则 2 列。
+- `BrowserBottomSheet` 的 `sheetMaxWidth` 参数默认取 `SheetMaxWidth`（640dp）。标签面板的例外由 `tabSheetMaxWidthDp` 和 `tabGridColumns` 决定，预览采样 `tabPreviewCapture` 复用相同断点。字号超过 `LARGE_TEXT_SCALE`（150%）时上限回到 640dp，网格内容宽度不足 600dp 显示 1 列，否则 2 列。
 - 设置、书签、密码、脚本和广告过滤等全高管理页使用 `BrowserFullscreenSheet`，按 `LocalWindowInfo.current.containerSize` 取当前窗口宽度，保留面板顶角。设置是否双栏另看 §5.4。
-- `ReaderScreen.controlsHeight` 最多占标题下方高度的一半，朗读和排版控件可纵向滚动。`ReaderStyleBar` 的最大宽度为 480dp。`QrCodeContent.codeSize` 取弹窗正文可用宽、高与 236dp 中的最小值。
-- 开发者工具的 `compactInput` 仅在控制台、可用高度不足 260dp 且输入法可见时折叠标题和页签。`DetailRow` 的字段名与长值顶部对齐。
+- `ReaderScreen`（`ui/shell/ReaderScreen.kt`）的控制区最多占标题下方高度的一半，朗读和排版控件可纵向滚动；`ReaderStyleBar` 的最大宽度为 480dp。`QrCodeDialog.kt` 中二维码边长取弹窗正文可用宽、高与 236dp 中的最小值。
+- `DeveloperTools.kt` 仅在控制台页签、可用高度不足 260dp 且输入法可见时折叠标题和页签。`DetailRow` 的字段名与长值顶部对齐。
 - 真实 Insets 处理系统栏、横向切口和键盘。布局变化保留网页与标签状态。
 
 **关闭与返回**
@@ -344,7 +344,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 | 按钮（主 / 次） | 主=`primary` 实心；次=`surfaceContainerHigh` | 8% / 12% 状态层 | 外侧 2dp ring | — | 内容 38%，不可聚焦 |
 | 常规表单输入框 | `surfaceContainerHigh`，无边框 | 触屏编辑：底色 `surfaceContainerLow` + 贴边 1.5dp `primary`；光标/选择 `primary` | 键盘焦点：外侧 2dp ring + 2dp 间隙；错误：1.5dp `error` 贴边，不叠蓝环 | — | 内容 38% |
 | 开关 | 轨道 `switchOffTrack` + 浅色 `switchOffBorder`，滑块 `switchOffThumb` + 1dp 微阴影 | 状态层叠加 | 外侧 2dp ring | 轨道 `primary`，滑块 `onPrimary` | 内容 38% |
-| 标签卡 | `surfaceContainerLow` + 1dp `outlineVariant` | 状态层 | 外侧 ring | 1dp `outline` + 勾号 | 不适用 |
+| 标签卡 | `surfaceContainerLow` + 1dp `outlineVariant` | 状态层 | 内缩 2dp `primary` ring | 2dp `onSurface` 描边 + 标题 SemiBold | 不适用 |
 | 文字链接 | `linkText` 文字 | 下划线/透明度；填充上不叠 12% 背景层 | 2dp ring（如可聚焦） | — | 38% |
 
 - 状态层用 `onSurface` 的 8%（悬停）/ 12%（按下）；蓝色只留给“持续选中”和“焦点”。
@@ -358,7 +358,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 - 形状：控件外侧的 **2dp `primary` ring**，与控件边缘留 **2dp 间隙**。
 - 位置：只在控件外侧；焦点与边框、填充在几何上分开。固定圆角外扩时边界与圆角半径同步增加，百分比圆角仍按控件轮廓计算。开关外环贴合 48×28dp 轨道，不沿 48dp 触控热区绘制。
 - 实现：环在控件外侧占 **4dp**（2dp 环 + 2dp 间隙），**不占布局测量空间**；必须不被父容器或控件自身裁切，并能与选中填充同时出现。卡内贴边行的例外处理见 §7.2。
-- 对比度：ring 对**外侧父表面** ≥ 3:1（`#1F6FEB` 对白 4.63:1，对深色 Sheet `#1A1D21` 3.65:1、深色卡片 `#1F2227` 3.44:1；深色下比浅色暗，但仍过 3:1）。
+- 对比度：ring 对**外侧父表面** ≥ 3:1（各背景实测比值见 [§6.1](#61-对比度关键组合)）。
 - 选中项获得焦点时：内部选中状态与外侧蓝环同时存在，这是正确的；两者不能互相替代。
 - 输入框的触屏编辑态不是焦点环：触屏用贴边 1.5dp 蓝边；只有键盘/辅助技术才用外环，见 §4.6。
 - 焦点不能被 Cookie 横幅、IME、底部 Sheet 遮挡；出现时滚动到可见区域。
@@ -377,7 +377,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 ### 3.5 选中
 
 - 可切换控件开启时采用 `primaryContainer` 填充与 SemiBold 标签，图标与文字颜色保持稳定。菜单磁贴用这组变化表达状态，右侧留白；可切换 pill 另有 18.dp `onPrimaryContainer` 勾号图标。
-- 浅蓝底对灰底只有 1.15:1，需配合字重与明确的开关语义。菜单追求简洁，字重差异是其非颜色视觉线索；标签卡、pill 和选择列表保留各自的勾号。
+- `primaryContainer` 对灰底对比度仅 1.15:1（见 [§6.1](#61-对比度关键组合)），因此配合字重与开关/选择语义作为非颜色线索；标签卡例外见 [§4.9](#49-标签卡)，pill 和选择列表保留各自勾号。
 - 选中项带 `selected` 或 `checked` 语义，使读屏能够报告当前状态。
 - 可切换控件再次点击应关闭；用 `Role.Switch` 或 `toggleable`；一次性动作才用 `Role.Button`。
 
@@ -437,23 +437,23 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 | 危险动作 | `error` 文字/图标，不加红底 | 删除、退出 | 按需 |
 | 文字动作 | `linkText` 文字，无底色 | Dialog 确认、链接 | Dialog 内可多个 |
 
-- 主按钮白字只有 4.63:1，文字保持 14sp 以上、Medium 以上，不使用细体。
+- 主按钮白字对比度接近正文下限（见 [§6.1](#61-对比度关键组合)），文字保持 14sp 以上、Medium 以上，不使用细体。
 - 主按钮不用于 Dialog 的普通确认动作；Dialog 用 `linkText` 文字动作，避免一个遮罩层里出现第二个实心蓝。安全阻断弹窗是例外，见 §4.8。
 - 弹窗的确认文字用 `linkText`，深色模式下仍能读清；取消或关闭用 `onSurfaceVariant`，破坏性操作用 `error`。
 - 危险动作用 `error` 文字/图标；只有阻断性确认弹窗可作为唯一主操作使用实心填充。
-- 标题行里「清除全部／清空」这类影响整个列表的动作使用纯文字动作（`BrowserTextButton`，`destructive` 时用 `error`）：纯图标会和批量删除撞语义，文字承担区分。标签统一为「清空」，下载页用「清除」——它只清已结束记录。批量动作同样用文字，所以同一页上"删掉一批"只有一种形式。
+- 标题行里「清除全部／清空」这类影响整个列表的动作使用纯文字动作（`BrowserTextButton`，`destructive` 时用 `error`）：纯图标会和批量删除撞语义，文字承担区分。标签页使用「清空」。下载列表通过多选删除已完成和失败的记录，批量动作也用文字。
 
 ### 4.6 输入框 / 搜索框
 
 - 使用现有 `BrowserTextField` / `LibrarySearchField`，不自建 M3 `OutlinedTextField` 的 56dp 默认样式。
-- 脚本源码使用原生多行编辑控件，全文连续滚动，仅高亮可见区域，支持系统选择、复制和输入法组合输入。编辑区占据页面大半高度，因此错误集中在字段下方，用警示图标、具体原因和读屏提示引导修正。只读时标题栏右侧显示「编辑」；进入编辑后同一位置改为「预览」，点它校验当前内容并进入安装预览。从预览「返回编辑」（`script_continue_editing`）和旋转、分屏调整都属于同一次编辑。有待处理的 `ScriptEditorExit.pending` 时先等待操作与校验结束（`!busy`），仅在 `ScriptEditorExit.changed` 为真（`Source.text != Source.opened`）时显示 `BrowserConfirmDialog`，默认可「继续编辑」（`script_keep_editing`），明确选择破坏性动作「放弃修改」（`script_discard_confirm`）才丢弃。源码不写入持久草稿，例外见[用户脚本](features.md#用户脚本)。键盘上方的空间留给源码和错误提示。
+- 脚本源码使用原生多行编辑控件，全文连续滚动，仅高亮可见区域，支持系统选择、复制和输入法组合输入。编辑区占据页面大半高度，因此错误集中在字段下方，用警示图标、具体原因和读屏提示引导修正；键盘上方空间留给源码和错误提示。只读／编辑切换、预览返回与未保存退出确认的行为归属见[用户脚本](features.md#用户脚本)。
 - 表面 `surfaceContainerHigh`；胶囊（搜索）或 16dp（表单）；无默认边框。
 - 触屏编辑：背景从 `surfaceContainerHigh` 切为容器色 `surfaceContainerLow`，贴边 1.5dp `primary` 描边。
 - 键盘焦点：外侧 2dp `primary` ring + 2dp 间隙；触屏编辑不画外环。
 - 常规表单字段以 1.5dp `error` 边和错误文字标出需要修正的位置。
 - 表单标题在输入前后都可见。资料库搜索在空白时显示垂直居中的提示，输入和提示共用同一基线，读屏名称在输入后继续保留。
 - 资料库区分尚无保存内容与搜索无匹配，避免让筛选结果看起来像数据已被清空。
-- 脚本源码页 `UserScriptSourceSheet` 在标题栏下方直接展开 `FindBar`，保留「编辑」或「预览」动作。查找栏一次展开或收起，避免逐帧改变编辑区高度。`sourceMatches` 在全文定位，`MatchHighlight` 标记可见匹配和当前项，`revealOffset` 将当前项滚入视口。
+- 脚本源码页 `UserScriptSourceSheet`（`ui/settings/UserScriptSourceSheet.kt`）在标题栏下方直接展开 `FindBar`，保留「编辑」或「预览」动作；查找栏一次展开或收起，避免逐帧改变编辑区高度，并在全文定位匹配后高亮可见项、将当前项滚入视口。
 - 本地文本查找期间暂时收起文件名导航标题，关闭查找后恢复；原文／预览切换、复制和查找操作保持可达，避免长文件名与键盘挤占正文视口。
 - 光标/选择用 `primary`；聚焦用环，填充色不表示焦点。
 - 读屏能从字段获取与可见提示一致的错误原因。
@@ -476,7 +476,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 ### 4.8 Sheet / Dialog
 
 - 表面 `surfaceContainer`；顶部 28dp 圆角；底部贴边。全屏管理页例外，发布 `surface`（`ui/shell/BrowserSheetWindow.kt`）。
-- 遮罩：浅色 32%，深色 48%；无投影。
+- 遮罩色值与无投影规则见 [§2.5](#25-表面边界与阴影)。
 - 顶部拖拽把手 32×4dp，`onSurfaceVariant` 40%，由 app 绘制（Material 3 的默认把手是满不透明度，并带 Tooltip 与点击关闭）；全屏管理页不显示把手。
 - **已知例外**：只允许“通过把手下拉关闭”无法用 Material 3 实现，已按当前解析的 `androidx.compose.material3:material3` 1.5.0（`app/gradle.lockfile`）复核：1.5.0 的 `ModalBottomSheet` 仍只有 `sheetGesturesEnabled` 整体开关，`dragHandle` 仍是不带拖拽参数的插槽（`BottomSheetDefaults.DragHandle` 签名与 1.4.0 相同），`SheetState` 的 `anchoredDraggableState`、`offset`、`animateTo`、`snapTo` 仍是内部 API（1.5.0 另有同为内部的 `anchoredDrag`；`settle` 已不在 `SheetState` 上），没有只让把手跟手的公开入口。复核依据是 Gradle 缓存中解析到的 `material3-android` 1.4.0 与 1.5.0 AAR 的公开签名（`ModalBottomSheetKt`、`SheetState`、`BottomSheetDefaults`），未做设备手势验证。半屏抽屉默认整面可下拉。网站设置的长表单通过 `SiteFormScroll` 接住顶部剩余的下拉位移和速度，快速回滚到首项时保留草稿和面板。标题及底部操作区仍可下拉关闭。
 - 标题 20sp SemiBold；内容左右 16dp；底部操作区不嵌套滚动。复选框与文字保留 8dp 间距；开关行只有一个切换语义。脚本卡的独立操作见 §4.7。
@@ -489,9 +489,10 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 ### 4.9 标签卡
 
 - 容器样式：`surfaceContainerLow` + 1dp `outlineVariant`，16dp 圆角。
-- 选中：1dp `outline` + 勾号；**不用浅蓝填充**（保护缩略图颜色）。
-- 缩略图背景 `recessedWell`，外缘 0.5dp `cardBorder` 细边；当前标签有 `selected` 语义。
-- 关闭按钮是独立热区（48dp），与整卡点击分开；`TabsSheet` 顶栏提供清空操作，卡片支持滑动关闭。打开时 `LazyGridState` 按当前标签所在行定位，搜索结果从首行开始。滑动关闭露出的区域用中性底色和 `error` 图标，不铺红底；缩略图的源裁切与卡片显示均以可见画面中心对齐。
+- `TabsSheet.kt` 的 `TabGridCard` 始终在标题旁保留 `Favicon`，无图标时的首字母占位使用 `clearAndSetSemantics {}`。选中卡片使用 2dp `onSurface` 描边、标题 `FontWeight.SemiBold` 与 `selected` 语义，不使用勾号。
+- 缩略图背景 `recessedWell`，外缘 0.5dp `cardBorder` 细边。
+- 标题行尾保留 48dp 独立热区（内含 28dp 圆底图标），与整卡点击分开：普通标签为关闭按钮（`ic_ui_close`，`cd_close_tab`），已固定标签（`TabState.pinned`）原地切换为解除固定按钮（`ic_ui_pin`，`cd_unpin_tab`，`onSurface`）。长按整卡直接切换固定状态，触发 `HapticFeedbackType.LongPress` 并弹出状态提示；固定卡在无障碍语义中附带 `tab_pinned_state`，并禁用 `SwipeToDismissBox` 双向滑动关闭。
+- `TabsSheet` 顶栏「清空」跳过已固定标签；打开时 `LazyGridState` 按当前标签所在行定位，搜索结果从首行开始。滑动关闭露出的区域用中性底色和 `error` 图标，不铺红底；缩略图的源裁切与卡片显示均以可见画面中心对齐。
 
 ### 4.10 列表多选
 
@@ -499,10 +500,10 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 - **行尾固定槽位。** `LibraryItemTrailingSlot`（`ui/shell/LibraryItemSelection.kt`）是一个固定边长的方框，默认 48dp；正常模式放该行原有的尾部操作，多选模式放复选框。存储页的行尾没有操作，槽位用 24dp。
 - **行的几何不变。** 文字列是 `weight(1f)`，它的同级节点在两种模式下都是常量：固定槽位、常量行首槽位，以及下载页为暂停／继续保留的 48dp 占位。文字不会重新换行，行高不变。
-- **书签是唯一例外。** 它在行首保留拖拽手柄，两种模式同宽，正常模式也能拖拽排序。搜索词非空时隐藏手柄。`BookmarksSheet` 的 `largeText` 在 `fontScale > 1.3f` 时允许文件夹名、书签名、网址和搜索结果路径完整换行。
+- **书签是唯一例外。** 它在行首保留拖拽手柄，两种模式同宽，正常模式也能拖拽排序。搜索词非空时隐藏手柄。`BookmarksSheet` 在 `fontScale > 1.3f` 时允许文件夹名、书签名、网址和搜索结果路径完整换行。
 - **全选行在搜索框下方。** `LibrarySelectAllRow` 只在多选时出现，复选框和「全选」共用 `Role.Checkbox`，最小高 48dp。下载面板底部对齐，内容增多时向上生长。
-- **批量动作沿用标题区**（存储页在控件行）。`DownloadsSheet` 用 `inlineWidth` 比较标题、返回键和当前动作所需的宽度。空间不足时，`BrowserSheetHeader` 的标题允许换行，动作在下方用 `FlowRow` 靠右排列。
-- **批量动作用文字**，与标题行的清除动作同一形式。列表里不显示已选中数量——删除确认弹窗会写明数量。
+- **批量动作沿用标题区**（存储页在控件行）。`DownloadsSheet` 按标题、返回键和当前动作所需宽度判断是否单排容纳；空间不足时，`BrowserSheetHeader` 的标题允许换行，动作在下方用 `FlowRow` 靠右排列。
+- **批量动作用文字**。多选后使用「删除」，确认弹窗写明数量，列表里不重复显示。
 - `LibrarySheetLayout` 供标签、密码、历史和书签共用。列表优先预留 `min(LibraryListReserve, 可分配高度 / 2)`，其中 `LibraryListReserve` 为 128dp。顶部控件放不下时可独立滚动，历史列表低于该高度时日期随记录滚动。
 
 ---
@@ -513,7 +514,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 ### 5.1 首页
 
-首页用蓝色星球和快捷方式组织内容，最大宽 520dp。顶部模式的中央搜索框有两个独立操作区。点击搜索提示或浅底细边的引擎标签，在顶部编辑地址；最右侧的 22dp 扫码图标有独立的 48dp 热区，直接打开扫码页。引擎标签始终位于搜索提示右侧，提示和引擎名各自单行显示，过长时省略。底部模式在底栏地址框提供搜索和扫码。编辑时下方以不透明的 `surface` 表面承载建议，退出编辑后恢复首页。`HomeDashboard` 和地址候选 `SmartSuggestions` 避开横向系统栏与切口。快捷方式在可用宽度小于 `fourColumnWidth`（248dp）或字号超过 150% 时从四列降至两列，空快捷区显示加号。短窗口的顶部留白取 `min(96dp, maxHeight / 5)`。
+首页用蓝色星球和快捷方式组织内容，最大宽 520dp。顶部模式的中央搜索框有两个独立操作区。点击搜索提示或浅底细边的引擎标签，在顶部编辑地址；最右侧的 22dp 扫码图标有独立的 48dp 热区，直接打开扫码页。引擎标签始终位于搜索提示右侧，提示和引擎名各自单行显示，过长时省略。底部模式在底栏地址框提供搜索和扫码。编辑时下方以不透明的 `surface` 表面承载建议，退出编辑后恢复首页。`HomeDashboard` 和地址候选 `SmartSuggestions` 避开横向系统栏与切口。快捷方式在可用宽度低于四列最小宽度（248dp）或字号超过 150% 时从四列降至两列，空快捷区显示加号。短窗口的顶部留白取 `min(96dp, maxHeight / 5)`。
 
 ### 5.2 菜单
 
@@ -530,7 +531,7 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 ### 5.3 标签
 
-标签网格列数见 §2.8。标签和密码页共用 `ThumbZoneLibrarySheet`，搜索在标题下方，主按钮默认置底。可用高度不足 `PinnedActionMinHeight`（280dp）时，主按钮进入顶部滚动区。当前标签用中性细框、勾号和 `selected` 表达，“新建标签”是该面板唯一实心蓝 CTA。
+标签网格列数见 [§2.8](#28-浏览器壳层与响应式)，单卡状态与固定操作见 [§4.9](#49-标签卡)。标签和密码页共用 `ThumbZoneLibrarySheet`，搜索在标题下方，“新建标签”是该面板唯一实心蓝 CTA，默认置底；可用高度不足 `PinnedActionMinHeight`（280dp）时，主按钮进入顶部滚动区。
 预览保留网页比例，允许裁切；捕获时先按卡片比例裁切，再按显示像素等比采样，不压缩单边尺寸，也不固定使用低分辨率截图再放大。
 
 ### 5.4 设置
@@ -552,16 +553,9 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 - 媒体页始终保留后台播放和默认速度；增强播放关闭时收起专属手势设置并保留其值。脚本页仅在修改成功后提示刷新，兼容性与无痕提示按实际场景显示。
 - 脚本管理用组标题标明实际在本页运行、其他已启用和已停用的脚本，只显示有内容的分组。停用项保留可读的名称和可用操作，卡内可直接查看源码、详情或执行当前页注册的命令。
 
-菜单和设置默认让标题、按钮独立表达操作，能省去的小字不保留；短数量和状态优先放在行尾。先改清楚操作名称，仍容易误解时才补一句说明。隐私、覆盖、费用等信息不自动成为常驻提示，只说明操作名称无法表达且会影响这次操作的后果，不重复列举范围或实现过程。输入格式保留必要示例；错误提示说明当前问题和可执行的下一步。协议握手、内部回退、开发要求和测试口径由工程文档解释。
+**面向用户写界面文案**：菜单和设置默认让标题、按钮独立表达操作，能省去的小字不保留；动态数量和短状态优先紧凑地放在行尾。只有操作名称仍容易误解、且会影响本次操作后果时，才补一句说明；不因涉及隐私、覆盖或费用就自动铺陈常驻提示。输入格式保留必要示例；错误提示说明当前问题与可执行的下一步。实现细节、内部回退与验收口径留在工程文档，不放进产品界面。
 
-阅读以独立全屏界面显示原文，收起地址栏和浏览器导航，顶部保留返回与阅读菜单，底部提供排版和朗读操作。正文连续滚动，工具栏占据独立空间，避免大字号时遮住末尾内容。已翻译网页仍可进入阅读；退出时回到原网页，保留翻译、滚动位置和表单状态。阅读内部不提供整页翻译，选中文字仍可翻译；提取失败留在原网页并提示。翻译浮条按实测高度让投屏按钮和提示条避让。
-
-普通网页通过更多工具中的「朗读正文」、阅读工具栏通过「朗读」打开同一控制面板。面板按文章／段落、播放控制、语音设置排列，内容可滚动且操作按钮随字号换行；倍速沿用滑块，音色按语言分组并复用设置单选行与分隔线。音色和引擎选择页从顶部开始，返回时保留控制面板的滚动位置。
-
-朗读任务存在时，网页和阅读页底部显示同一迷你控制栏，提供标题／状态、播放／暂停、停止；点击标题展开控制面板。控制栏独立占据空间，不遮盖正文或浏览器导航，编辑网址和键盘出现时暂时收起。退出阅读与停止朗读分开；停止后关闭面板并移除控制栏。阅读正文用底色及下划线标出当前段落，暂停保留定位，停止清除；不强制滚动正文。
-音色默认依据正文语言选择可用离线音色，语言未知或缺失音色时提供选择及安装入口，不以应用语言替代正文语言。
-在线音色标明联网性质，并在明确选择时说明正文处理的隐私影响；引擎内部参数和合成实现不放进产品界面。
-音色以语言与地区命名，同语言的多个音色按引擎标识排序编号，搜索不改变编号；保留在线／离线标记。搜索复用资料库搜索框及清除按钮，无匹配时显示空态。引擎不可用时优先说明引擎问题，避免同时提示用户选择不存在的音色。
+阅读与朗读的布局边界：独立阅读页全屏显示原文、收起地址栏与导航，底部工具栏占据独立空间以免大字号遮盖末尾内容；翻译浮条按实测高度让投屏按钮和提示条避让。朗读控制面板按文章／段落、播放控制、语音设置分组，音色与引擎选择页复用设置单选行并从顶部开始，返回保留播放面板滚动位置；迷你控制栏在网页和阅读页底部独立占位，编辑网址或键盘弹出时收起。完整功能行为与离线音色策略见[阅读模式与打印](features.md#阅读模式与打印)。
 
 ### 5.5 密码
 
@@ -577,9 +571,9 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 下载前要确认文件来自哪里、将写到哪里。文件名可编辑；来源与大小放在同一张只读信息卡，来源标签用次要色 `labelMedium`，下一行的来源值用正文色 `bodyMedium`，大小用次要色 `bodySmall`。分行让较长的来源值也能使用整行宽度，最多显示两行。保存位置使用浅底可选行，整行可点，目录名靠左，右侧的下拉箭头提示可以更换。弹窗内容可滚动，弹出键盘时文件名与操作仍可达。展开时标出选中目录，并将「选择其他文件夹」放在目录选项之后。取消选择或授权失败保留原有效目录，错误在目录行下方用带图标和读屏提示的消息显示。确认与取消使用弹窗文字动作。
 
-取消只代表这一次不下载，不再记录拦截项。同一来源连续取消第二次之后，单独弹出一个窗口询问是否不再询问这个网站的下载（样式同外部应用弹窗）：选「阻止」把该来源的下载权限写成阻止，选「暂不」什么都不写并清掉这次计数；成功下载一次同样清掉计数。下载确认弹窗里没有勾选。同一个文件仍在下载时再次触发，改用轻量弹窗 `DownloadAgainDialog`：只有问题和「再次下载／跳过」，不带文件名编辑、来源、大小和目录选择。同一文件的确认弹窗还开着时重复触发保持静默；另一个下载正在等待确认、或这个页面已多次触发下载时，各有一条说明原因的提示。
+下载确认弹窗内不放额外勾选；同一文件仍在下载时改用轻量弹窗 `DownloadAgainDialog`（仅问题与「再次下载／跳过」），连续取消的站点阻止询问复用外部应用弹窗样式（完整触发与权限规则见[保存位置与确认](features.md#下载与打开文件)）。
 
-`DownloadsSheet` 的 `scrollControls` 在内容区低于 360dp 时把搜索、全选和筛选放入列表，`largeText`（字号超过 130%）时门槛为 480dp。`scrollHeader` 在低于 160dp 时让标题和动作一起滚动，大字号且动作分行时门槛为 272dp。展开通知定位记录时计入列表前的控件项。
+`DownloadsSheet`（`ui/download/DownloadsSheet.kt`）在内容区低于 360dp（字号 >130% 时 480dp）时把搜索、全选和筛选放入列表滚动；低于 160dp（大字号且动作分行时 272dp）时标题和动作一起滚动。展开通知定位记录时计入列表前的控件项。
 
 ---
 
@@ -615,18 +609,20 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 ### 6.2 非颜色线索
 
-- 选中：菜单开关使用 SemiBold 与 `checked`，翻译按钮按 §3.6 表达开启状态；pill、标签卡和选择列表保留勾号及对应选择语义。
-- 开关：滑块位置 + 轨道 + `Role.Switch`。
-- 焦点：外侧 ring，形状与选中不同。
-- 错误：具体文字、可读语义，以及适合字段大小的图标或边框（§4.6）。
-- 链接：`linkText` 文字；正文内链接加下划线，避免只靠颜色。
+状态线索汇总（各组件具体几何与 token 以 [§3.2](#32-状态矩阵)、[§3.6](#36-非开关状态) 及 §4 为准）：
+
+- 选中：菜单开关用 SemiBold + `checked`，翻译入口按 [§3.6](#36-非开关状态)，标签卡按 [§4.9](#49-标签卡)，pill 和选择列表保留勾号与选择语义；
+- 开关：滑块位置 + 轨道形态 + `Role.Switch`；
+- 焦点：控件外侧蓝环，与选中填充几何分离；
+- 错误：具体文字、可读语义与错误边框/图标（[§4.6](#46-输入框--搜索框)）；
+- 链接：`linkText` 文字，正文内链接另加下划线。
 
 ### 6.3 触控、字号、语义
 
 - 所有可点元素 ≥48×48dp；设置行最小高 56dp，独立导航行的适用范围见 §2.4。
 - 200% 字号下标题、正文和按钮用 `heightIn` 容纳内容。验收以内容可读、操作可达、输入正常为准，允许换行、分行和滚动。滚动边缘暂时露出半行，只要能滚动完整查看，就不算裁切缺陷。
 - 每个可点元素有可读名称；可见文字与无障碍名称一致（label-in-name）。
-- 提示条以无操作按钮 `FEEDBACK_SHORT_MS`（2 秒）、有操作按钮 `SnackbarDuration.Long`（当前 10 秒）为基础时长，并遵循系统无障碍推荐阅读时间；重要结果也保留这项阅读支持。
+- 提示条以无操作按钮 `FEEDBACK_SHORT_MS`（2 秒）、有操作按钮 `FEEDBACK_LONG_MS`（10 秒）为基础时长，并由根级 `SnackbarAutoDismiss` 单次计时（遵循系统无障碍推荐阅读时间），跨窗口交接不重置剩余时长；普通瞬态提示在被新弹窗/面板覆盖或所属面板关闭时直接收起（不迁移、不重放），操作型（如撤销）与重要结果始终由顶层活动窗口承接展示，避免被面板或阅读器遮挡。
 - 开关/单选/动作使用正确 `Role`（搜索引擎行保持 `Role.RadioButton`，页签保持 `Role.Tab`）；每个交互行或卡片至多一个覆盖主体的主动作，辅助操作独立命名、独立聚焦和触发且触控目标至少 48dp（不向主体冒泡）。焦点顺序遵循阅读与操作顺序，行尾辅助操作通常跟随主体；DOM 行首展开、书签拖动、油猴脚本卡开关与 pill（见 §4.7）、下载多选（见 §4.10）、标签卡关闭按钮（见 §4.9）保留各自的布局位置与角色例外。
 - 焦点可见、不被遮挡；出现时滚动到可视区。
 
@@ -684,37 +680,11 @@ Material 下拉菜单、Tooltip、涟漪、滑块与系统窗口可沿用自身�
 
 ### 7.2 组件状态示例与实现注记（不复述 token 值）
 
-实现注记只处理绘制/手势，不改变 §3 的状态含义：
+实现注记只记录绘制与手势边界，颜色和几何定义统一见 §2–§4：
 
-- 焦点环用 `drawWithContent` 外扩 4dp；绘制修饰符位于控件自身 `clip` 的外层，父级滚动容器留裁切余量（`LibrarySheetLayout` 的滚动区与内容横向内边距为 4dp，`ThumbZoneLibrarySheet`、书签与历史面板外层用 12dp，合计保持 16dp）。卡内贴边行被 `Surface` 裁切时，改用行内 2dp 描边或放开卡片 `clip`。
-- `BrowserSwitch` 使用 48dp 方形热区、48×28dp 轨道和 22dp 滑块。`thumbOffset` 在 3dp 和 23dp 间按 `BrowserMotion.chromeSpatial()` 过渡。`onCheckedChange` 为空时由外层提供操作目标和语义。独立开关用 `Role.Switch`，停用时保留状态和 `disabled()` 语义。
+- 焦点环由 `Modifier.browserFocusRing`（`ui/components/FocusRing.kt`，基于 `Modifier.Node` 的 `DrawModifierNode`）外扩 4dp 绘制；修饰符挂在控件自身 `clip` 外层，父级滚动容器预留裁切余量（`LibrarySheetLayout` 滚动区与内容横向内边距 4dp，`ThumbZoneLibrarySheet`、书签与历史面板外层 12dp，合计保持 16dp）。卡内贴边行被 `Surface` 裁切时，改用行内 2dp 描边或放开卡片 `clip`。
+- `BrowserSwitch`（`ui/components/BrowserSwitch.kt`）滑块位移在 3dp 与 23dp 间按 `BrowserMotion.chromeSpatial()` 过渡；`onCheckedChange` 为空时由外层行提供点击目标与 `Role.Switch` 语义，停用时保留开关状态与 `disabled()` 语义。
 - 网页下拉刷新沿用 AndroidX `SwipeRefreshLayout` 的默认 64dp 目标偏移（`DEFAULT_CIRCLE_TARGET`；`DRAG_RATE=0.5`，手指行程约 128dp 加 touchSlop）和圆形指示器。弧线取 `MaterialTheme.colorScheme.primary`，底盘取 `surfaceContainer`，随浅／深色自动切换；指示器只在从网页顶部开始的有效下拉期间出现，松手后交给浏览器现有加载进度条，不另画一套进度。普通加载、开关关闭、横向转折、手势取消和页面替换时立即复位；松手动画期间的轻点或下拉不会替换已释放的刷新目标。
-
-```kotlin
-// BrowserTileCard 的状态映射（伪代码）
-val container = when {
-    !enabled -> colorScheme.surfaceContainerHigh          // 背景不变
-    selected -> colorScheme.primaryContainer              // 浅蓝只给选中
-    else -> colorScheme.surfaceContainerHigh
-}
-val content = if (enabled) colorScheme.onSurface else colorScheme.onSurface.copy(alpha = 0.38f)
-val iconTint = if (enabled) colorScheme.onSurfaceVariant else content
-// 开启标签 weight = SemiBold；保留 checked 语义；右侧留白
-```
-
-```kotlin
-// BrowserSwitch：自绘 48×28dp / 22dp；使用 colorScheme.primary / onPrimary
-// 关闭态：track = BrowserColors.switchOffTrack, border = BrowserColors.switchOffBorder（浅色）, thumb = BrowserColors.switchOffThumb,
-// 1dp elevation（Modifier.shadow(1.dp, CircleShape)）。
-```
-
-```kotlin
-// 焦点环：2dp primary 描边，外侧 2dp 间隙；用 drawWithContent 外扩绘制
-// 环位于控件自身 clip 的外层；卡内贴边行改用行内 2dp 描边或放开卡片 clip
-// 不改变布局尺寸；父级滚动容器留出裁切余量（示意代码）
-Control(Modifier.browserFocusRing(MaterialTheme.shapes.small))
-// browserFocusRing 由项目实现（ui/components/FocusRing.kt）：按控件外扩 4dp 绘制，父容器不能 clip
-```
 
 ### 7.3 实现边界
 
@@ -730,13 +700,13 @@ Control(Modifier.browserFocusRing(MaterialTheme.shapes.small))
 ## 8. 设计决策（为什么这样定）
 
 1. **一个主蓝，一个链接明度档。**
-   更深的传统主蓝在深色卡片只有 2.67:1、磁贴 2.48:1；`#1F6FEB` 对白 4.63、对深色表面 3.20–3.98，能覆盖按钮/开关/焦点。白字 4.63 接近下限，因此文字链接用 `linkText`：浅色 `#1D5BD6`、深色 `#82A9F2`。
+   更深的传统主蓝在深色卡片只有 2.67:1、磁贴 2.48:1；`primary` 能同时满足按钮、开关和深浅表面的非文本焦点环下限，但白字对比度接近 4.5:1 下限，因此文字链接拆出明度更优的 `linkText`（具体色值与比值见 [§2.1](#21-颜色角色) 与 [§6.1](#61-对比度关键组合)）。
 
 2. **容器用边界，控件用填充；标签卡例外。**
-   容器承载信息，需要边界；控件可按下，需要填充。设置卡保留白卡层次；菜单磁贴用填充；标签卡的主体是网页缩略图，浅蓝填充会污染内容，所以当前标签只用 1dp `outline` + 勾号。菜单磁贴以浅蓝与字重区分开关，右侧留白；较紧凑的选择控件保留勾号。所有选择状态均提供对应语义。
+   容器承载信息需要边界，控件可按下需要填充；标签卡主体是网页缩略图，浅蓝填充会污染画面，因此选中改用 `onSurface` 加粗描边（见 [§4.9](#49-标签卡)）以避开键盘蓝环。菜单磁贴以浅蓝和字重表达状态，右侧留白；紧凑选择控件保留勾号。
 
 3. **关闭态开关无装饰环，键盘焦点仍可见。**
-   深灰滑块对比度高，但像滑杆/禁用；无环形用浅轨道 + 白滑块 + 1dp elevation，状态由位置、阴影和语义表达。
+   深灰滑块对比度虽高但易与禁用态或滑杆混淆；无环形设计靠浅轨道、白滑块、1dp 微阴影与位置/语义表达状态。
 
 4. **错误色用 M3 error。**
-   统一 `#B3261E` / `#FFB4AB`，`onError` 随 error 定义，不再引入第二套红。
+   全应用统一复用 M3 `error` / `onError`，不引入第二套红色体系。

@@ -19,7 +19,6 @@ import com.purebrowser.download.DownloadMetadata
 import com.purebrowser.download.DownloadMetadataStore
 import com.purebrowser.download.DownloadStatus
 import com.purebrowser.filter.NativeFilter
-import com.purebrowser.migration.PackageMigration
 import com.purebrowser.tabs.BrowserSessionState
 import com.purebrowser.tabs.TabManager
 import org.json.JSONArray
@@ -376,7 +375,7 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
         kotlinx.coroutines.runBlocking { app.secureDns.awaitApplied() }
         val tabPrefsName = "normal_tabs"
         val tabs = targetContext.getSharedPreferences(tabPrefsName, Context.MODE_PRIVATE)
-        val migration = PackageMigration.preferences(targetContext)
+        val migration = targetContext.getSharedPreferences("package_migration", Context.MODE_PRIVATE)
         val oldTabs = tabs.all
         val oldMarker = migration.all["restore_tabs"]
         val launch = Intent(targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

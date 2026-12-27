@@ -81,7 +81,7 @@ internal class BrowserWebViewClient(
         /** The new document has painted; anything the previous document showed may be dropped. */
         fun onPageCommitVisible(url: String) {}
         fun onHistoryUpdated(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-        fun onPageError(url: String, code: Int, description: String)
+        fun onPageError(url: String, code: Int, description: String, isPost: Boolean = false)
 
         /** A response with an error status (for developer tools), for that exact WebView. */
         fun onNetworkHttpError(
@@ -215,20 +215,30 @@ internal class BrowserWebViewClient(
         request: WebResourceRequest,
         error: WebResourceError,
     ) {
+        handleResourceError(view, request, error.errorCode, error.description?.toString().orEmpty())
+    }
+
+    internal fun handleResourceError(
+        view: WebView,
+        request: WebResourceRequest,
+        errorCode: Int,
+        description: String,
+    ) {
         if (!listener.isCurrentWebView(view)) return
         listener.onNetworkResourceError(
             view,
             request,
-            error.errorCode,
-            error.description?.toString().orEmpty(),
+            errorCode,
+            description,
         )
         // Subresource failures are normal and constant (blocked ads, dead trackers).
         // Only a main-frame failure is worth telling the user about.
         if (!request.isForMainFrame) return
         listener.onPageError(
             request.url.toString(),
-            error.errorCode,
-            error.description?.toString() ?: "",
+            errorCode,
+            description,
+            isPost = request.method.equals("POST", ignoreCase = true),
         )
     }
 

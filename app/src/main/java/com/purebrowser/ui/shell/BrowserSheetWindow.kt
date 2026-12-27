@@ -166,6 +166,7 @@ internal fun BrowserSheetWindow(
     chrome: SheetChrome,
     onDismissRequest: () -> Unit,
     hidden: Boolean = false,
+    exiting: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     // Read outside the dialog: older Android versions can report zero system insets inside one.
@@ -224,9 +225,14 @@ internal fun BrowserSheetWindow(
                 ApplySheetSystemBars(window)
                 SheetWindowHidden(window, hidden)
             }
-            val feedbackOwner = rememberSnackbarWindow(visible = !hidden)
+            var hasExpanded by remember(sheetState) { mutableStateOf(false) }
+            if (sheetState.currentValue == SheetValue.Expanded) hasExpanded = true
+            // targetValue changes as soon as a drag crosses the dismiss threshold; the gesture
+            // can still spring back. Keep snackbar ownership until the sheet is actually hidden.
+            val active = !hidden && !exiting && sheetOwnsSnackbar(hasExpanded, sheetState.currentValue, sheetState.targetValue)
+            val feedbackOwner = rememberSnackbarWindow(visible = active)
             CompositionLocalProvider(
-                LocalSnackbarWindowOwner provides feedbackOwner,
+                LocalSnackbarWindowOwner provides (if (active) feedbackOwner else InactiveSnackbarOwner),
                 LocalSheetInsets provides contentInsets,
                 content = content,
             )
@@ -297,6 +303,10 @@ private fun BrowserSheetDragHandle() {
         )
     }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+internal fun sheetOwnsSnackbar(hasExpanded: Boolean, current: SheetValue, target: SheetValue): Boolean =
+    !hasExpanded || current != SheetValue.Hidden || target != SheetValue.Hidden
 
 /** The snackbar of the topmost window; it overlays the route instead of extending the sheet. */
 @Composable
@@ -387,7 +397,8 @@ private fun StandaloneSheet(
             chrome = chrome,
             // The component asks after its own hide, which a busy page vetoes; a vetoed hide must
             // not close anything.
-            onDismissRequest = { if (chrome.dismissEnabled) { closing = true; dismiss() } },
+            onDismissRequest = { if (chrome.dismissEnabled) dismiss() },
+            exiting = closing,
             content = {
                 CompositionLocalProvider(
                     LocalSheetDismissAction provides close,

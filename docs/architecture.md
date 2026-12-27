@@ -7,7 +7,7 @@
 
 ## 代码地图
 
-Kotlin 根目录为 [app/src/main/java/com/purebrowser](../app/src/main/java/com/purebrowser)。下表以此为基准。启动代码由 [app/build.gradle.kts](../app/build.gradle.kts) 的 `sourceSets` 按构建类型选择，每个 APK 只编入一份 `BrowserStartup.kt`。
+Kotlin 根目录为 [app/src/main/java/com/purebrowser](../app/src/main/java/com/purebrowser)。下表以此为基准。
 
 | 入口 / 目录 | 职责 |
 |---|---|
@@ -25,8 +25,6 @@ Kotlin 根目录为 [app/src/main/java/com/purebrowser](../app/src/main/java/com
 | `devtools`、`ui/devtools` | 采集通道、DOM／存储读写和开发工具界面 |
 | `password`、`ui/password` | 加密密码库、页面表单通道、账号选择与可选主密码交互 |
 | `backup` | 单文件浏览器迁移、旧设置格式兼容、文档选择与预览 |
-| [src/regular](../app/src/regular/java/com/purebrowser/BrowserStartup.kt) | 普通 Release 的 `redirectBrowserLaunch` 返回 `false`，`restoreBrowserTabs` 只按会话偏好恢复标签 |
-| [src/migration](../app/src/migration/java/com/purebrowser/BrowserStartup.kt) | Debug、过渡版和接收版共用启动实现。`redirectBrowserLaunch` 检查启动意图与待接收数据，`restoreBrowserTabs` 消费一次性 `restore_tabs` 标记。同目录的 [migration](../app/src/migration/java/com/purebrowser/migration) 包负责过渡入口、Provider 和签名交接 |
 | `print`、`reader`、`text` | 页面打印；阅读提取、会话、朗读与排版样式；本地文本与 HTML 只读查看 |
 | `ui/download`、`ui/home`、`ui/library`、`ui/menu` | 下载确认与下载面板；首页仪表盘与快捷入口编辑；书签／历史资料库；菜单与标签面板 |
 | `ui/player`、`ui/qr`、`ui/theme`、`ui/translate` | 投屏面板与远端播放控制；扫码面板；配色／形状／字阶唯一来源；翻译面板、浮条与结果弹窗 |
@@ -55,30 +53,32 @@ Kotlin 根目录为 [app/src/main/java/com/purebrowser](../app/src/main/java/com
 `TabState.discardSnapshotsForNavigation` 在目标地址变化时同时清除旧文档的恢复状态和缩略图，片段跳转和等价地址保留两者。`PageNavigator` 在改写标签地址前执行检查。网页发起的导航由 `MainActivity.onPageStarted` 在确认新文档开始时检查，转为下载的请求保留原页快照。`loadCurrentTab` 在停放带查找高亮的旧页面时清除其匹配标记。
 `BrowserPageHost` 管理页面创建、通道安装、后台停放和销毁，MainActivity 保留 Android clients 与策略回调，`BrowserContent` 集中 Compose 界面组装。Chromium 的 `shouldInterceptRequest` 运行在工作线程，只读取主线程维护并发布的 `RequestOwnership` 快照（`RequestDocument`：当前 WebView 与 `WorkerDocument`）；主线程在 `pages.current`、`ownerTabId`、当前标签或 `workerDocument` 变化后发布新快照。已从页面脱离的视图请求返回 403；弹窗转正后，若旧 `PopupWebViewClient.shouldInterceptRequest` 仍收到已入队的后台线程回调（此时 `listener.isAlive()` 为 false），回调委托给 `foreground.shouldInterceptRequest(view, request)`，由前台客户端读取同一工作线程快照、执行前台归属与策略并拦截已脱离视图。后台加载的错误判定与前台一致：空描述视为取消，SSL 握手失败保留证书错误标记。`WebViewConfig.apply` 在 Profile 绑定前不设置第三方 Cookie 接受策略，站点 Cookie 策略在绑定后由 `applySiteSettings` 经 `cookiesFor` 设置；`applyCookiePolicy` 也按视图所属 Profile 的 CookieManager 更新。`CurrentSettings` 连接设置页面与 Activity 的服务和操作，密码与过滤设置由同一 `BrowserSheetNavigation` 路由栈保存和恢复。搜索引擎选择和编辑界面由 `ui/settings/SearchEngineSettings` 维护。`BookmarkHomeOperations` 负责书签/首页的验证和完整仓库写入，Activity 负责结果发布、复制图标释放和 Undo 生命周期；不另建页面状态副本。
 
-`MainActivity.recordReadyDocument` 在当前文档首次有效的可见提交或加载完成回调中确认标签可用。失败页重试时，旧错误遮罩持续到新文档可见提交。`BrowserPageHost.markHistoryRecorded` 按 WebView 的文档去重，切到后台完成加载也只登记一次访问。
+`MainActivity` 在当前文档首次有效的可见提交或加载完成回调中确认标签可用；失败页重试时，旧错误遮罩持续到新文档可见提交。`BrowserPageHost.markHistoryRecorded` 按 WebView 的文档去重，切到后台完成加载也只登记一次访问。后台页面加载完成截取缩略图时等待 WebView 绘制回调，超过 `PARKED_PREVIEW_TIMEOUT_MS`（2 秒）即放弃本次取图，且仅更新原标签同一文档。
 
 后台标签常驻**没有固定数量上限**。已打开的普通和无痕标签切走时暂停媒体；仍在加载的页面沿用原 WebView，回调更新所属标签，加载完成后挂起。仅在后台新建且尚未访问的链接留到首次选中时加载。
 `TRIM_MEMORY_UI_HIDDEN` 与 `TRIM_MEMORY_BACKGROUND` 保留标签缩略图和文档。`TRIM_MEMORY_COMPLETE` 清空普通和无痕标签的缩略图。运行中低内存、旧平台的中度内存压力或分配 WebView 发生 OOM 时，按停放顺序释放普通后台页；极端压力释放后台页面。WebView 归创建它的 Activity 所有，销毁宿主时统一释放。
 标签快照的磁盘保存、恢复和备份迁移共用同一组字段上限：`tabs/TabManager.kt` 的 `MAX_TAB_ID_LENGTH`（64）、`MAX_TAB_URL_LENGTH`（8,192）、`MAX_TAB_TITLE_LENGTH`（512）和 `MAX_TAB_GROUP_LENGTH`（40），写出前裁剪 id、标题和分组。新建标签按完整网址导航。网址超出持久化上限时，快照中的地址留空，避免恢复时加载被截断的地址。配置重建时另存当前网页的 WebView 历史。整份快照没有条数或 JSON 长度上限：写出和恢复都不做长度校验，恢复不会因为体积拒绝快照，所以写出的内容都能恢复；备份迁移（`backup/BrowserMigration.kt` 的 `validateTabs`）同样按字段上限逐条校验。完整快照不进入 Activity Bundle。配置重建沿用 BrowserSessionState 的标签，新会话按恢复偏好读取磁盘。包名迁移后的首次新会话按迁移标记读取标签并清除标记。关闭恢复时不额外持久化，私密标签仍只保存在内存。写入标签快照时校验版本，防止替换迁移后旧会话的延迟保存或退出保存覆盖导入结果。
 
+固定的本地 HTML 文件引用由 `TabManager.saveMetadata` 单独写在 `normal_tabs.pinned_local_html`。它只为已固定的普通标签保存内容 URI、显示名称与可选的同目录子页相对路径 `subpage`（当已授权目录并导航至同源子页时），解码时按标签 ID 重新关联并保持固定顺序。`snapshotMetadata` 只导出标签 JSON，因此备份不携带文件 URI 与子页路径；迁移写入时还会清除旧的本机固定文件引用。未固定文件、无痕文件和关闭「恢复上次会话」时都不保存该引用。重新打开由 `BrowserSessionState.openLocalHtml` 在标签选中后读取（带子页路径时会同时校验目录授权与子页可达性）；URI 或子页不可用时 `BrowserScreen` 提供在原标签重选文件的入口。资源目录授权仍由 `LocalHtmlResources` 独立保存，与 HTML 文件本身的授权分开。
+
 手动恢复普通标签时，`App.runSettingsImport` 在 `settingsTransfer.apply` 返回后将标签快照随 `ImportOutcome.importedTabs` 一并发布，由只读属性 `App.importedTabsSnapshot`（`importOutcomeState.value?.importedTabs`）派生；在结果发布前不另持独立副本。启动读取结束、当前 Profile 可用后，处于 `Lifecycle.State.RESUMED` 的窗口消费 `App.importOutcome`，并在 `restore_last_session` 关闭时保留这次恢复。窗口暂停期间未处理的结果留到窗口恢复或新窗口进入前台。未选标签组或该组失败时，沿用正常启动策略。
 
-`TabManager.captureMetadata` 在主线程复制普通标签字段和选中位置。手动导出在后台调用 `snapshotMetadata` 编码。会话保存和恢复共用串行的 `metadataDispatcher`，写入任务携带采集时的 `metadataGeneration`，与 `replaceMetadata` 在同一偏好锁内检查版本。启动时 `restoreBrowserTabs` 与页面初始化并行，恢复完成后才展示标签并处理待打开的目标。`MainActivity.onStop` 提交保存后返回。主动退出则由保留会话的 `BrowserSessionState.requestExit` 在 `viewModelScope` 中先写清理标记，再启动本次标签写入；当前 Activity 通过 `exitResults` 接收结果并结束自己的窗口，重建不会取消这段进度。只有可选快照等待受 `EXIT_SESSION_WAIT_MS` 限制，写标记失败保留失败反馈；若进程在后台写入完成前被强行终止，下次启动只能读取已落盘的快照，已成功的清理标记仍可补做。
+`TabManager.captureMetadata` 在主线程复制普通标签字段和选中位置。手动导出在后台调用 `snapshotMetadata` 编码。会话保存和恢复共用串行的 `metadataDispatcher`，写入任务携带采集时的 `metadataGeneration`，与 `replaceMetadata` 在同一偏好锁内检查版本。启动时普通标签恢复（含消费从 0.99.0 接收版升级遗留的一次性 `package_migration.restore_tabs` 标记）与页面初始化并行，恢复完成后才展示标签并处理待打开的目标。`MainActivity.onStop` 提交保存后返回。主动退出则由保留会话的 `BrowserSessionState.requestExit` 在 `viewModelScope` 中先写清理标记，再启动本次标签写入；当前 Activity 通过 `exitResults` 接收结果并结束自己的窗口，重建不会取消这段进度。只有可选快照等待受 `EXIT_SESSION_WAIT_MS` 限制，写标记失败保留失败反馈；若进程在后台写入完成前被强行终止，下次启动只能读取已落盘的快照，已成功的清理标记仍可补做。
 
 `PopupSessionStore` 记录真实 JavaScript 窗口关系；手动新标签的来源/返回关系由 TabManager 管理，二者不混用。
 后台页面的请求属于自身文档，不更新前台媒体或弹权限窗口。
 
 BFCache 按 WebView 能力启用，恢复时核对实际文档状态并同步翻译状态；URL 和滚动位置只作为页面信息。
 `ReaderMode` 的 generation 保护异步正文提取；`reader-extract.js` 在脱离页面的副本上运行 Readability，翻译模块只在副本中还原仍属其管理的原文、移除双语附加块。`ReaderSession` 持有当前来源文档与独立 WebView，`ReaderScreen` 复用全屏窗口及退出动效，不改变原网页视口。阅读正文与底部工具栏分别布局；导航、切页和窗口销毁时释放正文视图，后台或锁屏继续保留。
-`ReaderSpeechController` 由来源窗口拥有，使用 application context，不保留 WebView。普通网页与阅读页共用 `ReaderMode.extract` 的正文结果，`ReaderMode.parseDocument`（`reader/ReaderMode.kt`）对提取结果设三项上限：原始 JSON 载荷 18,100,000 字符、正文 `content` 2,000,000 字符、各段长度之和 1,000,000 字符，超限或段落为空即返回空结果；三项都是该函数内的内联字面量，没有具名常量（已知缺口），`reader-extract.js` 另有更早的同类上限（`textContent` 200–1,000,000 字符、`content` 2,000,000 字符）。`reader-text.js` 共用段落划分，提取时读取副本，只有独立阅读页添加高亮标记，不为朗读创建隐藏 WebView。阅读页直接复用自己的提取结果，按文章语言分句；单次合成不超过 `ReaderSpeechController.prepare` 传给 `ReaderSpeechText.chunks` 的 `minOf(500, TextToSpeech.getMaxSpeechInputLength())` 个 UTF-16 单元且不拆开代理对。
+`ReaderSpeechController` 由来源窗口拥有，使用 application context，不保留 WebView。普通网页与阅读页共用 `ReaderMode.extract` 的正文结果，`reader/ReaderMode.kt` 在解析提取结果时设三项上限：原始 JSON 载荷 18,100,000 字符、正文 `content` 2,000,000 字符、各段长度之和 1,000,000 字符，超限或段落为空即返回空结果；三项目前为解析函数内的内联字面量、未提为具名常量（**已知例外**，后续改阈值时同步更新此处与 `reader-extract.js` 的上游前置上限：`textContent` 200–1,000,000 字符、`content` 2,000,000 字符）。`reader-text.js` 共用段落划分，提取时读取副本，只有独立阅读页添加高亮标记，不为朗读创建隐藏 WebView。阅读页直接复用自己的提取结果，按文章语言分句；单次合成不超过 `ReaderSpeechController.prepare` 传给 `ReaderSpeechText.chunks` 的 `minOf(500, TextToSpeech.getMaxSpeechInputLength())` 个 UTF-16 单元且不拆开代理对。
 [Android TextToSpeech](https://developer.android.com/reference/android/speech/tts/TextToSpeech) 仅负责合成，`MediaPlayer` 在浏览器进程播放，避免引擎进程播放时系统媒体按键无法归属浏览器。合成文件排队后立即 unlink，持有读描述符直到播放器接管；结束和错误释放描述符、播放器与唤醒锁，初始化与合成分别有超时反馈。
 引擎、语句和焦点回调各有代际归属，暂停、换引擎和文档结束均使旧回调失效。播放复用 `BrowserMediaSession` / `MediaPlaybackService`，段落操作使用 previous/next，不伪造时间轴；网页媒体的迟到播放报告须等待其暂停确认，避免抢回朗读会话。
 关闭阅读视图保留朗读控制器；来源文档导航、切换标签／模式和销毁窗口通过同一清理入口结束播放。音色显示与匹配统一转换旧式 ISO-3 代码；对报告名称为 `TTS Accessibility Engine` 的引擎兼容 `chn`／`usa`，其他引擎仍保留这些原始语言含义，传给引擎的音色标识不变。
 `ReaderSpeechText.articleLocale` 在文章声明缺失或误标时用汉字为主的正文补充中文语言提示；保留明确的中日韩声明及中文地区，不凭拉丁字母猜测语言。音色选择继续区分自动离线匹配与手动选择，速度使用连续浮点值，不在界面或持久化时量化为固定档位。
 朗读显式请求音频焦点，网页媒体仍由 Chromium 管理焦点。段落、正文及私密标题不写入偏好；设备本地仅保存引擎／语言音色选择和速度，完整备份迁移速度。
-翻译由 `TranslationController` 维护任务、队列和标签快照；页面切换或停止取消原任务，旧结果不能回写新文档。持续任务按 WebView、文档代际和翻译会话核对归属，同文档的 History API 变址不终止动态内容翻译。
+翻译由 `TranslationController` 维护任务、队列和标签快照；页面切换或停止取消原任务，旧结果不能回写新文档。持续任务按 WebView、文档代际和翻译会话核对归属，同文档的 History API 变址不终止动态内容翻译。页面已有译文时，双语对照后续处理、替换模式动态扫描和替换模式翻译批次分别计数，任一项连续失败达到 `TranslationController.MAX_CONSECUTIVE_FAILURES`（3 次）即停止自动重试（替换批次未达上限前退避 2,000 ms）；对照正常取空/成功或替换扫描成功只清零对应扫描计数，替换批次计数仅在批次成功后清零，扫描丢失时由 `PageTranslator.resumeUnacknowledged` 重新收集。
 
-普通网页和阅读模式共用 `BrowserWebView.startActionMode`。`SelectionCallback.onPrepareActionMode` 先让 WebView 准备菜单，再经 `MainActivity.addSelectionTranslation` 按 `TRANSLATE_SELECTION_ACTION_ID` 更新应用菜单项。`TranslationController.translateSelection` 从发起操作的 WebView 读取选区，完成后核对当前视图，阅读模式另核对 `readerSession`。
+普通网页和阅读模式共用 `BrowserWebView.startActionMode`。`SelectionCallback.onPrepareActionMode` 先让 WebView 准备菜单，再经 `MainActivity` 按 `TRANSLATE_SELECTION_ACTION_ID` 更新应用菜单项。`TranslationController.translateSelection` 从发起操作的 WebView 读取选区，完成后核对当前视图，阅读模式另核对 `readerSession`。
 
 阅读不修改来源 DOM、标题或样式；提取结果移除可执行内容，在遵循当前普通／无痕 Profile 的独立 WebView 中加载。图片请求沿用来源页面的 Cookie、混合内容和过滤策略，并接入统一的安全 DNS 控制。CSP 禁止文档脚本、嵌入文档和表单，只允许正文图片与应用排版；应用主动执行排版和段落高亮脚本。没有 HTML head 的 XML/SVG 文档跳过桌面视口注入。双语翻译通过 `IntersectionObserver` 调度可见段落，`MutationObserver` 纳入动态内容；替换模式在会话内重扫新增或更新的文本。返回结果应用前再次核对原文版本及节点是否仍可翻译。`__pureTranslateResume(knownIds)` 在恢复标签时重新调度尚未收到回调的段落。页面单独移除译文节点时，`refreshCompareRoot` 重新核对对应原文。
 
@@ -94,7 +94,7 @@ BFCache 按 WebView 能力启用，恢复时核对实际文档状态并同步翻
 密码、脚本与过滤管理作为 `BrowserSheetNavigation` 的设置子路由，共用窗口与父页保存状态；独立操作入口仍由组件自己的窗口承载。`fixedTopBar` 属于 `BrowserPreferences`，仅在顶部地址布局生效，导入导出沿用设置备份。
 页面关闭后仍由其 presentation 保留退出动画所需的内容身份，网站设置保存不提前清空正在退场的正文。提示条属于当前可见窗口；开发工具为元素选择而隐藏时暂停反馈所有权，恢复后重新加入窗口顺序。
 
-`SiteIcons` 按完整页面 URL 保存一个本地网站图标，书签与自动首页入口共用；`MainActivity.onIconChanged` 只在普通浏览的已保存页面收到 WebView 图标时更新，不发起补充网络请求。旧书签缓存与首页自动图标副本在读取时迁移，用户自定义图片与文字仍由 `HomeRepository` 管理。`tabs/TabPreview.kt` 的 `tabGridColumns` 与标签网格共享列数规则，`tabPreviewCapture` 计算居中裁切的当前可见源区域，PixelCopy 截取后再按卡片像素等比采样，卡片显示也保持居中。
+`SiteIcons` 按完整页面 URL 保存一个本地网站图标并维护 2 MiB 字节上限的内存 `LruCache`（读写锁拆分，命中缓存不触盘），书签与自动首页入口共用；`MainActivity.onIconChanged` 只在普通浏览的已保存页面收到 WebView 图标时更新，不发起补充网络请求。旧书签缓存与首页自动图标副本在读取时迁移，用户自定义图片与文字仍由 `HomeRepository` 管理。`tabs/TabPreview.kt` 的 `tabGridColumns` 与标签网格共享列数规则，`tabPreviewCapture` 计算居中裁切的当前可见源区域，PixelCopy 截取后再按卡片像素等比采样，卡片显示也保持居中。
 
 ### 面板与动效
 
@@ -150,7 +150,7 @@ DoH 使用 OkHttp 的 RFC 8484 解析器和默认 TLS 校验，内置服务用�
 `BrowserNetwork` 长期持有客户端与解析器，自定义端点和引导地址未变时复用同一解析器，范围或名单变化不重建解析器。连接池可复用有效的 HTTPS 连接，协商 HTTP/2 后可并发传输 DNS 查询；当前客户端不提供 HTTP/3。设置页的延迟测试使用独立冷连接，包含建连与 TLS 握手，结束后释放，不能代表连接复用后的耗时。
 
 自定义端点可指定引导 IP；未指定时，解析器仅放行该端点主机名的系统 DNS，引导之外的主机名被拒绝。媒体请求指定的 `Network` 绑定到代理的上游 Socket；走系统 DNS 的域名也通过该 Network 解析，网络失效时释放对应代理。
-代理握手使用 `LocalDnsProxy.handshakes` 线程池：8 个工作线程、最多 32 个排队请求（`ThreadPoolExecutor(8, 8, …, ArrayBlockingQueue(32))`，`network/LocalDnsProxy.kt`）；从接入开始的统一期限覆盖排队、请求头读取、解析与上游连接，过期关闭两端并移除排队项，溢出连接立即失败。已建立隧道由独立 relay 管理，不占握手线程。
+代理握手使用 `network/LocalDnsProxy.kt` 内部固定线程池：8 个工作线程、最多 32 个排队请求（`ThreadPoolExecutor(8, 8, …, ArrayBlockingQueue(32))`）；从接入开始的统一期限覆盖排队、请求头读取、解析与上游连接，过期关闭两端并移除排队项，溢出连接立即失败。已建立隧道由独立 relay 管理，不占握手线程。
 监听器失败或转发线程异常退出时，代理会关闭该路由并通知 WebView 控制器阻止网络加载。后续原生请求、新建页面或修改设置可以重新建立路由。控制器比较实际代理地址并重新应用覆盖，避免继续使用已关闭的端口；不在失败回调中循环重建，也不降级为直连。
 普通 HTTP 每条代理连接完成一次请求后关闭；请求体结束后仍监听客户端断连，RST 立即回收，半关闭保留响应方向，仅在持续 5 分钟没有传输时回收（`TunnelRelay` 的 `halfCloseIdleMs = 300_000`，`network/TunnelRelay.kt`；期限只覆盖半关闭端和未升级的普通 HTTP 交换，两端都开放的隧道没有空闲期限）。HTTPS 与 WebSocket 隧道可持续使用；功能范围与用户可见限制见[安全 DNS](features.md#安全-dns)。
 
@@ -167,11 +167,11 @@ DoH 使用 OkHttp 的 RFC 8484 解析器和默认 TLS 校验，内置服务用�
 ### 下载归属与提交
 
 `DownloadRequestCoordinator` 按标签文档管理待确认请求；`DownloadPresenter` 负责操作、文件打开与反馈。
-一次性 `DownloadResponse` 在确认前归请求，认领后归传输；取消/导航关闭未认领流。确认不能丢掉仍需用户处理的请求。WebView 主框架响应只有状态为 200 且不含 `Content-Range` 时才标记 `wholeResponse`；`HttpDownloadEngine.downloadResponse` 拒绝其他接管响应并按来源失效收尾，不把分段字节发布成完整文件。显式重试、单流下载和 `fetchTo` 通过 `requireWholeResponse` 拒绝 206 或带 `Content-Range` 的整文件响应。断点续传与并行分片由 `downloadRange` 校验范围。普通媒体子资源的 Range 读取与拖动仍走媒体拦截器，不经过这个整文件发布入口。
+一次性 `DownloadResponse` 在确认前归请求，认领后归传输；取消/导航关闭未认领流。已取得附件连接从等待确认到传输开始最多保留 30 秒（`DownloadResponse.hold`），确认后在剩余时间内最多等 5 秒获取并发名额（`download/DownloadManager.kt`）。WebView 主框架响应只有状态为 200 且不含 `Content-Range` 时才标记 `wholeResponse`；`HttpDownloadEngine.downloadResponse` 拒绝其他接管响应并按来源失效收尾，不把分段字节发布成完整文件。显式重试、单流下载和 `fetchTo` 通过 `requireWholeResponse` 拒绝 206 或带 `Content-Range` 的整文件响应。断点续传与并行分片由 `downloadRange` 校验范围。普通媒体子资源的 Range 读取与拖动仍走媒体拦截器，不经过这个整文件发布入口。
 `DownloadHandler` 调度任务，`DownloadMetadataStore` 负责记录格式、迁移、隐私裁剪和重启恢复。
 `DownloadMetadataStore.saveChanges` 将确认、暂停、重试和取消涉及的记录按 `entry.<id>` 写入偏好，空值表示删除。`load` 用这些增量覆盖 `entries` 全量快照后判断恢复资格。`saveLater` 按提交顺序编码全量快照，按 `revision` 只清除该快照已包含的增量，保留后续更改。
 普通下载和网页文件发布后，`DownloadHandler.finishTransfer` 等待 `saveLater(confirmed = true)` 确认完成记录写入，再清理分片并发送完成通知。文件发布和记录写入分属两次操作。`persistMetadata` 包装在 `ExecutionException` 中的普通异常会被记录，随后仍执行收尾：已完成任务释放分片并发送完成通知，任务快照照常发布；只有任务已完成、异常原因属于可恢复存储失败（I/O、JSON、权限、SQLite 或跨进程异常）且 owner 与记录未变时，才尝试 `persistChanges` 补写，二次写盘失败同样记录后继续收尾。异常原因是 `CancellationException` 或 `Error` 时直接重抛，不进入上述后续收尾。持续写盘失败或补写落盘前进程退出时，记录仍可能停在旧状态。
-`DownloadHandler.publishSnapshots` 在新增、移除或状态变化时更新完整列表和活动行位置。进度通过 `updateProgressRows` 更新活动行，历史行沿用原对象和排序。
+`DownloadHandler` 在新增、移除或状态变化时发布完整列表快照并重建活动行位置；进度刷新通过 `updateProgressRows` 仅更新活动行，历史行沿用原对象与排序。
 
 每个任务的 writer 负责临时文件和发布边界；取消/删除等待原 writer 结束再清理。
 HTTP 连接随传输协程取消而关闭，使阻塞读取退出；关闭引起的 I/O 错误继续按取消传播。
@@ -200,7 +200,7 @@ HTTP 连接随传输协程取消而关闭，使阻塞读取退出；关闭引起
 文本与更新请求复用 `BrowserNetwork` 的 OkHttp 客户端和代理选择；`readCancellable` 将协程取消绑定到实际 Call，直至响应消费及关闭结束。重定向、字节上限、校验和换源策略仍由调用方负责。
 
 更新器与普通下载分开：更新逐跳复核来源白名单、摘要、包名、版本、SDK、ABI 和签名。
-启动提示和设置页的 `UpdatePanelModel` 分别持有弹窗状态，共用进程内的 `App.updates`。`UpdateRepository.LAST_INCOMPATIBLE` 在 `app_updates` 中保存最近一次通过文件和签名校验且确认 ABI 不兼容的结果。键值由 `incompatibilityKey` 按版本名、文件摘要、设备 ABI 集合构造，重启后仍可跳过同一包。未取得 ABI 列表、校验失败和网络失败均不写此记录。已下载的更新包通过校验后直接复用。只有需要重新下载时才检查下载所需空间。
+启动提示和设置页的 `UpdatePanelModel` 分别持有弹窗状态，共用进程内的 `App.updates`。`UpdateRepository`（`update/UpdateRepository.kt`）在 `app_updates` 偏好中保存最近一次通过文件和签名校验且确认 ABI 不兼容的记录；键值由 `incompatibilityKey` 按版本名、文件摘要与设备 ABI 集合构造，重启后仍跳过同一包。未取得 ABI 列表、校验失败和网络失败均不写此记录。已下载的更新包通过校验后直接复用。只有需要重新下载时才检查下载所需空间。
 启动请求与待确认结果归 `BrowserSessionState` 的 `viewModelScope` 所有；每个浏览器会话一次，手动入口每次重新请求。
 `UpdateRepository.check` 先读取 CNB 固定公开清单。清单失败、不兼容或没有新版时，再查询 GitHub 最新稳定 Release 与 SHA256SUMS。各来源的等待上限见[国内与海外更新验收](releasing.md#国内与海外更新验收)。服务端限流时间也保存在 `app_updates` 中。CNB 清单包含包名、版本、ABI、最低系统版本、大小与摘要，附件地址由固定仓库和版本构造。换源从头下载同版同摘要文件，本地写入失败、取消和校验失败不换源；CNB 的 versionCode 同时与实际安装包比对。
 正式版本/附件的流程由[发布指南](releasing.md)维护。
@@ -223,7 +223,7 @@ HTTP ETag/Last-Modified 绑定 `validatorUrl`，只用于产生当前有效快�
 AdGuard 使用官方 Chromium 预编译订阅；引擎不解释源仓库的平台条件。
 手动屏蔽匹配、规则有效性、分组与 Rust 接收语法必须一致。
 规则统计复用实际加载器，在加载网络规则时排除错误页散文，避免重复解析和复制整份文本；统计结束后先释放网络索引，再统计元素隐藏规则，正常引擎加载的接受规则不变。
-元素隐藏样式 `cosmetic-style.js` 的 `MutationObserver` 持续观察 `document` 的 `childList` 子树，以便网页替换 `head` 或覆盖 `adoptedStyleSheets` 后及时恢复隐藏样式。
+元素隐藏样式 `cosmetic-style.js` 的 `MutationObserver` 持续观察 `document` 的 `childList` 子树，以便网页替换 `head` 或覆盖 `adoptedStyleSheets` 后及时恢复隐藏样式，并在顶层文档和 `http(s)` 子框架应用原生 CSS `:has(...)`（含域名限定 `#?#` / `#@?#`）、`:style(...)` 自定义声明、6 个受限参数化 scriptlet 以及带节流与单规则节点预算的 `:has-text(...)` 过程式隐藏；关闭站点过滤时顶层文档同步还原样式与过程式隐藏节点，已执行的 scriptlet 与跨源子框架需刷新页面后清除。`BrowserPageHost.install` 与 `onPopupContentsAttached` 先挂载 `UserScriptRuntime`、媒体、下载与密码等内部通道，最后挂载 `CosmeticFilterRuntime`，让内部引导先捕获原生 `JSON.parse` 与定时器。脚本或存储值变化触发 `UserScriptRuntime.refresh` 时，用户脚本重新注册后也会重新挂载元素过滤，保持下一次文档加载的执行顺序。`$redirect` / `$redirect-rule` 与 `$badfilter` 由 `rust/adblock` 与 `FilterController.evaluate` / `stubResponse` 提供（`$badfilter` 跨订阅与加载顺序精确废止同义规则），`$removeparam` 在 `MainActivity.onMainFrameNavigation` 主框架 HTTP(S) GET 导航前按目标网址由 `FilterController.cleanUrl` 剥离跟踪参数，并交由 `RemoveparamNavigationGuard` 防止重定向或脚本跳转循环。它按最近访问顺序保留最多 32 个标签（`MAX_TABS`），每个标签在 5 秒窗口（`DEFAULT_WINDOW_MS`）内保留最多 4 条改写目标（`MAX_ENTRIES_PER_TAB`），关标签时清理。`PageNavigator.loadObserved` 统一准备导航，并转发请求中观察到的合法 `Referer`。
 
 ### 外部应用
 
@@ -233,8 +233,8 @@ AdGuard 使用官方 Chromium 预编译订阅；引擎不解释源仓库的平�
 
 ### 备份与密码
 
-`SettingsDocuments` 持有系统文件选择器、导出提示和导入预览，`MainActivity` 只提供普通标签快照并刷新导入后的运行态；`SettingsExportResultDialog` 是普通版与过渡包共用的导出结果弹窗，接受 `ExportNotice`：其中 `missingGroups` 是文件未携带的全部组（未选组与失败的已选组），`failedGroups` 只列读取或校验失败的已选组，未勾选不等于失败。恢复提示使用 `ApplyResult.displayApplied`／`displayFailed`：底层搜索仍一次写入并记入 `applied` 的 `search`，展示按文件实际包含的 `webSearch`／`imageSearch` 半组展开为 `SettingsBackup.ALL_GROUPS` 口径；迁移回执仍读取 `applied`／`unmigrated`。
-`SettingsTransfer.collectMigration` 在没有缺失组时输出格式 3（`SettingsBackup.PASSWORD_VERSION`，增加密码库，`backup/SettingsBackup.kt`）：自动迁移要求这一完整结果，手动全选且全部成功也使用它；手动备份存在未选组或失败的已选组时输出格式 4（`PARTIAL_VERSION`，字段见下）。格式 2（`SettingsBackup.MIGRATION_VERSION`）仍可导入，复用原设置 DTO，并携带显式列出的普通浏览器数据；`LibraryBackup` 用事务保留库的身份、层级与排序。
+`SettingsDocuments` 持有系统文件选择器、导出提示和导入预览，`MainActivity` 只提供普通标签快照并刷新导入后的运行态；`SettingsExportResultDialog` 通过 `ExportNotice` 展示导出结果。其中 `missingGroups` 是文件未携带的全部组（未选组与失败的已选组），`failedGroups` 只列读取或校验失败的已选组，未勾选不等于失败。恢复提示使用 `ApplyResult.displayApplied`／`displayFailed`：底层搜索仍一次写入并记入 `applied` 的 `search`，展示按文件实际包含的 `webSearch`／`imageSearch` 半组展开为 `SettingsBackup.ALL_GROUPS` 口径。
+`SettingsTransfer.collectMigration` 在没有缺失组时输出格式 3（`SettingsBackup.PASSWORD_VERSION`，增加密码库，`backup/SettingsBackup.kt`）。手动备份存在未选组或失败的已选组时输出格式 4（`PARTIAL_VERSION`，字段见下）。格式 2（`SettingsBackup.MIGRATION_VERSION`）仍可导入，复用原设置 DTO，并携带显式列出的普通浏览器数据；`LibraryBackup` 用事务保留库的身份、层级与排序。
 脚本由 `UserScriptStore` 恢复源码、资源和普通 GM 值，下载由 `DownloadHandler` 恢复不可续传的 `recordOnly` 记录（导入时与 `load` 同样净化文件名、MIME 与目录标签）；不复制 WebView Profile 或设备文件路径。
 新文件完整校验后由 App 进程协程逐组应用，结果交给当前窗口；不存在跨数据库／文件／偏好存储的全局事务，失败按组报告。
 `EncryptedBackup.decode` 在同一次导入的预检和解码之间复用 `ImportKey`，两遍核对 `salt` 与 `iv` 并分别进行 GCM 认证。`EncryptedBackup` 在设置 DTO 外包裹 PBKDF2-HMAC-SHA256／AES-GCM 认证加密信封，解密成功后才解析和预览；含密码的明文文件不由文档入口导入。
@@ -246,11 +246,15 @@ AdGuard 使用官方 Chromium 预编译订阅；引擎不解释源仓库的平�
 格式 1 仍支持缺失字段保留、显式空列表清空和书签／历史合并；权限不从任何备份授予。
 过滤订阅等待初始化后采集规则快照；导入后只下载仍缺失的已启用规则。
 
-完整导出由 `SettingsTransfer.collectMigration` 生成，并以短生命周期的 `MigrationExport` 交给加密入口；原始编码不进入导出结果界面。`collect` 逐组读取设置（`browser`、`home`、`webSearch`、`imageSearch`、`downloads`、`filtering`、`sites`）并把失败组记入 `skippedGroups`；迁移数据与 `passwords` 也按具名分组读取。手动备份调用 `partial = true`：未选及读取失败的稳定 ID 写入 `missingGroups`，另用 `MigrationExport.failedGroups` 只记录失败的已选组；没有任何缺失时 schema 为 `PASSWORD_VERSION`（3），否则为 `PARTIAL_VERSION`（4）。过渡包的自动迁移调用默认完整路径，任一缺失都会以 `SettingsBackupException` 失败，不产生部分文件。
-`SettingsBackupCodec.prepareExport` 先构造根 JSON 文档（`encodeRoot(streamingLibrary = true)`，库字段保持 `LibrarySnapshot`，不转回对象树），再校验元数据长度、`validateMigration`（完整路径要求全部设置组，部分路径跳过缺失组的必需性并校验过滤快照）、逐组重读设置 JSON、`BrowserMigrationCodec.validateExport`（缺失组跳过）与密码组解码；部分路径最后用 `presentGroups` 对照 `missingGroups` 做互斥、全覆盖校验。未声明的缺失、同时写入又缺失的冲突、未知或重复 ID、不完整的分组都会被拒绝。`SettingsBackupCodec.decode` 对版本 4 读取 `missingGroups` 后按缺失组跳过解码；`webSearch`、`imageSearch` 是搜索对象的两个独立部分，均在 `SettingsBackup.ALL_GROUPS` 中列全。导出预检、保存结果与恢复预览共用 `settingsGroupTitle` 和同一分组顺序渲染名称列表。顶层已知单值字段（`format`、`schemaVersion`、`appVersion`、`exportedAt`、`settings`、`missingGroups`、`migration`、`passwords`）重复出现即拒绝，未知扩展字段仍忽略；`speechRate` 归属 `preferences` 组，缺组时拒绝。`prepareExport` 的搜索校验失败只归于实际失败的 `webSearch`/`imageSearch` 半组。`LibraryBackup.read` 跳过不参与恢复的未知表；`SettingsBackupCodec.decode(open)` 复用预检得到的 schema，不需要的迁移/密码字段直接跳过而非缓存于 `early`。
-加密入口把文档流式写入 AES-GCM，再由 Base64 流式写入调用方的输出流，不创建完整 JSON 字符串、明文字节数组或 Base64 字符串。迁移库（`BrowserMigration.library`）是 `LibrarySnapshot`（`backup/LibrarySnapshot.kt`）：`LibraryBackup.collectSnapshot` 在一个读事务内用 `SnapshotWriter`（`backup/SnapshotWriter.kt`，直接写 UTF-8 字节，绕开 `JsonWriter`／`OutputStreamWriter` 的逐字符路径）按 `ChunkedOutput.chunkSize`（默认 64 KiB）写成分块的规范 UTF-8 JSON（键顺序 `bookmark_folders`/`bookmarks`/`history` 与行数组同旧格式），不再创建书签/历史 JSONObject/JSONArray 对象树；`BackupJson.writeTo` 在 `migration.library` 位置把快照字节直接写入明文流，其余非库子树仍走 `JsonWriter`。`prepareExport` 使用 `encodeRoot(..., streamingLibrary = true)`，不把快照转回对象树；默认 `encodeRoot(backup)` / `BrowserMigrationCodec.encode` 仍可转树供测试和小调用方。导出所需的设置对象、脚本列表与过滤快照仍驻留（脚本上限 `UserScriptStore.MAX_TOTAL_BYTES` 12 MiB，过滤快照上限 `FilterListFormat.MAX_TOTAL_BYTES` 32 MiB）。翻译 API 密钥随 `translation_settings` 的应用私有 `SharedPreferences` 以明文字符串保存（属于独立于加密密码库的已知例外，仅在导出加密备份时随整体信封加密）。`LibraryBackup.validate(LibrarySnapshot)` 与旧 `validate(JSONObject)` 共享逐行校验 helper，校验不因表示变化放宽；`prepareExport` 的分组复读按组临时分配，`EncryptedBackup` 不额外复制整份明文或密文。
+完整导出由 `SettingsTransfer.collectMigration` 生成，并以短生命周期的 `MigrationExport` 交给加密入口；原始编码不进入导出结果界面。`collect` 逐组读取设置（`browser`、`home`、`webSearch`、`imageSearch`、`downloads`、`filtering`、`sites`）并把失败组记入 `skippedGroups`；迁移数据与 `passwords` 也按具名分组读取。手动备份调用 `partial = true`：未选及读取失败的稳定 ID 写入 `missingGroups`，另用 `MigrationExport.failedGroups` 只记录失败的已选组；没有任何缺失时 schema 为 `PASSWORD_VERSION`（3），否则为 `PARTIAL_VERSION`（4）。默认完整路径要求所有分组，缺组时抛出 `SettingsBackupException`。
+`SettingsBackupCodec.prepareExport` 先构造根 JSON 文档（`encodeRoot(streamingLibrary = true)`，库字段保持 `LibrarySnapshot`，不转回对象树），再校验元数据长度、`validateMigration`（完整路径要求全部设置组，部分路径跳过缺失组的必需性并校验过滤快照）、逐组重读设置 JSON、`BrowserMigrationCodec.validateExport`（缺失组跳过）与密码组解码；部分路径最后用 `presentGroups` 对照 `missingGroups` 做互斥、全覆盖校验。未声明的缺失、同时写入又缺失的冲突、未知或重复 ID、不完整的分组都会被拒绝。`SettingsBackupCodec.decode` 对版本 4 读取 `missingGroups` 后按缺失组跳过解码；`webSearch`、`imageSearch` 是搜索对象的两个独立部分，均在 `SettingsBackup.ALL_GROUPS` 中列全。导出预检、保存结果与恢复预览通过 `backupCategories` 和 `backupGroupTitles` 展示完整类别名。部分类别的成员名取自 `backupItemTitle`，单个设置组的导入结果与旧格式标签取自 `settingsGroupTitle`。顶层已知单值字段（`format`、`schemaVersion`、`appVersion`、`exportedAt`、`settings`、`missingGroups`、`migration`、`passwords`）重复出现即拒绝，未知扩展字段仍忽略；`speechRate` 归属 `preferences` 组，缺组时拒绝。`prepareExport` 的搜索校验失败只归于实际失败的 `webSearch`/`imageSearch` 半组。`LibraryBackup.read` 跳过不参与恢复的未知表；`SettingsBackupCodec.decode(open)` 复用预检得到的 schema，不需要的迁移/密码字段直接跳过而非缓存于 `early`。
+加密入口把文档流式写入 AES-GCM，再由 Base64 流式写入调用方的输出流，不创建完整 JSON 字符串、明文字节数组或 Base64 字符串。迁移库（`BrowserMigration.library`）是 `LibrarySnapshot`（`backup/LibrarySnapshot.kt`）：`LibraryBackup.collectSnapshot` 在一个读事务内用 `SnapshotWriter`（`backup/SnapshotWriter.kt`，直接写 UTF-8 字节，绕开 `JsonWriter`／`OutputStreamWriter` 的逐字符路径）按默认 64 KiB 分块写为规范 UTF-8 JSON（键顺序 `bookmark_folders`/`bookmarks`/`history` 与行数组同旧格式），不再创建书签/历史 JSONObject/JSONArray 对象树；`BackupJson.writeTo` 在 `migration.library` 位置把快照字节直接写入明文流，其余非库子树仍走 `JsonWriter`。`prepareExport` 使用 `encodeRoot(..., streamingLibrary = true)`，不把快照转回对象树；默认 `encodeRoot(backup)` / `BrowserMigrationCodec.encode` 仍可转树供测试和小调用方。导出所需的设置对象、脚本列表与过滤快照仍驻留（脚本上限 `UserScriptStore.MAX_TOTAL_BYTES` 12 MiB，过滤快照上限 `FilterListFormat.MAX_TOTAL_BYTES` 32 MiB；`FilterSubscriptions.exportBackupSnapshot` 在同一 `mutex` 持有内一次抓取订阅清单、手写规则与规则文件快照，避免与后台更新错位）。翻译 API 密钥由 `TranslationSettingsRepository` 使用 Android Keystore AES-256-GCM 密钥（别名 `pure-browser-translation-keys`）加密落盘，升级后首次加载自动将旧明文迁移为密文并清除明文字段，无法解密的字段显示为空并提示重填或主动清除。`TranslationController` 在 IO 线程串行读写设置，同批保存复用一把密钥，仅在密钥永久失效时重建。导出时已解密的字段随整份备份加密，导入时重新加密落盘。
+
+`App` 以 `loadAsync = true` 构造 `DownloadHandler`，在 IO 线程恢复下载元数据。冷启动下载确认经 `afterMetadataLoaded` 在后台等待 `metadataReady`，再回主线程检查文档和重复记录。直接查询、入队等同步接口在恢复完成前仍可能等待。切换或结束无痕会话只处理内存中的身份与本会话任务，列表在恢复完成后发布。
+
+`LibraryBackup.validate(LibrarySnapshot)` 与旧 `validate(JSONObject)` 共享逐行校验 helper，校验不因表示变化放宽；`prepareExport` 的分组复读按组临时分配，`EncryptedBackup` 不额外复制整份明文或密文。
 `EncryptedBackup.decode` 用 `ImportKey` 在一次导入中只派生一次密钥：常规字段顺序下第一次打开流式解密、验证 GCM 标签并记录每个 `VERIFY_BLOCK_BYTES`（64 KiB）块明文的 SHA-256，第二次打开在 `VerifiedBlocks` 逐块核对摘要的同时由 `SettingsBackupCodec.decode(reader)` 物化并校验字段；旧版 `data` 位于 `salt`/`iv` 之前的字段顺序会先做一次只读头部的扫描，共三次打开。`DECODE_BUFFER_BYTES`（8,190）按 Base64 每组 3 字节对齐，避免 Android 10–13 在填充尾部跨缓冲区时重复输出。`BackupJson` 读取严格 UTF-8，保持 BOM、深度、数字精度、尾部内容及字段校验。
-明文设置文件 `SettingsBackupCodec.decode(open)` 打开两次：`precheck` 只解析到结束并计数，第二次物化后比较字节数与 SHA-256 摘要。加密文件不经过该入口，而用上述 GCM 标签与块摘要核对。文件不设总容量上限；导入时 `SettingsBackupCodec.readMigration` 对 migration 的 `library` 字段用 `LibraryBackup.read(JsonReader)` 流式读取（内部同样用 `SnapshotWriter` 规范化）并校验为 `LibrarySnapshot`（分块，大小约等于该库 JSON 的 UTF-8 字节），其余 migration 字段仍是小的 JSONObject；未知字段跳过、重复键 last-wins、整数与 Double token 区分、schema/missingGroups 出现在任意顺序等旧语义保留。`LibraryBackup.restore(context, LibrarySnapshot)` 逐行解析快照在同一事务内写入，失败回滚。导入期间，`LibrarySnapshot` 占用随实际库数据的 UTF-8 字节数增长。分块只限定单块大小，整份快照、设置对象、脚本和过滤快照仍驻留内存。脚本与过滤快照的分组上限见上文。`SettingsTransfer.apply` 只应用文件中实际存在的组：`missingGroups` 中的组跳过恢复，也不计入 `ApplyResult.failed`；`unmigrated` 只列文件实际包含但未写入的组。
+明文设置文件 `SettingsBackupCodec.decode(open)` 打开两次：`precheck` 只解析到结束并计数，第二次物化后比较字节数与 SHA-256 摘要。加密文件不经过该入口，而用上述 GCM 标签与块摘要核对。文件不设总容量上限；导入时 `SettingsBackupCodec` 对 migration 的 `library` 字段用 `LibraryBackup.read(JsonReader)` 流式读取（内部同样用 `SnapshotWriter` 规范化）并校验为 `LibrarySnapshot`（分块，大小约等于该库 JSON 的 UTF-8 字节），其余 migration 字段仍是小的 JSONObject；未知字段跳过、重复键 last-wins、整数与 Double token 区分、schema/missingGroups 出现在任意顺序等旧语义保留。`LibraryBackup.restore(context, LibrarySnapshot)` 逐行解析快照在同一事务内写入，失败回滚。导入期间，`LibrarySnapshot` 占用随实际库数据的 UTF-8 字节数增长。分块只限定单块大小，整份快照、设置对象、脚本和过滤快照仍驻留内存。脚本与过滤快照的分组上限见上文。`SettingsTransfer.apply` 只应用文件中实际存在的组：`missingGroups` 中的组跳过恢复，也不计入 `ApplyResult.failed`；`unmigrated` 只列文件实际包含但未写入的组。
 
 ## 本地文件查看
 
@@ -267,7 +271,7 @@ AdGuard 使用官方 Chromium 预编译订阅；引擎不解释源仓库的平�
 
 ### HTML 与资源授权
 
-外部输入在 `MainActivity.handleIntent` 内调用 `acceptsIncomingDocument`。Android 15 及以上通过 `initialCaller` 或 `currentCaller` 核验传入 URI。无法核验时，只有 `canReselectHtml` 命中的打开请求才启动 `localHtmlFileLauncher`。授权通过后，`MainActivity.openValidatedIntent` 仅在 MIME 为空、`application/octet-stream` 或 `*/*` 时对 `content://` 再调用 `contentResolver.getType` 补查类型。系统选择器返回的外部文件 URI 经 `dispatchLaunch` 进入原有会话和编辑器退出检查。读取授权与目录授权的区别见[HTML 与资源文件夹](features.md#html-与资源文件夹)。
+外部输入由 `MainActivity` 调用 `acceptsIncomingDocument` 核验。Android 15 及以上通过 `initialCaller` 或 `currentCaller` 核验传入 URI；无法核验时，只有 `canReselectHtml` 命中的打开请求才启动系统文档选择器。授权通过后，仅在 MIME 为空、`application/octet-stream` 或 `*/*` 时对 `content://` 再调用 `contentResolver.getType` 补查类型。系统选择器返回的外部文件 URI 经 `dispatchLaunch` 进入原有会话和编辑器退出检查。读取授权与目录授权的用户行为见[HTML 与资源文件夹](features.md#html-与资源文件夹)。
 
 `BrowserSessionState.openLocalHtml` 在 IO 线程调用 `LocalHtmlDocument.open`。内容流可打开而文件名查询受限时，虚拟地址使用 `index.html`。`LocalHtmlDocument` 保留单个临时授权 URI，挂在 `TabState` 上；`BrowserPageHost` 给对应 WebView 绑定
 `WebViewAssetLoader`，在每文件独立的虚拟 HTTPS origin 下返回原始字节。未授权资源目录时主文档挂在探测路径（`PROBE_SEGMENTS`：`__p0__/__p1__/__p2__/__p3__/__p4__/__p5__/<name>`，按归一化后剩余探测段推断最多 5 层上级引用），以便在 Chromium 折叠 `../` 之前记录所需的上级目录层数（`neededUpLevels`）；缺少授权时由 `directoryPrompted` 限制只弹一次非阻断提示，点击或从「更多工具」手动进入 `requestLocalHtmlDirectory` 时校验当前模式、当前标签与同源（自动提示另校验 `resourceTree == null`）。用户选择资源目录后，`LocalHtmlResources.locateFile` 在所选目录树内执行有界 BFS（`MAX_SEARCH_DEPTH` = 5、`MAX_SEARCH_DIRS` = 64；跨 authority 指纹比对另受 `MAX_SEARCH_CANDIDATES` = 64 与 `MAX_FINGERPRINT_BYTES` = 16 MiB 限制）：同 authority 优先按 `DOCUMENT_ID` 匹配，其他来源按名称候选与内容指纹比对。定位后经 `LocalHtmlDocument.applyDirectory` 将虚拟 URL 重映射到树内相对路径，并按 `DirectoryFailure`（`NOT_FOUND` / `TOO_SHALLOW` / `UNAVAILABLE`）区分失败原因。再次更换目录时，`LocalHtmlDocument.remapUrl` 对扩大的父目录或缩小的子目录按公共前缀平移路径，无法可靠映射的相对路径由 `BrowserSessionState.saveLocalHtmlDirectory` 回落到 `opened.url`。关联资源通过 DocumentsProvider 子节点查询解析（精确匹配优先，大小写不敏感回退），未授权或不存在的路径返回 404；
@@ -295,7 +299,7 @@ WebView 的全局 file/content 访问保持关闭。标签沿用普通／无痕 
 
 `DevToolsSession`（`devtools/DevToolsCaptureSession.kt`）通过 `NetworkLogStore` 的记录 ID 关联列表与详情。切换文档时，`beginPage` 保留提前到达的新主请求，淘汰记录时由 `onEvicted` 移除对应详情。`storeDetail` 只为列表中仍存在的 ID 写入详情。
 
-`NetworkLogStore.updateLatest` 在同一次 `buffer.edit` 中匹配并更新原生错误记录，返回的 ID 供详情使用。匹配字段是日志中的 URL、方法和 `isForMainFrame`。已拦截、已有状态码或错误码的记录及页面脚本记录不参与。WebView 回调未携带此日志 ID，同条件下选最近一条符合条件的记录。完全相同的并发请求或跨文档迟到的回调仍可能归到另一次请求。
+`NetworkLogStore`（`core/NetworkLogStore.kt`）在同一次 `buffer.edit` 中匹配并更新原生错误记录，返回的 ID 供详情使用。匹配字段是日志中的 URL、方法和 `isForMainFrame`。已拦截、已有状态码或错误码的记录及页面脚本记录不参与。WebView 回调未携带此日志 ID，同条件下选最近一条符合条件的记录。完全相同的并发请求或跨文档迟到的回调仍可能归到另一次请求（**已知例外**，受限于 WebView 原生回调未暴露请求 ID）。
 
 ### 编辑与界面状态
 
@@ -330,7 +334,7 @@ DOM 源码沿用 `SourceReader` 的单次读取预算，`SourceViewerState` 按�
 
 `UserScriptServices` 按脚本、文档和原始 frame 持有网络 Job、菜单命令及临时连接许可。导航、脚本停用或替换、窗口销毁会释放所属任务与回复通道；无痕请求另核对捕获的 `PrivateSession`，旧请求不能操作后续会话。`UserScriptStore.changes` 将已提交的值变化发给同一脚本和同一会话中的运行实例，并区分本地与远端变化。
 
-支持 `JS_INJECTION_IN_FRAME_AND_WORLD` 的 WebView 通过原 frame 的 reply proxy 调用文档开始时安装的接收器。`UserScriptServices.emit` 给 `executeJavaScript` 传入非空回调 `IGNORE_REPLY_RESULT`，以接收 WebView 异步返回的执行结果。其他支持文档开始桥接的提供方为主文档建立 MessagePort，新增的网络、菜单、剪贴板和值监听能力只在主文档运行。敏感响应数据走各自回复通道，不通过页面通用消息事件广播；脚本仍运行在网页环境中，能力范围和隔离限制见[用户脚本说明](features.md#用户脚本)。
+支持 `JS_INJECTION_IN_FRAME_AND_WORLD` 的 WebView 通过原 frame 的 reply proxy 调用文档开始时安装的接收器；`UserScriptServices` 向 `executeJavaScript` 传入非空回调以接收 WebView 异步执行结果。其他支持文档开始桥接的提供方为主文档建立 MessagePort，新增的网络、菜单、剪贴板和值监听能力只在主文档运行。敏感响应数据走各自回复通道，不通过页面通用消息事件广播；脚本仍运行在网页环境中，能力范围和隔离限制见[用户脚本说明](features.md#用户脚本)。
 
 `UserScriptRequest` 使用 `BrowserNetwork` 发起可取消的 HTTP(S) 请求，每次跳转重新检查目标授权，并从发起页面所属普通或无痕 Profile 读取和更新 Cookie；匿名请求不携带或保存 Cookie。当前主机、脚本声明的 `@connect` 与当前文档临时许可共同决定访问范围，范围外目标通过 `UserScriptInteraction` 等待用户决定。连接许可只留在请求文档，界面持有待决定事项，取消任务同时移除对应提示；不写成全局网站授权。
 
@@ -353,8 +357,8 @@ WebView 仅提供整表 SSL 偏好清除，清理后保留范围外的显式证�
 带 Upgrade 的请求只有收到匹配的 101 才进入双向流模式。共享 selector 读取缓冲，背压时才保存待写字节。
 翻译的带凭据请求只跟随同源重定向，避免自定义 API Key 请求头或正文随跨源跳转发送。
 
-### 包名迁移与会话恢复
+### 冻结旧过渡清单与会话恢复
 
-`release/bridge.py` 先构建接收包，再由 `pure.migrationApk` 将其嵌入过渡包。`app/src/migration/AndroidManifest.xml` 只参与迁移变体和调试构建，`migrationPermission` 区分调试和正式签名权限。常规发行版的清单不声明迁移入口。`scripts/build-assets.cjs` 负责打包静态资源，`scripts/androidhost.py` 解析本机 Android 工具。
+0.27.0 过渡包与 0.99.0 接收包已冻结于 `v0.27.0` 发行版，主分支已移除过渡包构建变体，仅保留 `release/bridge.py --verify-frozen` 校验冻结的旧更新清单。`scripts/build-assets.cjs` 负责打包静态资源，`scripts/androidhost.py` 解析本机 Android 工具。
 
 `SettingsTransfer` 使用 `SettingsBackupCodec.prepareExport` 校验迁移分组，`EncryptedBackup` 验证文件后再交给解析器。恢复标签时 `TabManager.replaceMetadata` 更新写入代次，避免导入前排队的快照覆盖导入结果。主动退出的清理标记、限时标签写入与窗口结束归属见[页面、标签与导航](#页面标签与导航)；标记写入失败会反馈，快照超时仍可能恢复上一份成功写入的会话。

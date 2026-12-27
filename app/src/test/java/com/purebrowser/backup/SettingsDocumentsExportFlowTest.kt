@@ -1,7 +1,6 @@
 package com.purebrowser.backup
 
 import android.app.Activity
-import android.app.Application
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Intent
@@ -10,7 +9,6 @@ import android.database.Cursor
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
-import android.os.ParcelFileDescriptor
 import android.view.View
 import android.view.ViewGroup
 import androidx.compose.runtime.BroadcastFrameClock
@@ -22,11 +20,11 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.text.AnnotatedString
 import com.purebrowser.App
 import com.purebrowser.R
 import com.purebrowser.password.PasswordAccess
-import com.purebrowser.password.PasswordStore
 import com.purebrowser.ui.theme.PureBrowserTheme
 import java.io.File
 import java.io.IOException
@@ -177,17 +175,37 @@ class SettingsDocumentsExportFlowTest {
             frame()
             await { hasText(R.string.backup_select_title) }
             if (selectOnly != null) {
-                clickContaining(activity.getString(R.string.backup_select_all, SettingsBackup.ALL_GROUPS.size, SettingsBackup.ALL_GROUPS.size))
-                selectOnly.forEach { click(it) }
-            } else {
-                deselectGroups.forEach { click(it) }
+                clickContaining(activity.getString(R.string.backup_select_all, 9, 9))
             }
+            val toggles = selectOnly ?: deselectGroups
+            if (R.string.settings_group_home in toggles) expand(R.string.backup_home)
+            if (toggles.any { it == R.string.settings_group_browser || it == R.string.search_engine_web }) {
+                expand(R.string.package_migration_group_browser)
+            }
+            toggles.forEach { click(it) }
             click(R.string.backup_select_next)
             val request = shadowOf(activity).nextStartedActivityForResult
             assertNotNull("export picker must open", request)
             assertTrue(activity.activityResultRegistry.dispatchResult(request.requestCode, Activity.RESULT_OK,
                 Intent().setData(output)))
             frame()
+        }
+
+        fun expand(title: Int) {
+            val label = activity.getString(R.string.dev_dom_expand, activity.getString(title))
+            val icon = nodes().first { label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() }
+            val button = generateSequence(icon) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+            button.config[SemanticsActions.OnClick].action!!.invoke()
+            frame()
+        }
+
+        fun checkState(text: String): ToggleableState {
+            val label = nodes().first { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == text } == true
+            }
+            return generateSequence(label) { it.parent }.firstNotNullOf {
+                it.config.getOrNull(SemanticsProperties.ToggleableState)
+            }
         }
 
         fun clickContaining(text: String) {
@@ -618,15 +636,46 @@ class SettingsDocumentsExportFlowTest {
         assertEquals(listOf("webSearch"), error.groups)
     }
 
+    @Test fun categorySelectionKeepsDownloadHistoryIndependentAndShowsMixedStates() {
+        withFixture(protect = false) { fixture ->
+            val activity = fixture.activity
+            val browser = R.string.package_migration_group_browser
+            val records = R.string.migration_group_download_records
+            fixture.documents.exportFile()
+            fixture.frame()
+            fixture.await { fixture.hasText(R.string.backup_select_title) }
+            assertTrue(fixture.hasText(R.string.backup_translation_keys))
+            assertTrue(fixture.hasText(R.string.backup_without_files))
+            assertFalse(fixture.hasText(R.string.search_engine_web))
+            assertFalse(fixture.hasText(R.string.settings_group_home))
+            fixture.expand(browser)
+            fixture.click(R.string.ui_download_settings)
+            assertEquals(ToggleableState.On, fixture.checkState(activity.getString(records)))
+            assertEquals(ToggleableState.Indeterminate, fixture.checkState(activity.getString(browser)))
+            assertEquals(ToggleableState.Indeterminate,
+                fixture.checkState(activity.getString(R.string.backup_select_partial, 8, 1)))
+            assertTrue(fixture.hasText(activity.getString(R.string.backup_items_selected, 5, 6)))
+            fixture.click(browser)
+            assertEquals(ToggleableState.On, fixture.checkState(activity.getString(R.string.ui_download_settings)))
+            assertTrue(fixture.hasText(activity.getString(R.string.backup_select_all, 9, 9)))
+            fixture.click(browser)
+            assertEquals(ToggleableState.Off, fixture.checkState(activity.getString(R.string.migration_group_language)))
+            assertEquals(ToggleableState.Off, fixture.checkState(activity.getString(R.string.package_migration_group_sites)))
+            assertEquals(ToggleableState.On, fixture.checkState(activity.getString(records)))
+            assertTrue(fixture.hasText(activity.getString(R.string.backup_select_all, 8, 9)))
+            fixture.click(R.string.action_cancel)
+        }
+    }
+
     @Test fun emptySelectionDisablesNextAndCancelCreatesNoFile() {
         withFixture(protect = false) { fixture ->
             fixture.documents.exportFile()
             fixture.frame()
             fixture.await { fixture.hasText(R.string.backup_select_title) }
             assertTrue(fixture.isEnabled(R.string.backup_select_next))
-            // Toggle select-all off -> 0/15 selected -> Next disabled.
-            fixture.clickContaining(fixture.activity.getString(R.string.backup_select_all, 15, 15))
-            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_all, 0, 15)))
+            // Toggle select-all off -> 0/9 selected -> Next disabled.
+            fixture.clickContaining(fixture.activity.getString(R.string.backup_select_all, 9, 9))
+            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_all, 0, 9)))
             assertFalse("empty selection must disable Next", fixture.isEnabled(R.string.backup_select_next))
             // Cancel does not launch the system document picker.
             fixture.click(R.string.action_cancel)
@@ -643,7 +692,7 @@ class SettingsDocumentsExportFlowTest {
             fixture.startExport(selectOnly = setOf(
                 R.string.settings_group_browser,
                 R.string.settings_group_home,
-                R.string.migration_group_library,
+                R.string.backup_library,
             ))
             // Passwords were not selected, so no precheck and no vault unlock prompt.
             fixture.await { fixture.hasText(R.string.password_backup_create) }
@@ -655,8 +704,8 @@ class SettingsDocumentsExportFlowTest {
             assertTrue(fixture.hasText(R.string.backup_backed_up))
             assertTrue(fixture.hasText(R.string.settings_group_browser))
             assertTrue(fixture.hasText(R.string.settings_group_home))
-            assertTrue(fixture.hasText(R.string.migration_group_library))
-            assertFalse(fixture.hasText(R.string.password_manager))
+            assertTrue(fixture.hasText(R.string.backup_library))
+            assertFalse(fixture.hasText(R.string.package_migration_group_passwords))
         }
     }
 
@@ -674,7 +723,7 @@ class SettingsDocumentsExportFlowTest {
             assertTrue(fixture.activity.getString(R.string.search_engine_web) in precheckTexts)
             assertTrue(fixture.activity.getString(R.string.settings_group_browser) in precheckTexts)
             assertTrue(fixture.activity.getString(R.string.context_search_image) in precheckTexts)
-            assertFalse("unselected passwords must not appear in precheck", fixture.activity.getString(R.string.password_manager) in precheckTexts)
+            assertFalse("unselected passwords must not appear in precheck", fixture.activity.getString(R.string.package_migration_group_passwords) in precheckTexts)
             fixture.click(R.string.backup_partial_action)
             fixture.await { fixture.hasText(R.string.password_backup_create) }
             fixture.typePassword("backup-pass")
@@ -730,7 +779,7 @@ class SettingsDocumentsExportFlowTest {
             fixture.documents.exportFile()
             fixture.frame()
             fixture.await { fixture.hasText(R.string.backup_select_title) }
-            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_all, 15, 15)))
+            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_all, 9, 9)))
         }
     }
 
@@ -770,10 +819,11 @@ class SettingsDocumentsExportFlowTest {
             fixture.documents.exportFile()
             fixture.frame()
             fixture.await { fixture.hasText(R.string.backup_select_title) }
-            fixture.clickContaining(fixture.activity.getString(R.string.backup_select_all, 15, 15))
+            fixture.clickContaining(fixture.activity.getString(R.string.backup_select_all, 9, 9))
+            fixture.expand(R.string.backup_home)
             fixture.click(R.string.settings_group_home)
-            fixture.click(R.string.migration_group_library)
-            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_all, 2, 15)))
+            fixture.click(R.string.backup_library)
+            assertTrue(fixture.hasText(fixture.activity.getString(R.string.backup_select_partial, 1, 1)))
             fixture.controller.saveInstanceState(state)
         }
 
@@ -816,7 +866,7 @@ class SettingsDocumentsExportFlowTest {
             }
             walk(dialog.window!!.decorView)
             val texts = nodes.flatMap { it.config.getOrNull(SemanticsProperties.Text)?.map { t -> t.text }.orEmpty() }
-            assertTrue(activity.getString(R.string.backup_select_all, 2, 15) in texts)
+            assertTrue(activity.getString(R.string.backup_select_partial, 1, 1) in texts)
             val nextNode = nodes.firstNotNullOf { n ->
                 if (n.config.getOrNull(SemanticsProperties.Text)?.any { it.text == nextText } != true) null
                 else generateSequence(n) { it.parent }.firstOrNull { it.config.contains(SemanticsActions.OnClick) }
@@ -898,9 +948,9 @@ class SettingsDocumentsExportFlowTest {
             pump()
             documents.exportFile()
             pump()
-            // Unselect all, then select only Home (tabs unselected).
-            clickDialogText(activity.getString(R.string.backup_select_all, SettingsBackup.ALL_GROUPS.size, SettingsBackup.ALL_GROUPS.size))
-            clickDialogText(activity.getString(R.string.settings_group_home))
+            // Unselect all, then select only the combined homepage category (tabs unselected).
+            clickDialogText(activity.getString(R.string.backup_select_all, 9, 9))
+            clickDialogText(activity.getString(R.string.backup_home))
             clickDialogText(activity.getString(R.string.backup_select_next))
             val req = shadowOf(activity).nextStartedActivityForResult
             assertNotNull(req)

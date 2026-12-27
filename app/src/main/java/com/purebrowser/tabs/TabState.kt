@@ -1,6 +1,7 @@
 package com.purebrowser.tabs
 
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,14 +21,21 @@ data class TabState(
     val id: String,
     var url: String = "",
     var localHtml: com.purebrowser.text.LocalHtmlDocument? = null,
+    /** Only while a pinned local file awaits reopening or reselection in the normal session. */
+    var localDocumentUri: Uri? = null,
+    /** Relative path inside the granted resource folder when a pinned local tab was on a subpage. */
+    var localSubpagePath: String? = null,
     /** A resource-folder change needs a reload when a suspended page returns to the foreground. */
     var reloadOnSelect: Boolean = false,
     var title: String = "",
     var favicon: Bitmap? = null,
     var savedState: Bundle? = null,
     var group: String = "",
+    var pinned: Boolean = false,
     /** Session-only navigation relationship; never crosses normal/private stacks. */
     var openerTabId: String? = null,
+    /** Suppresses the navigation home dashboard on a popup tab's initial about:blank before it navigates. */
+    var suppressHomeDashboard: Boolean = false,
     /** Retained in this tab stack only; excluded from saved session metadata. */
     var mediaNavigation: MediaNavigation? = null,
 ) {

@@ -44,7 +44,6 @@ import com.purebrowser.ui.translate.TranslationSheetMode
 import com.purebrowser.ui.translate.TranslationSheet
 import com.purebrowser.ui.menu.MoreToolsSheet
 import com.purebrowser.ui.shell.WelcomeDialog
-import com.purebrowser.ui.shell.BrowserAlertDialog
 import android.webkit.GeolocationPermissions
 import android.webkit.HttpAuthHandler
 import android.webkit.JsResult
@@ -76,7 +75,6 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -92,11 +90,6 @@ import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.Lifecycle
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.layout.Column
-import androidx.compose.material3.Text
-import com.purebrowser.ui.components.BrowserTextButton
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -444,10 +437,11 @@ class MainActivity : ComponentActivity(),
 
     /** In-app feedback; ships to BrowserScreen so the host sits above the toolbar. */
     private val snackbarHostState = SnackbarHostState()
-    private val snackbarWindows = com.purebrowser.ui.shell.SnackbarWindows()
+    private val snackbarWindows = com.purebrowser.ui.shell.SnackbarWindows(managedTimeout = true)
 
     private val feedbackQueue = FeedbackQueue()
     private var feedbackDraining = false
+    private val removeparamGuard = com.purebrowser.filter.RemoveparamNavigationGuard()
     private var clearHistoryOnNextFinish = false
     private val popupPages = com.purebrowser.tabs.PopupSessionStore<ParkedPage>()
     private val foregroundClient = BrowserWebViewClient(this)
@@ -471,6 +465,8 @@ class MainActivity : ComponentActivity(),
             override fun isAlive() = page.background
             override fun onStarted(url: String) {
                 if (!page.acceptsDocumentCallback(url)) return
+                // Chromium can emit a late onPageStarted for its own error document after onError.
+                if (page.failure != null && UrlUtils.sameNavigationUrl(url, page.failure?.url)) return
                 page.pendingPrevious = null
                 ReaderMode.onPageStarted(view)
                 downloadRequests.startDocument(page.tab.id)
@@ -481,6 +477,7 @@ class MainActivity : ComponentActivity(),
                 page.loading = true
                 page.failure = null
                 page.certificateError = false
+                if (url != ABOUT_BLANK) page.tab.suppressHomeDashboard = false
                 updateBackgroundDocument(page, url)
             }
             override fun onHistory(url: String) {
@@ -508,9 +505,19 @@ class MainActivity : ComponentActivity(),
                 }
             }
             override fun onError(url: String, code: Int, description: String) {
-                if (!UrlUtils.sameNavigationUrl(url, page.document.url)) return
+                if (!page.acceptsDocumentCallback(url)) return
+                val error = com.purebrowser.core.backgroundLoadError(url, code, description)
+                if (error == null) {
+                    if (UrlUtils.sameNavigationUrl(url, page.document.url)) page.loading = false
+                    return
+                }
                 page.loading = false
-                val error = com.purebrowser.core.backgroundLoadError(url, code, description) ?: return
+                val newDocument = !UrlUtils.sameNavigationUrl(url, page.document.url)
+                if (newDocument) {
+                    page.tab.suppressHomeDashboard = false
+                    page.certificateError = false
+                    updateBackgroundDocument(page, url)
+                }
                 page.failure = error.failure
                 page.certificateError = page.certificateError || error.certificateError
             }
@@ -520,9 +527,10 @@ class MainActivity : ComponentActivity(),
                 val type = classifyResourceType(request)
                 val session = pages.devTools.sessionFor(view)
                 val id = session?.recordNativeRequest(request, document.url, type)
-                if (!filter.shouldBlock(request, document.url, document.filtering, type, countForPage = false)) return null
+                val action = filter.evaluate(request, document.url, document.filtering, type, countForPage = false)
+                if (action == com.purebrowser.filter.FilterController.FilterAction.ALLOW) return null
                 id?.let { session?.markNativeBlocked(it) }
-                return BLOCKED_RESPONSE
+                return filter.stubResponse(action) ?: BLOCKED_RESPONSE
             }
             override fun onGone(view: WebView, crashed: Boolean) = onRenderProcessGone(view, crashed)
         }, foregroundClient)
@@ -626,6 +634,8 @@ class MainActivity : ComponentActivity(),
     private lateinit var runtimePermissionLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var downloadDirectoryLauncher: ActivityResultLauncher<Uri?>
     private var downloadDirectoryJob: Job? = null
+    // The system picker belongs to the window. Only its target tab ID goes into saved state.
+    private var pendingLocalHtmlRestoreTabId by mutableStateOf<String?>(null)
     private lateinit var localHtmlFileLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var localHtmlDirectoryLauncher: ActivityResultLauncher<Uri?>
     private lateinit var passwordAccess: com.purebrowser.password.PasswordAccess
@@ -636,7 +646,6 @@ class MainActivity : ComponentActivity(),
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (redirectBrowserLaunch()) return
         passwordAccess = com.purebrowser.password.PasswordAccess(this, lifecycleScope, (application as App).passwords, ::toast)
         passwordController = com.purebrowser.password.PasswordController(passwordAccess.store,
             { view -> ::pages.isInitialized && isCurrentWebView(view) && !hasCertificateWarning && !showWelcome && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) },
@@ -665,6 +674,7 @@ class MainActivity : ComponentActivity(),
 
         val app = application as App
         sessionState = androidx.lifecycle.ViewModelProvider(this)[com.purebrowser.tabs.BrowserSessionState::class.java]
+        pendingLocalHtmlRestoreTabId = savedInstanceState?.getString(STATE_LOCAL_HTML_RESTORE_TAB)
         app.prepareWebEngine()
         pages = com.purebrowser.core.BrowserPageHost(this, { app.secureDns.detach(it) }, ::onPageReleased)
         filter = app.filterController
@@ -715,7 +725,10 @@ class MainActivity : ComponentActivity(),
         normalTabManager = sessionState.normalTabs
         val initialIntent = intent
         val restore = if (sessionState.initialized) null else lifecycleScope.async {
-            restoreBrowserTabs(normalTabManager, NORMAL_TABS_PREFS, restoreLastSession)
+            val migrationPrefs = getSharedPreferences("package_migration", MODE_PRIVATE)
+            val migratedTabs = migrationPrefs.getBoolean("restore_tabs", false)
+            normalTabManager.restoreMetadata(this@MainActivity, NORMAL_TABS_PREFS, restore = restoreLastSession || migratedTabs)
+            if (migratedTabs) migrationPrefs.edit { remove("restore_tabs") }
             sessionState.initialized = true
         }
         // A recreated Activity in this process retains its tabs. A fresh process follows
@@ -805,15 +818,46 @@ class MainActivity : ComponentActivity(),
         }
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                // A picker result can arrive on start, before a cold session has restored its tab IDs.
+                restore?.await()
                 sessionState.localHtmlOpenResults.collect {
                     val results = sessionState.consumeLocalHtmlOpenResults()
-                    if (results.any { it.owner !== tabManager }) toast(getString(R.string.local_html_open_cancelled))
+                    if (results.any { it.userInitiated && it.owner !== tabManager }) toast(getString(R.string.local_html_open_cancelled))
                     for (result in results) {
+                        val targetId = result.targetTabId
                         if (tabManager !== result.owner) continue
                         val document = result.document
-                        if (document == null) { toast(getString(R.string.local_html_open_failed)); continue }
+                        if (document == null) {
+                            if (result.userInitiated) toast(getString(R.string.local_html_open_failed))
+                            continue
+                        }
+                        if (targetId != null) {
+                            val target = normalTabManager.tabs.firstOrNull {
+                                it.id == targetId && it.pinned && it.localDocumentUri != null
+                            } ?: continue
+                            // Renew persistable permission on every accepted user reselection, even
+                            // when another pinned tab already references the same URI.
+                            if (result.userInitiated && restoreLastSession) {
+                                TabManager.retainLocalHtmlGrant(this@MainActivity, document.uri)
+                            }
+                            val targetUrl = result.subpagePath?.let { document.subpageUrl(it) } ?: document.url
+                            target.localHtml = document
+                            target.localDocumentUri = null
+                            target.localSubpagePath = null
+                            target.url = targetUrl
+                            target.title = LocalHtmlDocument.displayName(targetUrl).ifBlank { document.name }
+                            target.savedState = null
+                            target.favicon = null
+                            target.thumbnail = null
+                            target.mediaNavigation = null
+                            tabManager.notifyChanged()
+                            if (tabManager.currentTab?.id == targetId) loadCurrentTab()
+                            if (restoreLastSession) persistNormalSession(savePageHistory = false)
+                            continue
+                        }
                         val current = tabManager.currentTab
-                        val reuseHome = current != null && (current.url.isBlank() || navigator.isHomeDocument(current.url))
+                        val reuseHome = current != null && current.localDocumentUri == null &&
+                            (current.url.isBlank() || navigator.isHomeDocument(current.url))
                         if (reuseHome) {
                             current!!.url = document.url
                             current.title = document.name
@@ -860,12 +904,14 @@ class MainActivity : ComponentActivity(),
                             snackbar(
                                 getString(R.string.local_html_folder_not_found),
                                 actionLabel = getString(R.string.local_html_retry_folder),
+                                ownerTabId = tabManager.currentTab?.id,
                             ) { requestLocalHtmlDirectory(result.document) }
                         }
                         LocalHtmlDocument.DirectoryFailure.TOO_SHALLOW -> if (isLocalHtmlOwner(result.document)) {
                             snackbar(
                                 getString(R.string.local_html_folder_too_shallow),
                                 actionLabel = getString(R.string.local_html_retry_folder),
+                                ownerTabId = tabManager.currentTab?.id,
                             ) { requestLocalHtmlDirectory(result.document) }
                         }
                         LocalHtmlDocument.DirectoryFailure.UNAVAILABLE -> toast(getString(R.string.local_html_folder_unavailable))
@@ -917,6 +963,7 @@ class MainActivity : ComponentActivity(),
             com.purebrowser.ui.shell.LocalSnackbarHostState provides snackbarHostState,
             com.purebrowser.ui.shell.LocalSnackbarWindows provides snackbarWindows,
         ) {
+            com.purebrowser.ui.shell.SnackbarAutoDismiss(snackbarHostState)
             val localOriginDocument = tabManager.currentTab?.localHtml?.takeIf { it.sameOrigin(state.currentUrl) }
             val localDocument = localOriginDocument?.takeIf { it.matches(state.currentUrl) }
             LaunchedEffect(localOriginDocument, sessionState.pendingLocalHtmlDirectory) {
@@ -934,9 +981,7 @@ class MainActivity : ComponentActivity(),
                             message = getString(if (needsParent) R.string.local_html_needs_parent_folder else R.string.local_html_needs_folder),
                             actionLabel = getString(if (needsParent) R.string.local_html_choose_parent_action else R.string.local_html_choose_folder_action),
                             ownerTabId = ownerTabId,
-                            onAction = {
-                            requestLocalHtmlDirectory(document, automatic = true)
-                            },
+                            onAction = { requestLocalHtmlDirectory(document, automatic = true) },
                         )
                     }
                 }
@@ -1058,7 +1103,10 @@ class MainActivity : ComponentActivity(),
                         com.purebrowser.ui.download.DownloadAgainDialog(
                             onConfirm = {
                                 if (downloadRequests.pending.value === confirmation) {
-                                    confirmDownloadRequest(confirmation.request.response?.unavailable?.value != null)
+                                    confirmDownloadRequest(
+                                        retryResponse = confirmation.request.response?.unavailable?.value != null,
+                                        filename = confirmation.request.filename,
+                                    )
                                 }
                             },
                             onCancel = cancel,
@@ -1139,9 +1187,13 @@ class MainActivity : ComponentActivity(),
                 passwordAccess.store.state.map { it.ready && it.enabled }.distinctUntilChanged()
                     .collect(pages::applyPasswordAutofill)
             }
+            val pendingFile = tabManager.currentTab?.takeIf { it.localDocumentUri != null }
+            val openingFile = pendingFile != null && (pendingFile.id in sessionState.openingLocalHtmlTabs ||
+                pendingLocalHtmlRestoreTabId == pendingFile.id)
             BrowserScreen(
                 state = state,
                 webView = webView,
+                webViewAttachmentRevision = pages.attachmentRevision,
                 onNavigate = navigator::navigate,
                 onBack = { navigateBackAcrossTabs() },
                 onBackLongPress = navigator::showBackHistory,
@@ -1163,6 +1215,10 @@ class MainActivity : ComponentActivity(),
                     openSheet(Sheet.TABS)
                 },
                 tabCount = tabManager.count,
+                isCurrentTabPinned = tabManager.isCurrentTabPinned,
+                localHtmlRestoring = openingFile,
+                localHtmlNeedsReselection = pendingFile != null && !openingFile,
+                onReselectLocalHtml = ::reselectPinnedLocalHtml,
                 isVideoFullscreen = fullscreenView != null,
                 translationVisible = !translation.closing &&
                     (translation.sessionActive || translation.pageTranslated || translation.hasPending),
@@ -1175,8 +1231,8 @@ class MainActivity : ComponentActivity(),
                     openSheet(Sheet.CAST)
                     cast.search()
                 },
-                showHomeDashboard = homepageMode == HomepageMode.NAVIGATION &&
-                    state.currentUrl == ABOUT_BLANK,
+                showHomeDashboard = pendingFile == null && homepageMode == HomepageMode.NAVIGATION &&
+                    state.currentUrl == ABOUT_BLANK && !tabManager.isCurrentTabHomeSuppressed,
                 homeShortcuts = homeShortcuts,
                 onOpenHomeShortcut = { shortcut -> navigator.navigate(shortcut.url) },
                 onSaveHomeShortcut = ::saveHomeShortcut,
@@ -1214,10 +1270,7 @@ class MainActivity : ComponentActivity(),
                 isBrowserFullscreen = browserPreferences.browserFullscreenEnabled,
                 onContinueFullscreen = { applyWindowInsetsPolicy() },
                 onExitBrowserFullscreen = { setBrowserFullscreenEnabled(false) },
-                onSwitchTab = { delta ->
-                    val next = tabManager.currentIndex + delta
-                    if (next in tabManager.tabs.indices) switchToTab(next)
-                },
+                onSwitchTab = { delta -> switchToTab(tabManager.currentIndex + delta) },
                 onSecurityClick = ::showSiteInformation,
                 onOpenSiteSettings = SiteOrigin.of(state.currentUrl)?.let { origin -> ({ showSiteOrigin = origin }) },
                 bookmarkManager = bookmarkManager,
@@ -1346,6 +1399,7 @@ class MainActivity : ComponentActivity(),
                         tabs = tabManager.tabs,
                         currentIndex = tabManager.currentIndex,
                         isIncognito = privacy.isIncognito,
+                        incognitoFallback = privacy.isIncognito && !privacy.hasRealIsolation,
                         revision = tabManager.revision,
                         onSelectTab = { id ->
                             sheetAction(entry) { switchToTab(tabManager.tabs.indexOfFirst { it.id == id }) }
@@ -1353,8 +1407,12 @@ class MainActivity : ComponentActivity(),
                         onCloseTab = { id ->
                             closeTab(tabManager.tabs.indexOfFirst { it.id == id })
                         },
+                        onTogglePin = { id ->
+                            togglePinTab(tabManager.tabs.indexOfFirst { it.id == id })
+                        },
                         onNewTab = { sheetAction(entry, ::createNewTab) },
                         onCloseAll = { sheetAction(entry, ::closeAllTabs) },
+                        onCloseFiltered = ::closeFilteredTabs,
                         onDismiss = { dismissSheet(entry) },
                     )
 
@@ -1441,7 +1499,6 @@ class MainActivity : ComponentActivity(),
                             }
                         },
                         onDeleteDownload = downloadPresenter::delete,
-                        onClearCompleted = downloadPresenter::clearCompleted,
                     )
 
                     Sheet.SETTINGS -> CurrentSettings(entry)
@@ -1468,8 +1525,13 @@ class MainActivity : ComponentActivity(),
                             pageTranslated = translation.pageTranslated,
                             pageActive = translation.pageActive,
                             error = translation.errorMessage,
+                            canResume = translation.canResume,
+                            keyStorageError = translation.keyStorageError,
+                            settingsReady = translation.settingsReady,
+                            onClearUnreadableKeys = translation::clearUnreadableKeys,
                             onSettingsChange = translation::updateSettings,
                             onTranslatePage = translation::translatePage,
+                            onResumeTranslation = translation::resumeTranslation,
                             onRestorePage = translation::restore,
                             onCancel = translation::restore,
                             onDismiss = { dismissSheet(entry) },
@@ -1727,7 +1789,7 @@ class MainActivity : ComponentActivity(),
             onHomepageModeChange = { mode ->
                 homepageMode = mode
                 homeRepository.saveMode(mode)
-                if (state.currentUrl == ABOUT_BLANK && mode == HomepageMode.FIXED_URL) {
+                if (state.currentUrl == ABOUT_BLANK && !tabManager.isCurrentTabHomeSuppressed && mode == HomepageMode.FIXED_URL) {
                     navigator.goHome()
                 }
                 toast(
@@ -1953,7 +2015,13 @@ class MainActivity : ComponentActivity(),
             sessionState.saveLocalHtmlDirectory(document, uri)
         }
         localHtmlFileLauncher = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null && isExternalDocument(uri)) {
+            val restoreTabId = pendingLocalHtmlRestoreTabId
+            pendingLocalHtmlRestoreTabId = null
+            if (restoreTabId != null) {
+                if (uri != null && isExternalDocument(uri) && !privacy.isIncognito) {
+                    sessionState.openLocalHtml(uri.normalizeScheme(), restoreTabId)
+                }
+            } else if (uri != null && isExternalDocument(uri)) {
                 dispatchLaunch(PendingLaunch(Intent.ACTION_VIEW, uri.normalizeScheme(), "text/html", null, null))
             }
         }
@@ -2014,7 +2082,108 @@ class MainActivity : ComponentActivity(),
 
         pages.install(view, lifecycleScope, userScripts, filter, activeSites,
             isPrivate = { privacy.isIncognito },
-            fileListener = pageFileListener, passwords = passwordController, onMediaSignal = ::applyMediaSignal)
+            fileListener = pageFileListener, passwords = passwordController, onMediaSignal = ::applyMediaSignal,
+            scriptHost = userScriptHost)
+    }
+
+    private val userScriptHost = object : com.purebrowser.userscript.UserScriptHost {
+        private fun tabIdFor(view: WebView): String? = when {
+            pages.current === view -> pages.ownerTabId
+            else -> pages.parked.idOf { it.view === view } ?: popupPages.idOf { it.view === view }
+        }
+
+        override fun openTab(opener: WebView, url: String, active: Boolean, insert: Boolean): String? {
+            if (isFinishing || isDestroyed || !UrlUtils.isHttpUrl(url)) return null
+            val openerId = tabIdFor(opener) ?: return null
+            if (active) saveCurrentTab()
+            val tabId = tabManager.createTab(
+                url = url,
+                select = active,
+                title = UrlUtils.hostOf(url).orEmpty(),
+                openerTabId = openerId,
+                insertAfterTabId = if (insert) openerId else null,
+            )
+            if (!active) {
+                persistNormalSession()
+            } else {
+                loadCurrentTab()
+            }
+            return tabId
+        }
+
+        override fun closeTabById(tabId: String): Boolean {
+            if (isFinishing || isDestroyed) return false
+            val index = tabManager.tabs.indexOfFirst { it.id == tabId }
+            return if (index >= 0) closeTab(index) else false
+        }
+
+        override fun closeTabForView(view: WebView): Boolean {
+            val tabId = tabIdFor(view) ?: return false
+            return closeTabById(tabId)
+        }
+
+        override fun focusTabForView(view: WebView): Boolean {
+            if (isFinishing || isDestroyed) return false
+            val tabId = tabIdFor(view) ?: return false
+            val index = tabManager.tabs.indexOfFirst { it.id == tabId }
+            if (index < 0) return false
+            if (index == tabManager.currentIndex) return true
+            return switchToTab(index)
+        }
+
+        override fun requestDownload(
+            view: WebView,
+            url: String,
+            filename: String?,
+            referer: String?,
+            sourcePageUrl: String,
+            expectedPrivate: Boolean,
+        ): Boolean {
+            if (isFinishing || isDestroyed || privacy.isIncognito != expectedPrivate) return false
+            if (pages.current !== view || tabIdFor(view) != tabManager.currentTab?.id) return false
+            if (!UrlUtils.isHttpUrl(url) || LocalHtmlDocument.isLocalUrl(url)) return false
+            val cleanName = filename?.let(com.purebrowser.download.DownloadValidation::sanitizeFilename)
+                ?.takeIf { it.isNotBlank() }
+            return submitDownloadRequest(
+                url = url,
+                userAgent = view.settings.userAgentString,
+                contentDisposition = null,
+                mimeType = null,
+                fromUser = false,
+                referer = referer,
+                sourcePageUrl = sourcePageUrl.takeIf { UrlUtils.isHttpUrl(it) },
+                suggestedFilename = cleanName,
+            )
+        }
+
+        override fun showNotification(
+            view: WebView,
+            scriptName: String,
+            title: String,
+            text: String,
+            hasOnClick: Boolean,
+            onClick: () -> Unit,
+            onDone: (Boolean) -> Unit,
+        ): Boolean {
+            if (isFinishing || isDestroyed) return false
+            if (tabIdFor(view) == null) return false
+            val cleanScript = scriptName.trim()
+            val cleanTitle = title.trim()
+            val attributedTitle = when {
+                cleanScript.isEmpty() -> cleanTitle
+                cleanTitle.isEmpty() || cleanTitle.equals(cleanScript, ignoreCase = true) -> cleanScript
+                else -> "$cleanScript · $cleanTitle"
+            }
+            val message = listOf(attributedTitle, text.trim()).filter { it.isNotEmpty() }.joinToString(": ").take(240)
+            if (message.isEmpty()) return false
+            return enqueueSnackbar(
+                message = message,
+                actionLabel = if (hasOnClick) getString(R.string.script_notification_open) else null,
+                important = true,
+                onAction = if (hasOnClick) onClick else null,
+                onDone = onDone,
+            )
+        }
     }
 
     /** Saves the choice and applies it to the page that is playing now, without waiting for a probe. */
@@ -2310,9 +2479,13 @@ class MainActivity : ComponentActivity(),
         mediaProbeJob?.cancel()
         media.clear()
         tabManager.createTab(openerTabId = openerId)
+        dismissOtherTabFeedback()
         tabManager.currentTab?.let { tab ->
+            tab.suppressHomeDashboard = true
+            tabManager.notifyChanged()
             translation.onTabChanging(tab.id, tabManager.tabs.mapTo(HashSet()) { it.id })
         }
+        lastMainFrameNavigationUrl = null
         pages.bindLocalDocument(popup, tabManager.currentTab?.localHtml)
         exitConfirmation.reset()
         pages.ownerTabId = tabManager.currentTab?.id
@@ -2483,6 +2656,7 @@ class MainActivity : ComponentActivity(),
             publishOwnership()
         } else {
             privateSites = null
+            incognitoTabManager.tabs.forEach { removeparamGuard.onTabClosed(it.id) }
             incognitoTabManager.clearAllTabs()
             tabManager = normalTabManager
             publishOwnership()
@@ -2522,11 +2696,18 @@ class MainActivity : ComponentActivity(),
 
     // --- Tab management ---
 
+    private fun dismissOtherTabFeedback() {
+        val current = snackbarHostState.currentSnackbarData ?: return
+        val owner = (current.visuals as? FeedbackMessage)?.ownerTabId ?: return
+        if (owner != tabManager.currentTab?.id) current.dismiss()
+    }
+
     /**
      * Loads the current tab's state into the WebView.
      * If the tab has saved state, restore it; otherwise load its URL.
      */
     private fun loadCurrentTab() {
+        dismissOtherTabFeedback()
         if (pages.ownerTabId != tabManager.currentTab?.id) requestOwnership.clear()
         dismissSiteInformation()
         endArticle()
@@ -2550,6 +2731,7 @@ class MainActivity : ComponentActivity(),
         val oldId = pages.ownerTabId
         val wasReady = pages.readyTabId
         visiblePreviewTab = null
+        lastMainFrameNavigationUrl = null
         pages.readyTabId = null
         dismissPageContext()
         // The pick belongs to the page it was started on, and that page is about to stop being the
@@ -2618,6 +2800,7 @@ class MainActivity : ComponentActivity(),
                     state.pageFailure = target.failure
                     if (!target.loading) {
                         state.onPageFinished(url, webView.canGoBack(), webView.canGoForward())
+                        if (target.failure != null) state.onPageError()
                         pages.readyTabId = tab.id.takeIf { target.failure == null }
                     }
                     state.onTitleChanged(LocalHtmlDocument.displayTitle(url, webView.title ?: tab.title))
@@ -2636,6 +2819,24 @@ class MainActivity : ComponentActivity(),
             }
         }
         pages.ownerTabId = tab.id
+        val localDocumentUri = tab.localDocumentUri?.takeIf { tab.localHtml == null }
+        if (localDocumentUri != null) {
+            pages.readyTabId = null
+            state.pageFailure = null
+            state.onPageStarted(ABOUT_BLANK)
+            state.onPageFinished(ABOUT_BLANK, false, false)
+            state.onTitleChanged(tab.title)
+            if (tabManager === normalTabManager && !privacy.isIncognito &&
+                tab.id != pendingLocalHtmlRestoreTabId) {
+                sessionState.openLocalHtml(
+                    localDocumentUri,
+                    tab.id,
+                    userInitiated = false,
+                    subpagePath = tab.localSubpagePath,
+                )
+            }
+            return
+        }
         // WebView.restoreState is only supported before the instance builds history.
         // Reusing a loaded instance loses restored navigation entries on older providers.
         if (tab.savedState != null && webView.copyBackForwardList().size > 0) {
@@ -2681,6 +2882,7 @@ class MainActivity : ComponentActivity(),
     }
 
     private var visiblePreviewTab: String? = null
+    private var lastMainFrameNavigationUrl: String? = null
     private var thumbnailRequest = 0L
 
     // A detached WebView can finish loading before Chromium has painted its first frame.
@@ -2793,18 +2995,44 @@ class MainActivity : ComponentActivity(),
         loadCurrentTab()
     }
 
-    private fun switchToTab(index: Int) {
-        if (index !in tabManager.tabs.indices || index == tabManager.currentIndex) return
+    private fun switchToTab(index: Int): Boolean {
+        if (index !in tabManager.tabs.indices || index == tabManager.currentIndex) return false
         saveCurrentTab()
         tabManager.switchToIndex(index)
         loadCurrentTab()
         translation.refresh()
+        return true
     }
 
-    private fun closeTab(index: Int) {
-        if (index !in tabManager.tabs.indices) return
+    private fun togglePinTab(index: Int) {
+        val tab = tabManager.tabs.getOrNull(index) ?: return
+        val pinned = !tab.pinned
+        val returnHome = !pinned && tab === tabManager.currentTab && tab.localDocumentUri != null
+        if (!tabManager.setPinned(index, pinned)) return
+        if (returnHome) loadCurrentTab()
+        if (tabManager === normalTabManager) persistNormalSession(savePageHistory = false)
+        toast(getString(if (pinned) R.string.tab_pinned else R.string.tab_unpinned))
+    }
+
+    private fun reselectPinnedLocalHtml() {
+        val tab = tabManager.currentTab?.takeIf { it.pinned && it.localDocumentUri != null && it.localHtml == null } ?: return
+        if (pendingLocalHtmlRestoreTabId != null) return
+        pendingLocalHtmlRestoreTabId = tab.id
+        try {
+            localHtmlFileLauncher.launch(arrayOf("text/html"))
+        } catch (_: android.content.ActivityNotFoundException) {
+            pendingLocalHtmlRestoreTabId = null
+            toast(getString(R.string.local_html_open_failed))
+        }
+    }
+
+    private fun closeTab(index: Int): Boolean {
+        if (index !in tabManager.tabs.indices || tabManager.tabs[index].pinned) return false
         exitConfirmation.reset()
-        popupPages.remove(tabManager.tabs[index].id)?.let { page ->
+        val closedId = tabManager.tabs[index].id
+        removeparamGuard.onTabClosed(closedId)
+        pages.onTabClosed(closedId)
+        popupPages.remove(closedId)?.let { page ->
             page.background = false
             if (page.view !== pages.current) disposePopupPage(page)
         }
@@ -2819,15 +3047,69 @@ class MainActivity : ComponentActivity(),
             pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
         }
         persistNormalSession()
+        return true
     }
 
     private fun closeAllTabs() {
-        clearResidentTabs()
-        downloadRequests.resetTransientState()
-        tabManager.clearAllTabs()
-        webView.stopLoading()
-        loadCurrentTab()
-        translation.refresh()
+        if (tabManager.tabs.none { it.pinned }) {
+            tabManager.tabs.forEach {
+                removeparamGuard.onTabClosed(it.id)
+                pages.onTabClosed(it.id)
+            }
+            clearResidentTabs()
+            downloadRequests.resetTransientState()
+            tabManager.clearAllTabs()
+            webView.stopLoading()
+            loadCurrentTab()
+            translation.refresh()
+            persistNormalSession()
+            return
+        }
+        val wasCurrentPinned = tabManager.currentTab?.pinned == true
+        val removedIds = tabManager.clearUnpinnedTabs()
+        if (removedIds.isEmpty()) return
+        exitConfirmation.reset()
+        removedIds.forEach { id ->
+            removeparamGuard.onTabClosed(id)
+            pages.onTabClosed(id)
+            popupPages.remove(id)?.let { page ->
+                page.background = false
+                if (page.view !== pages.current) disposePopupPage(page)
+            }
+        }
+        pruneResidentTabs()
+        if (!wasCurrentPinned) {
+            webView.stopLoading()
+            loadCurrentTab()
+            translation.refresh()
+        } else {
+            pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
+        }
+        persistNormalSession()
+    }
+
+    private fun closeFilteredTabs(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        val selectedBefore = tabManager.currentTab?.id
+        val removedIds = tabManager.clearUnpinnedTabs(ids)
+        if (removedIds.isEmpty()) return
+        exitConfirmation.reset()
+        removedIds.forEach { id ->
+            removeparamGuard.onTabClosed(id)
+            pages.onTabClosed(id)
+            popupPages.remove(id)?.let { page ->
+                page.background = false
+                if (page.view !== pages.current) disposePopupPage(page)
+            }
+        }
+        pruneResidentTabs()
+        if (selectedBefore in removedIds) {
+            webView.stopLoading()
+            loadCurrentTab()
+            translation.refresh()
+        } else {
+            pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
+        }
         persistNormalSession()
     }
 
@@ -2914,8 +3196,10 @@ class MainActivity : ComponentActivity(),
     private fun openDownloadNotificationGuide() {
         when (com.purebrowser.download.DownloadNotificationGuide.route(this)) {
             com.purebrowser.download.DownloadNotificationGuide.Route.PermissionRequest -> {
-                com.purebrowser.download.DownloadNotificationGuide.markPermissionRequested(this)
-                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                    com.purebrowser.download.DownloadNotificationGuide.markPermissionRequested(this)
+                    notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+                }
             }
             com.purebrowser.download.DownloadNotificationGuide.Route.ChannelSettings ->
                 com.purebrowser.download.DownloadNotificationGuide.safeStart(
@@ -2991,29 +3275,38 @@ class MainActivity : ComponentActivity(),
         contentLength: Long = -1,
         fromUser: Boolean = false,
         referer: String? = null,
+        sourcePageUrl: String? = null,
         response: com.purebrowser.download.DownloadResponse? = null,
-    ) {
+        suggestedFilename: String? = null,
+    ): Boolean {
+        releasePopupHomeSuppressionIfBlank()
         // Virtual local resources are served only inside WebView, never by the HTTP engine.
-        val filename = if (LocalHtmlDocument.isLocalUrl(url)) null
-            else downloadHandler.previewFilename(url, contentDisposition, mimeType)
+        val filename = when {
+            LocalHtmlDocument.isLocalUrl(url) -> null
+            !suggestedFilename.isNullOrBlank() -> suggestedFilename
+            else -> downloadHandler.previewFilename(url, contentDisposition, mimeType)
+        }
         if (filename == null) {
             response?.close()
             toast(getString(R.string.ui_unable_to_start_the_download))
-            return
+            return false
         }
-        val origin = com.purebrowser.download.DownloadValidation.validHttpUrl(referer ?: state.currentUrl)
+        val httpReferer = com.purebrowser.download.DownloadValidation.validHttpUrl(referer ?: state.currentUrl)
             ?.takeUnless(LocalHtmlDocument::isLocalUrl)
-        val sourceOrigin = origin?.let(com.purebrowser.site.SiteOrigin::of)
-        if (!fromUser && downloadsBlockedFor(origin)) {
+        val policyOriginUrl = com.purebrowser.download.DownloadValidation
+            .validHttpUrl(sourcePageUrl ?: referer ?: state.currentUrl)
+            ?.takeUnless(LocalHtmlDocument::isLocalUrl)
+        val sourceOrigin = policyOriginUrl?.let(com.purebrowser.site.SiteOrigin::of)
+        if (!fromUser && downloadsBlockedFor(policyOriginUrl)) {
             response?.close()
-            return
+            return false
         }
         val cookie = privacy.cookiesFor(url)
         // A taken-over response already owns its bytes and keeps its one submission-time capture;
         // only a new network request is blocked when the isolated private jar cannot be read.
         if (response == null && cookie.isFailure) {
             toast(getString(R.string.private_cookie_read_failed))
-            return
+            return false
         }
         val request = com.purebrowser.download.DownloadRequestCoordinator.Request(
             url = url,
@@ -3021,14 +3314,16 @@ class MainActivity : ComponentActivity(),
             mimeType = mimeType,
             userAgent = userAgent,
             contentDisposition = contentDisposition,
-            referer = origin,
+            referer = httpReferer,
             isPrivate = privacy.isIncognito,
             cookieHeader = cookie.getOrNull(),
             sourceOrigin = sourceOrigin,
             contentLength = contentLength.takeIf { it >= 0 },
             response = response,
         )
-        handleDownloadSubmission(if (fromUser) downloadRequests.submitFromUser(request) else downloadRequests.submit(request))
+        val result = if (fromUser) downloadRequests.submitFromUser(request) else downloadRequests.submit(request)
+        handleDownloadSubmission(result)
+        return result is com.purebrowser.download.DownloadRequestCoordinator.SubmitResult.Confirm
     }
 
     /** A page the user blocked cannot start a download on its own; only a direct action can. */
@@ -3226,7 +3521,7 @@ class MainActivity : ComponentActivity(),
         lifecycleScope.launch {
             val shortcuts = withContext(Dispatchers.IO) {
                 val icon = com.purebrowser.data.SiteIcons.read(this@MainActivity, bookmark.url)
-                try { addHomeShortcut(bookmark.title, bookmark.url, icon) } finally { icon?.recycle() }
+                addHomeShortcut(bookmark.title, bookmark.url, icon)
             }
             if (shortcuts != null) homeShortcuts = shortcuts
             toast(getString(if (shortcuts?.any { it.url == bookmark.url } == true)
@@ -3425,7 +3720,7 @@ class MainActivity : ComponentActivity(),
         val old = webView
         requestOwnership.clear()
         pages.discard(old)
-        tabManager.currentTab?.apply { savedState = null; thumbnail = null; url = ABOUT_BLANK; title = "" }
+        tabManager.currentTab?.apply { savedState = null; thumbnail = null; url = ABOUT_BLANK; title = ""; suppressHomeDashboard = false }
         pages.current = acquireFreshPage()
         if (profileUnavailable) return
         applySiteSettings(webView, ABOUT_BLANK)
@@ -3486,6 +3781,21 @@ class MainActivity : ComponentActivity(),
             val referer = request.observedReferer()
             tab.mediaNavigation = mediaNavigation.followNativeRedirect(url, referer)
         }
+        if (mediaNavigation == null && request.method.equals("GET", ignoreCase = true) &&
+            UrlUtils.isHttpUrl(url) && !LocalHtmlDocument.isLocalUrl(url)) {
+            val siteFiltering = activeSites.get(url).filtering
+            // Evaluate $removeparam against the destination document itself (not the referring page).
+            val cleaned = filter.cleanUrl(url, url, siteFiltering)
+            if (cleaned != null && cleaned != url && UrlUtils.isHttpUrl(cleaned)) {
+                val tabId = tab?.id.orEmpty()
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (removeparamGuard.shouldRewrite(tabId, cleaned, request.hasGesture(), now)) {
+                    navigator.loadObserved(cleaned, request.observedReferer())
+                    return true
+                }
+            }
+        }
+        if (UrlUtils.isHttpUrl(url)) lastMainFrameNavigationUrl = url
         return false
     }
 
@@ -3493,6 +3803,10 @@ class MainActivity : ComponentActivity(),
         visiblePreviewTab = null
         thumbnailRequest++
         if (!state.acceptsDocumentCallback(url)) return
+        // Chromium may emit a late onPageStarted for its built-in error document after onPageError.
+        // Ignoring it keeps navigationTerminated=true so onPageCommitVisible cannot clear pageFailure.
+        if (state.isErrorDocumentCallback(url)) return
+        lastMainFrameNavigationUrl = null
         dismissSiteInformation()
         tabManager.currentTab?.let { tab ->
             tab.mediaNavigation = tab.mediaNavigation?.follow(url, isRedirect = false)
@@ -3532,8 +3846,13 @@ class MainActivity : ComponentActivity(),
             // WebView-driven links and POSTs reach this point without going through PageNavigator.
             // Wait for a document start: a request alone may turn into a download.
             tab.discardSnapshotsForNavigation(url)
+            if (!LocalHtmlDocument.isLocalUrl(url)) {
+                tab.localDocumentUri = null
+                tab.localSubpagePath = null
+            }
             tab.favicon = null
             tab.url = url
+            if (url != ABOUT_BLANK) tab.suppressHomeDashboard = false
         }
         tabManager.notifyChanged()
         refreshBookmarkStatus(url)
@@ -3571,6 +3890,7 @@ class MainActivity : ComponentActivity(),
         // until doUpdateVisitedHistory. BrowserWebViewClient already filters the source view;
         // only a finish for the document still displayed can mark this tab ready.
         if (url != webView.url || !state.acceptsDocumentCallback(url)) return
+        lastMainFrameNavigationUrl = null
         workerDocument = documentFor(url)
         publishOwnership()
         val resetHistory = clearHistoryOnNextFinish
@@ -3639,13 +3959,51 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    override fun onPageError(url: String, code: Int, description: String) {
-        if (!UrlUtils.sameNavigationUrl(url, state.currentUrl)) return
-        state.onPageError()
+    override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {
+        val matchesCurrent = UrlUtils.sameNavigationUrl(url, state.currentUrl)
+        val matchesUpgrade = UrlUtils.isHttpsUpgrade(url, state.currentUrl)
+        val matchesPendingNav = lastMainFrameNavigationUrl != null &&
+            UrlUtils.sameNavigationUrl(url, lastMainFrameNavigationUrl)
+        val matchesView = pages.current?.url?.let { UrlUtils.sameNavigationUrl(url, it) } == true
+        val isAwaitingPopup = state.currentUrl == ABOUT_BLANK && tabManager.currentTab?.suppressHomeDashboard == true
+        val accepts = matchesCurrent || matchesUpgrade || matchesPendingNav || isAwaitingPopup ||
+            (state.acceptsDocumentCallback(url) && (matchesView || (isPost && !state.isAwaitingDocumentFinish)))
+        if (!accepts) return
+        // Empty descriptions are cancelled navigations regardless of code; showing recovery
+        // for them would flash an error page on every fast tap.
+        val isCancelled = description.isEmpty()
+        if (isCancelled && !matchesCurrent) return
+        lastMainFrameNavigationUrl = null
+        state.onPageError(if (isCancelled) null else url)
         pages.devTools.sessionFor(pages.current)?.onPageError(url, code, description)
-        // ERROR_UNKNOWN with an empty description is what a cancelled navigation looks
-        // like; a toast for it would fire on every fast tap.
-        if (description.isNotEmpty()) state.pageFailure = PageFailure(url, PageFailureKind.NETWORK, "$code: $description")
+        if (!isCancelled) {
+            dismissSiteInformation()
+            cancelWebsitePermissions()
+            cancelPendingSslError()
+            currentCertificateError = false
+            dismissPageContext()
+            leaveFullscreen()
+            stopElementPicker()
+            pages.readyTabId = null
+            state.pageFailure = PageFailure(url, PageFailureKind.NETWORK, "$code: $description")
+            if (!matchesCurrent) {
+                tabManager.currentTab?.let { tab ->
+                    tab.discardSnapshotsForNavigation(url)
+                    tab.url = url
+                    tab.suppressHomeDashboard = false
+                    tabManager.notifyChanged()
+                }
+            }
+        }
+    }
+
+    private fun releasePopupHomeSuppressionIfBlank() {
+        if (state.currentUrl == ABOUT_BLANK) {
+            tabManager.currentTab?.takeIf { it.suppressHomeDashboard }?.let {
+                it.suppressHomeDashboard = false
+                tabManager.notifyChanged()
+            }
+        }
     }
 
     /** Reading preferences are shared; article content belongs only to this window. */
@@ -3716,7 +4074,10 @@ class MainActivity : ComponentActivity(),
                     val session = com.purebrowser.reader.ReaderSession(source, tabId, document,
                         configurePrivacy = { privacy.applyTo(it) },
                         onRequest = { request ->
-                            if (filter.shouldBlock(request, sourceDocument.url, sourceDocument.filtering)) BLOCKED_RESPONSE else null
+                            val action = filter.evaluate(request, sourceDocument.url, sourceDocument.filtering)
+                            if (action != com.purebrowser.filter.FilterController.FilterAction.ALLOW) {
+                                filter.stubResponse(action) ?: BLOCKED_RESPONSE
+                            } else null
                         },
                         onSelection = { view, mode ->
                             addSelectionTranslation(mode) { translation.translateSelection(mode, view) { readerSession?.view === view } }
@@ -3755,6 +4116,7 @@ class MainActivity : ComponentActivity(),
         handleExternalNavigation(url, state.currentUrl, hasGesture, isMainFrame)
 
     private fun handleExternalNavigation(url: String, sourcePage: String?, hasGesture: Boolean, isMainFrame: Boolean): Boolean {
+        if (isMainFrame) releasePopupHomeSuppressionIfBlank()
         // FTP is the browser's own: another app is not the point of a link to a file, and a page
         // that navigates there without a tap does not get to start one.
         if (url.startsWith("ftp://", ignoreCase = true)) {
@@ -3975,9 +4337,10 @@ class MainActivity : ComponentActivity(),
         val requestId = session?.recordNativeRequest(request, document.url, resourceType)
         val documentUrl = document.url
 
-        if (filter.shouldBlock(request, documentUrl, document.filtering, resourceType)) {
+        val action = filter.evaluate(request, documentUrl, document.filtering, resourceType)
+        if (action != com.purebrowser.filter.FilterController.FilterAction.ALLOW) {
             requestId?.let { session?.markNativeBlocked(it) }
-            return BLOCKED_RESPONSE
+            return filter.stubResponse(action) ?: BLOCKED_RESPONSE
         }
 
         // Chromium can reuse an SSL exception without another challenge. The warning belongs
@@ -4281,12 +4644,14 @@ class MainActivity : ComponentActivity(),
     override fun onUserScriptUrl(url: String): Boolean {
         val uri = url.toUri()
         if (uri.scheme?.lowercase(java.util.Locale.ROOT) !in listOf("http", "https") || uri.path?.endsWith(".user.js", true) != true) return false
+        releasePopupHomeSuppressionIfBlank()
         scriptEditorExit.beforeLeaving(ScriptTarget.Import(url), ::openAfterScriptEditor)
         return true
     }
 
     /** Clears page-scoped work before a new URL starts, closing the old-request race window. */
     private fun prepareForNavigation() {
+        lastMainFrameNavigationUrl = null
         dismissSiteInformation()
         cancelWebsitePermissions()
         cancelPendingSslError()
@@ -4566,7 +4931,12 @@ class MainActivity : ComponentActivity(),
             when (keyCode) {
                 android.view.KeyEvent.KEYCODE_L -> { state.revealToolbar(); state.onOmnibarFocusChange(true) }
                 android.view.KeyEvent.KEYCODE_T -> { if (state.isOmnibarFocused) state.onOmnibarFocusChange(false); createNewTab() }
-                android.view.KeyEvent.KEYCODE_W -> { if (state.isOmnibarFocused) state.onOmnibarFocusChange(false); closeTab(tabManager.currentIndex) }
+                android.view.KeyEvent.KEYCODE_W -> {
+                    if (state.isOmnibarFocused) state.onOmnibarFocusChange(false)
+                    if (!closeTab(tabManager.currentIndex) && tabManager.currentTab?.pinned == true) {
+                        toast(getString(R.string.tab_pinned_close_hint))
+                    }
+                }
                 android.view.KeyEvent.KEYCODE_R -> if (state.pageFailure != null) retryFailedPage() else navigator.reload()
                 android.view.KeyEvent.KEYCODE_F -> { if (state.isOmnibarFocused) state.onOmnibarFocusChange(false); state.showFindBar() }
                 android.view.KeyEvent.KEYCODE_TAB -> {
@@ -4624,7 +4994,7 @@ class MainActivity : ComponentActivity(),
             navigator.navigateHistory(-1)
             return true
         }
-        if (tabManager.count > 1) {
+        if (tabManager.count > 1 && tabManager.currentTab?.pinned != true) {
             closeTab(tabManager.currentIndex)
             return true
         }
@@ -4814,6 +5184,7 @@ class MainActivity : ComponentActivity(),
     override fun onSaveInstanceState(outState: Bundle) {
         // Complete tab metadata belongs to the retained ViewModel and optional disk session, not Binder.
         outState.putString(STATE_PROCESS_SESSION, PROCESS_SESSION)
+        pendingLocalHtmlRestoreTabId?.let { outState.putString(STATE_LOCAL_HTML_RESTORE_TAB, it) }
         outState.putStringArrayList(STATE_SHEET_ROUTES, ArrayList(sheetNavigation.routes.map { it.destination.name }))
         outState.putLongArray(STATE_SHEET_KEYS, sheetNavigation.routes.map { it.key }.toLongArray())
         outState.putBoolean("welcome_open", showWelcome)
@@ -5000,7 +5371,7 @@ class MainActivity : ComponentActivity(),
         applyCookiePolicy()
         readerStyle = com.purebrowser.reader.ReaderStyle.load(this)
         readerSpeech.reloadRate()
-        translation.updateSettings(com.purebrowser.translate.TranslationSettingsRepository(this).load())
+        translation.reloadSettings(discardPendingSave = true)
         searchEngine = searchEngineManager.getCurrentEngine()
         availableSearchEngines = searchEngineManager.getAvailableEngines()
         imageSearchEngine = imageSearchEngineManager.getCurrentEngine()
@@ -5047,12 +5418,15 @@ class MainActivity : ComponentActivity(),
             }
         }
         val appliedGroups = result.displayApplied
+        val languageNote = if (result.skippedLanguage) {
+            "\n" + getString(R.string.settings_import_language_skipped)
+        } else ""
         if (result.failed.isEmpty()) {
             toast(
                 resources.getQuantityString(R.plurals.settings_imported, appliedGroups.size, appliedGroups.size) +
-                    if (result.pendingFilterUpdates > 0) {
+                    (if (result.pendingFilterUpdates > 0) {
                         "\n" + getString(R.string.settings_import_filter_updates, result.pendingFilterUpdates)
-                    } else "",
+                    } else "") + languageNote,
             )
             // Say how much browsing data actually landed: a merge can add nothing.
             if (result.importedBookmarks > 0 || result.importedHistory > 0) {
@@ -5066,7 +5440,10 @@ class MainActivity : ComponentActivity(),
         } else {
             // Name the failing groups: a count alone cannot tell the user what to re-check.
             val names = result.displayFailed.map(::settingsGroupName).joinToString("、")
-            toast(resources.getQuantityString(R.plurals.settings_import_partial, appliedGroups.size, appliedGroups.size, names))
+            toast(
+                resources.getQuantityString(R.plurals.settings_import_partial, appliedGroups.size, appliedGroups.size, names) +
+                    languageNote,
+            )
         }
     }
 
@@ -5089,40 +5466,49 @@ class MainActivity : ComponentActivity(),
         ownerTabId: String? = null,
         onAction: (() -> Unit)? = null,
     ) {
-        if (isFinishing || isDestroyed) return
+        enqueueSnackbar(message, actionLabel, important, ownerTabId, onAction, null)
+    }
+
+    private fun enqueueSnackbar(
+        message: String,
+        actionLabel: String? = null,
+        important: Boolean = false,
+        ownerTabId: String? = null,
+        onAction: (() -> Unit)? = null,
+        onDone: ((Boolean) -> Unit)? = null,
+    ): Boolean {
+        if (isFinishing || isDestroyed) {
+            onDone?.invoke(false)
+            return false
+        }
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            runOnUiThread { snackbar(message, actionLabel, important, ownerTabId, onAction) }
-            return
+            runOnUiThread { enqueueSnackbar(message, actionLabel, important, ownerTabId, onAction, onDone) }
+            return true
         }
         if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
-            if (actionLabel == null && !important) {
+            if (actionLabel == null && !important && onDone == null) {
                 Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
-            } else {
-                // Actions and important results wait for the RESUMED lifecycle observer;
-                // platform toasts cannot preserve an undo button or a complete result.
-                feedbackQueue.add(FeedbackMessage(message, actionLabel, onAction, important, ownerTabId), null, null)
+                return true
             }
-            return
+            // Actions and important results wait for the RESUMED lifecycle observer;
+            // platform toasts cannot preserve an undo button or a complete result.
+            val accepted = feedbackQueue.add(FeedbackMessage(message, actionLabel, onAction, important, ownerTabId, onDone), null, null)
+            if (!accepted) onDone?.invoke(false)
+            return accepted
         }
         val current = snackbarHostState.currentSnackbarData
         val accepted = feedbackQueue.add(
-            FeedbackMessage(message, actionLabel, onAction, important, ownerTabId),
+            FeedbackMessage(message, actionLabel, onAction, important, ownerTabId, onDone),
             current?.visuals?.message,
             current?.visuals?.actionLabel,
         )
-        if (!accepted) return
+        if (!accepted) {
+            onDone?.invoke(false)
+            return false
+        }
         startFeedbackIfResumed()
+        return true
     }
-
-    // Keep the four-argument reflective/test entry point stable while allowing page-owned
-    // messages to carry an optional tab identity through the overload above.
-    @Suppress("unused")
-    private fun snackbar(
-        message: String,
-        actionLabel: String?,
-        important: Boolean,
-        onAction: (() -> Unit)?,
-    ) = snackbar(message, actionLabel, important, null, onAction)
 
     /**
      * Starts the queue only while the window can host a snackbar. A paused Activity leaves
@@ -5137,7 +5523,9 @@ class MainActivity : ComponentActivity(),
             // explicitly and re-queue the result before dismissal, so it reappears afterwards.
             (current.visuals as? FeedbackMessage)
                 ?.takeIf { it.important }
-                ?.let(feedbackQueue::restoreInterrupted)
+                ?.let {
+                    if (feedbackQueue.restoreInterrupted(it)) it.requeued = true
+                }
             current.dismiss()
         }
         if (feedbackDraining) return
@@ -5152,13 +5540,22 @@ class MainActivity : ComponentActivity(),
                 // already on screen keeps its own timeout; the rest wait for onResume.
                 if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) break
                 val next = feedbackQueue.removeFirst() ?: break
-                if (next.ownerTabId != null && next.ownerTabId != tabManager.currentTab?.id) continue
+                next.requeued = false
+                if (next.ownerTabId != null && next.ownerTabId != tabManager.currentTab?.id) {
+                    runCatching { next.onDone?.invoke(false) }
+                    continue
+                }
                 val result = snackbarHostState.showSnackbar(next)
-                if (result == SnackbarResult.ActionPerformed) {
-                    runCatching {
-                        if (next.ownerTabId == null || next.ownerTabId == tabManager.currentTab?.id) next.onAction?.invoke()
-                    }
+                val clicked = result == SnackbarResult.ActionPerformed
+                val sameOwner = next.ownerTabId == null || next.ownerTabId == tabManager.currentTab?.id
+                val invokedAction = clicked && sameOwner
+                if (invokedAction) {
+                    runCatching { next.onAction?.invoke() }
                         .onFailure { Log.w(TAG, "Snackbar action failed", it) }
+                }
+                if (!next.requeued) {
+                    runCatching { next.onDone?.invoke(invokedAction) }
+                        .onFailure { Log.w(TAG, "Snackbar completion callback failed", it) }
                 }
             }
         } finally {
@@ -5414,6 +5811,7 @@ class MainActivity : ComponentActivity(),
         const val TRANSLATE_SELECTION_ACTION_ID = 0x5452414e
         const val NORMAL_TABS_PREFS = "normal_tabs"
         const val STATE_PROCESS_SESSION = "process_session"
+        const val STATE_LOCAL_HTML_RESTORE_TAB = "local_html_restore_tab"
         const val STATE_SHEET_ROUTES = "sheet_routes"
         const val STATE_SHEET_KEYS = "sheet_keys"
         const val STATE_USER_SCRIPTS_OPEN = "user_scripts_open"

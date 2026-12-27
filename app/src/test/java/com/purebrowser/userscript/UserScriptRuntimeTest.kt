@@ -170,6 +170,17 @@ class UserScriptRuntimeTest {
 
     @Test
     @Config(shadows = [Features::class, Compat::class])
+    fun registrationRefreshHookRunsAfterTheNewDocumentStartHandleIsInstalled() {
+        val installedAtCallback = mutableListOf<Int>()
+        withQueueRuntime(afterRegistrationChange = { installedAtCallback += Compat.activePrograms.size }) { store, _ ->
+            runBlocking { store.install(scriptSource("Order", "https://example.com/*", "order-v1"), null) }
+            pump { installedAtCallback.isNotEmpty() }
+            assertEquals(1, installedAtCallback.first())
+        }
+    }
+
+    @Test
+    @Config(shadows = [Features::class, Compat::class])
     fun deleteAndInstallDuringLoadOnlyCreditFollowingDocumentRegistrations() = withQueueRuntime { store, runtime ->
         val keep = runBlocking { store.install(scriptSource("Keep", "http://127.0.0.1/*", "keep-marker"), null) }
         val gone = runBlocking { store.install(scriptSource("Gone", "http://127.0.0.1/*", "gone-marker"), null) }
@@ -221,7 +232,10 @@ class UserScriptRuntimeTest {
         console.log('$marker');
     """.trimIndent()
 
-    private fun withQueueRuntime(block: (UserScriptStore, UserScriptRuntime) -> Unit) {
+    private fun withQueueRuntime(
+        afterRegistrationChange: () -> Unit = {},
+        block: (UserScriptStore, UserScriptRuntime) -> Unit,
+    ) {
         val context = RuntimeEnvironment.getApplication() as Application
         val scriptDir = File(context.filesDir, "userscripts")
         scriptDir.deleteRecursively()
@@ -231,7 +245,7 @@ class UserScriptRuntimeTest {
         runBlocking { store.initialize() }
         val view = WebView(context)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-        val runtime = UserScriptRuntime(view, store, scope) { false }
+        val runtime = UserScriptRuntime(view, store, scope, { false }, afterRegistrationChange = afterRegistrationChange)
         try {
             runtime.install()
             block(store, runtime)

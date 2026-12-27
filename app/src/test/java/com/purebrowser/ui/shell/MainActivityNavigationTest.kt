@@ -409,19 +409,24 @@ class MainActivityNavigationTest {
         val activity = Robolectric.buildActivity(MainActivity::class.java).get()
         val state = MainActivity::class.java.getDeclaredField("state")
             .apply { isAccessible = true }.get(activity) as BrowserState
+        val tabs = TabManager()
+        MainActivity::class.java.getDeclaredField("tabManager")
+            .apply { isAccessible = true }.set(activity, tabs)
         BrowserPageHost(activity) {}.use { pages ->
-            MainActivity::class.java.getDeclaredField("pages")
-                .apply { isAccessible = true }.set(activity, pages)
-            state.onNavigationRequested("https://dead.invalid")
-            activity.onPageError("https://previous.example/", -2, "Previous failure")
-            assertNull(state.pageFailure)
-            assertTrue(state.isLoading)
-            activity.onPageError("https://dead.invalid/", -2, "DNS failure")
-            assertEquals("https://dead.invalid/", state.pageFailure?.url)
-            assertFalse(state.isLoading)
-            state.onPageFinished("https://dead.invalid/", false, false)
-            state.onPageCommitVisible("https://dead.invalid/")
-            assertNotNull(state.pageFailure)
+            try {
+                MainActivity::class.java.getDeclaredField("pages")
+                    .apply { isAccessible = true }.set(activity, pages)
+                state.onNavigationRequested("https://dead.invalid")
+                activity.onPageError("https://previous.example/", -2, "Previous failure")
+                assertNull(state.pageFailure)
+                assertTrue(state.isLoading)
+                activity.onPageError("https://dead.invalid/", -2, "DNS failure")
+                assertEquals("https://dead.invalid/", state.pageFailure?.url)
+                assertFalse(state.isLoading)
+                state.onPageFinished("https://dead.invalid/", false, false)
+                state.onPageCommitVisible("https://dead.invalid/")
+                assertNotNull(state.pageFailure)
+            } finally { tabs.cleanup() }
         }
     }
 
@@ -524,11 +529,121 @@ class MainActivityNavigationTest {
             val newTabId = tabs.currentTab!!.id
             assertNotEquals(oldTabId, newTabId)
             assertEquals(newTabId, pages.ownerTabId)
+            assertTrue("Popup tab must suppress home dashboard before target URL starts", tabs.isCurrentTabHomeSuppressed)
             assertFalse(translation.busy)
             assertFalse(translation.sessionActive)
+
+            // Initial empty about:blank finish on the fresh popup WebView must not flash Home.
+            activity.onPageFinished("about:blank", false, false)
+            assertTrue(tabs.isCurrentTabHomeSuppressed)
+
+            // Once the real target URL begins loading, suppression clears cleanly.
+            activity.onPageStarted("https://popup-target.example/page")
+            assertFalse(tabs.isCurrentTabHomeSuppressed)
         } finally {
             controller.pause().stop().destroy()
             ShadowChoreographer.setPaused(false)
+        }
+    }
+
+    @Test fun webViewErrorsOnRedirectsPopupsAndLateErrorPageStartNeverExposeNativeErrorPage() {
+        val activity = Robolectric.buildActivity(MainActivity::class.java).get()
+        val state = MainActivity::class.java.getDeclaredField("state")
+            .apply { isAccessible = true }.get(activity) as BrowserState
+        val tabs = TabManager()
+        MainActivity::class.java.getDeclaredField("tabManager")
+            .apply { isAccessible = true }.set(activity, tabs)
+        BrowserPageHost(activity) {}.use { pages ->
+            try {
+                MainActivity::class.java.getDeclaredField("pages")
+                    .apply { isAccessible = true }.set(activity, pages)
+
+                // 1. Loaded page clicks a link that fails before onPageStarted (clears readyTabId).
+                state.onPageStarted("https://origin.example/")
+                state.onPageFinished("https://origin.example/", false, false)
+                pages.readyTabId = tabs.currentTab!!.id
+                MainActivity::class.java.getDeclaredField("lastMainFrameNavigationUrl")
+                    .apply { isAccessible = true }.set(activity, "https://broken-link.invalid/")
+                activity.onPageError("https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_HOST_LOOKUP, "net::ERR_NAME_NOT_RESOLVED")
+                assertEquals("https://broken-link.invalid/", state.pageFailure?.url)
+                assertEquals("https://broken-link.invalid/", state.currentUrl)
+                assertNull("Failed navigation must clear stale readyTabId", pages.readyTabId)
+
+                // 2. Chromium fires late onPageStarted + onPageCommitVisible for its built-in error document.
+                assertTrue(state.isErrorDocumentCallback("https://broken-link.invalid/"))
+                activity.onPageStarted("https://broken-link.invalid/")
+                state.onPageCommitVisible("https://broken-link.invalid/")
+                assertNotNull("Late error-document start/commit must not clear PageRecovery", state.pageFailure)
+
+                // 2b. Navigating away (e.g. Back/omnibar) rejects a late error from the departing view.url.
+                val departingView = object : WebView(activity) {
+                    override fun getUrl() = "https://broken-link.invalid/"
+                }
+                try {
+                    pages.current = departingView
+                    state.onNavigationRequested("https://next-dest.example/")
+                    activity.onPageError("https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                    assertEquals("https://next-dest.example/", state.currentUrl)
+                    assertTrue(state.isLoading)
+                } finally {
+                    pages.current = null
+                    departingView.destroy()
+                }
+
+                // 3. Explicit retry clears isErrorDocumentCallback and dismisses PageRecovery on commit.
+                state.onNavigationRequested("https://broken-link.invalid/")
+                assertFalse(state.isErrorDocumentCallback("https://broken-link.invalid/"))
+                state.onPageStarted("https://broken-link.invalid/")
+                state.onPageCommitVisible("https://broken-link.invalid/")
+                assertNull(state.pageFailure)
+
+                // 4. Popup tab awaiting its initial URL fails before onPageStarted.
+                tabs.currentTab!!.suppressHomeDashboard = true
+                tabs.notifyChanged()
+                state.onPageStarted("about:blank")
+                activity.onPageError("https://popup-dead.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                assertEquals("https://popup-dead.invalid/", state.pageFailure?.url)
+                assertFalse(tabs.isCurrentTabHomeSuppressed)
+
+                // 5. Empty description remains a cancelled navigation (no error overlay).
+                state.pageFailure = null
+                state.onPageStarted("https://live.example/")
+                state.onPageFinished("https://live.example/", false, false)
+                activity.onPageError("https://cancelled.example/", android.webkit.WebViewClient.ERROR_UNKNOWN, "")
+                assertNull(state.pageFailure)
+                assertEquals("https://live.example/", state.currentUrl)
+
+                state.onPageStarted("https://new.example/")
+                activity.onPageError("https://live.example/", android.webkit.WebViewClient.ERROR_CONNECT, "late error")
+                assertTrue(state.isLoading)
+                assertEquals("https://new.example/", state.currentUrl)
+                assertNull(state.pageFailure)
+
+                // 6. Internal HSTS/HTTPS upgrade failure during explicit pending navigation is accepted.
+                state.onNavigationRequested("http://hsts.invalid/path?q=1")
+                activity.onPageError("https://hsts.invalid/path?q=1", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                assertEquals("https://hsts.invalid/path?q=1", state.pageFailure?.url)
+                assertEquals("https://hsts.invalid/path?q=1", state.currentUrl)
+
+                // 7. Main-frame POST failure without shouldOverrideUrlLoading is accepted even after
+                //    Chromium emits onProgressChanged(10) (isLoading=true, awaitingDocumentFinish=false),
+                //    but rejected if a new document navigation is already in flight.
+                state.pageFailure = null
+                state.onPageStarted("https://form.example/")
+                state.onPageFinished("https://form.example/", false, false)
+                state.onProgressChanged(10)
+                activity.onPageError("https://submit.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
+                assertEquals("https://submit.invalid/post", state.pageFailure?.url)
+                assertEquals("https://submit.invalid/post", state.currentUrl)
+
+                state.pageFailure = null
+                state.onPageStarted("https://other.example/")
+                activity.onPageError("https://stale-post.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
+                assertNull(state.pageFailure)
+                assertEquals("https://other.example/", state.currentUrl)
+            } finally {
+                tabs.cleanup()
+            }
         }
     }
 }

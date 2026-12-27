@@ -167,8 +167,12 @@ class BrowserState {
     private var navigationTerminated = false
     private var documentStarted = false
     private var awaitingDocumentFinish by mutableStateOf(false)
+    /** True while an explicit navigation or started main-frame document has not yet finished. */
+    internal val isAwaitingDocumentFinish: Boolean get() = awaitingDocumentFinish
     // WebChromeClient may report 100 before the main-frame client finishes the document.
     internal val hasOngoingNavigation get() = awaitingDocumentFinish || isLoading
+    /** True while a host-initiated [onNavigationRequested] has not yet received [onPageStarted]. */
+    internal val hasExplicitPendingNavigation: Boolean get() = awaitingDocumentFinish && !documentStarted
     internal var pendingPreviousDocumentUrl: String? = null
         private set
 
@@ -215,6 +219,13 @@ class BrowserState {
     internal fun isLiveDocumentCallback(url: String): Boolean =
         documentStarted && !navigationTerminated && url == currentUrl
 
+    /**
+     * True when Chromium fires a late `onPageStarted` for its built-in error document right
+     * after `onReceivedError` without any intervening retry or new navigation request.
+     */
+    internal fun isErrorDocumentCallback(url: String): Boolean =
+        navigationTerminated && pageFailure != null && UrlUtils.sameNavigationUrl(url, pageFailure?.url)
+
     fun onPageCommitVisible(url: String) {
         // Chromium commits its own error document too, after onReceivedError/onPageFinished.
         // A pending retry also must not accept a late commit from the preceding failed load.
@@ -243,10 +254,16 @@ class BrowserState {
         syncOmnibarToUrl()
     }
 
-    fun onPageError() {
+    fun onPageError(failedUrl: String? = null) {
+        pendingPreviousDocumentUrl = null
         navigationTerminated = true
         awaitingDocumentFinish = false
         isLoading = false
+        if (!failedUrl.isNullOrBlank() && !UrlUtils.sameNavigationUrl(failedUrl, currentUrl)) {
+            currentUrl = failedUrl
+            pageTitle = null
+            syncOmnibarToUrl()
+        }
     }
 
     fun onLoadStopped() {

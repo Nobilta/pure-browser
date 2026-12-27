@@ -163,6 +163,9 @@ class BlockRulesTest {
         for (selector in listOf(
             "+js(alert)", "div:has-text(ad)", "div:matches-css(color:red)", "div:xpath(//div)",
             "div:remove()", "div:style(color:red)", "div:-abp-has(.ad)",
+            "div:contains(ad)", "div:STYLE(color:red)", "div:matches-attr(data-ad)",
+            "div:matches-path(/ads/)", "div:watch-attr(class)", "div:min-text-length(5)",
+            "div:upward(2)", "div:nth-ancestor(2)",
         )) {
             assertNull(selector, BlockRules.elementRule("例子.测试", selector, allSites = false))
             assertFalse(selector, BlockRules.isValidUserRule("例子.测试##$selector"))

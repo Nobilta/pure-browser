@@ -4,6 +4,7 @@ import com.purebrowser.data.commitConfirmed
 import android.webkit.CookieManager
 import android.webkit.WebView
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.CoroutineScope
@@ -31,7 +32,7 @@ class PrivacyMode(private val appContext: android.content.Context) {
     var recovery: Recovery? by mutableStateOf(null)
         private set
     /** Changes on every cleanup attempt; the recovery UI resets its sub-dialogs on it. */
-    var cleanupAttempt: Long by mutableStateOf(0L)
+    var cleanupAttempt: Long by mutableLongStateOf(0L)
         private set
 
     fun retryCleanup() = retryCleanupWith {}

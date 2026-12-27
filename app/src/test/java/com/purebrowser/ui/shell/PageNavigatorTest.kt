@@ -73,6 +73,16 @@ class PageNavigatorTest {
         assertNull(f.tabs.currentTab!!.mediaNavigation)
     }
 
+    @Test fun rewrittenNavigationForwardsObservedRefererAndStartsNavigationState() {
+        val f = Fixture()
+        val referer = "https://site.example/article"
+        f.navigator.loadObserved("https://shop.example/item?item=42", referer)
+        assertEquals(mapOf("Referer" to referer), (f.view as HistoryView).requestHeaders)
+        assertEquals("https://shop.example/item?item=42", f.state.currentUrl)
+        assertTrue(f.state.isLoading)
+        assertEquals(listOf("https://shop.example/item?item=42"), f.prepared)
+    }
+
     private class Fixture(
         readiness: NavigationReadiness = NavigationReadiness(TestScope(), { true }, { true }, { true }, {}, {}),
     ) {
@@ -190,6 +200,25 @@ class PageNavigatorTest {
         f.navigator.openIncoming("https://example.com/install.user.js")
         assertEquals(1, f.newTabs.size)
         assertEquals(1, f.imports.size)
+    }
+
+    @Test fun incomingLinksPreservePendingLocalFilesButExplicitNavigationReplacesThem() {
+        val f = Fixture()
+        val tab = f.tabs.currentTab!!
+        val uri = android.net.Uri.parse("content://files.example/report.html")
+        tab.title = "report.html"
+        tab.localDocumentUri = uri
+        f.tabs.setPinned(0, true)
+        f.navigator.openIncoming("https://example.com/incoming")
+        assertEquals(listOf("https://example.com/incoming"), f.newTabs)
+        assertEquals(uri, tab.localDocumentUri)
+        val revision = f.tabs.revision
+        f.navigator.navigate("https://example.com/typed")
+        assertTrue(f.tabs.revision > revision)
+        assertEquals("https://example.com/typed", tab.url)
+        assertNull(tab.localDocumentUri)
+        assertEquals("", tab.title)
+        assertTrue(tab.pinned)
     }
 
     @Test fun incomingLinkOpensANewTabEvenWhenManyTabsExist() {

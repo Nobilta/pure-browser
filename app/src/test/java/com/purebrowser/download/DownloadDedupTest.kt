@@ -330,6 +330,31 @@ class DownloadDedupTest {
         }
     }
 
+    @Test fun coldStartReservesTheOriginalDocumentUntilDuplicateChecksCanRun() {
+        seedCompleted()
+        val waiting = mutableListOf<() -> Unit>()
+        coordinator = DownloadRequestCoordinator(handler) { waiting += it }
+        coordinator.selectTab("A")
+        assertTrue(coordinator.submit(request(url())) is DownloadRequestCoordinator.SubmitResult.Confirm)
+        assertTrue(coordinator.submit(request(url())) is DownloadRequestCoordinator.SubmitResult.Suppressed)
+        assertNull(coordinator.pending.value)
+        assertEquals(DownloadHandler.EnqueueOutcome.Rejected, coordinator.confirmPending())
+        coordinator.selectTab("B")
+        waiting.removeAt(0).invoke()
+        assertNull(coordinator.pending.value)
+        coordinator.selectTab("A")
+        assertTrue(coordinator.pending.value!!.isNewCopy)
+        coordinator.rejectPending()
+        coordinator.submit(request(url()))
+        coordinator.startDocument("A")
+        waiting.removeAt(0).invoke()
+        assertNull(coordinator.pending.value)
+        coordinator.submit(request(url()))
+        coordinator.rejectPending()
+        waiting.removeAt(0).invoke()
+        assertNull(coordinator.pending.value)
+    }
+
     @Test fun repeatedSubmitsCollapseIntoOneConfirmationAndOneTask() = runBlocking {
         // Ten rapid callbacks for the same URL: one dialog, nothing else.
         repeat(10) { index ->

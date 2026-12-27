@@ -146,8 +146,7 @@ class RetryHistoryRegressionTest {
         assertEquals(tabId, pages.readyTabId)
 
         currentActivity.onPageFinished(url, true, false)
-        main.idleFor(Duration.ofMillis(300))
-        assertEquals(1, historyVisits(url))
+        pumpUntil("commit-before-finish retry history recorded") { historyVisits(url) == 1 }
         assertEquals(tabId, pages.readyTabId)
     }
 
@@ -232,8 +231,7 @@ class RetryHistoryRegressionTest {
         switchTab(0)
         assertSame("Switching back must reattach the original WebView", originalView, pages.current)
         assertEquals("user-typed-form-draft", originalView.getTag(tagKey))
-        main.idleFor(Duration.ofMillis(200))
-        assertEquals(1, historyVisits(url))
+        pumpUntil("form draft retry history recorded") { historyVisits(url) == 1 }
     }
 
     @Test fun incognitoRetryDoesNotWriteNormalHistoryDatabase() {

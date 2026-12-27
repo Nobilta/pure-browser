@@ -93,6 +93,8 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeFree(
 /// Largest filter list accepted from the app. The five base subscription fixtures are ~4 MiB in total and the
 /// app caps each download at 8 MiB; this only refuses a payload that is already pathological.
 const MAX_LIST_BYTES: usize = 16 * 1024 * 1024;
+// FilterController joins up to FilterListFormat.MAX_LISTS lists with a newline between them.
+const MAX_EXPLAIN_BYTES: usize = 32 * 1024 * 1024 + 39;
 
 /// Parse `text` as an EasyList-syntax filter list and add its network rules.
 /// Returns the total rule count after loading, or -1 on failure.
@@ -194,6 +196,101 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeShouldBloc
     u8::from(blocked)
 }
 
+/// Returns 0=allow, 1=block, or 2..=9 for built-in `$redirect` / `$redirect-rule` stubs.
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeMatchAction(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request_url: JString,
+    document_url: JString,
+    resource_type_ordinal: jint,
+) -> jint {
+    if handle == 0 {
+        return 0;
+    }
+    let request_chars = match env.get_string(&request_url) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let document_chars = match env.get_string(&document_url) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let request_url: std::borrow::Cow<'_, str> = (&request_chars).into();
+    let document_url: std::borrow::Cow<'_, str> = (&document_chars).into();
+    if request_url.len() > 32 * 1024 || document_url.len() > 32 * 1024 {
+        return 0;
+    }
+    let resource_type = resource_from_ordinal(resource_type_ordinal);
+    let engine = unsafe { &*(handle as *const FilterEngine) };
+    let document = engine
+        .documents
+        .lock()
+        .ok()
+        .map(|mut cache| cache.get_or_prepare(&document_url));
+    let action = match document {
+        Some(context) => engine
+            .network
+            .match_action_context(&request_url, &context, resource_type),
+        None => engine
+            .network
+            .match_action(&request_url, &document_url, resource_type),
+    };
+    action.to_jni_code()
+}
+
+/// Strips tracking query parameters matched by `$removeparam`, returning null if unchanged.
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCleanUrl(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    request_url: JString,
+    document_url: JString,
+    resource_type_ordinal: jint,
+) -> jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let request_chars = match env.get_string(&request_url) {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let document_chars = match env.get_string(&document_url) {
+        Ok(s) => s,
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let request_url: std::borrow::Cow<'_, str> = (&request_chars).into();
+    let document_url: std::borrow::Cow<'_, str> = (&document_chars).into();
+    if request_url.len() > 32 * 1024 || document_url.len() > 32 * 1024 {
+        return std::ptr::null_mut();
+    }
+    let resource_type = resource_from_ordinal(resource_type_ordinal);
+    let engine = unsafe { &*(handle as *const FilterEngine) };
+    let cleaned = match engine
+        .documents
+        .lock()
+        .ok()
+        .map(|mut cache| cache.get_or_prepare(&document_url))
+    {
+        Some(context) => engine
+            .network
+            .clean_url(&request_url, &context, resource_type),
+        None => engine.network.clean_url(
+            &request_url,
+            &matcher::DocumentContext::new(&document_url),
+            resource_type,
+        ),
+    };
+    let Some(cleaned) = cleaned else {
+        return std::ptr::null_mut();
+    };
+    env.new_string(cleaned)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
 fn resource_from_ordinal(value: jint) -> ResourceType {
     match value {
         0 => ResourceType::Document,
@@ -257,7 +354,7 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeExplainLis
         Ok(v) => v.into(),
         Err(_) => return std::ptr::null_mut(),
     };
-    if text.len() > 8 * 1024 * 1024 || request.len() > 32 * 1024 || document.len() > 32 * 1024 {
+    if text.len() > MAX_EXPLAIN_BYTES || request.len() > 32 * 1024 || document.len() > 32 * 1024 {
         return std::ptr::null_mut();
     }
     let (blocking, exception) =
@@ -286,12 +383,31 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeRuleCount(
     engine.network.rule_count().min(jint::MAX as usize) as jint
 }
 
+fn combined_cosmetic_policy(
+    engine: &FilterEngine,
+    frame_url: &str,
+    top_url: &str,
+) -> matcher::PagePolicy {
+    let mut policy = engine.network.page_policy(frame_url);
+    if !top_url.is_empty()
+        && top_url != frame_url
+        && top_url.len() <= cosmetic::MAX_COSMETIC_URL_BYTES
+    {
+        let top = engine.network.page_policy(top_url);
+        policy.document |= top.document;
+        policy.elemhide |= top.elemhide;
+        policy.generichide |= top.generichide;
+    }
+    policy
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticCss(
     mut env: JNIEnv,
     _class: JClass,
     handle: jlong,
     url: JString,
+    top_url: JString,
 ) -> jstring {
     if handle == 0 {
         return std::ptr::null_mut();
@@ -300,11 +416,12 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticCs
         Ok(s) => s.into(),
         Err(_) => return std::ptr::null_mut(),
     };
+    let top_url: String = env.get_string(&top_url).map(Into::into).unwrap_or_default();
     let engine = unsafe { &*(handle as *const FilterEngine) };
     if url.len() > cosmetic::MAX_COSMETIC_URL_BYTES {
         return std::ptr::null_mut();
     }
-    let policy = engine.network.page_policy(&url);
+    let policy = combined_cosmetic_policy(engine, &url, &top_url);
     // `$document` disables filtering for the whole page, including cosmetic injection.
     let css: std::sync::Arc<str> = if policy.document {
         std::sync::Arc::from("")
@@ -314,6 +431,62 @@ pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticCs
             .css_for_policy(&url, policy.elemhide, policy.generichide)
     };
     env.new_string(css.as_ref())
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticScriptlets(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    url: JString,
+    top_url: JString,
+) -> jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let url: String = match env.get_string(&url) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let top_url: String = env.get_string(&top_url).map(Into::into).unwrap_or_default();
+    let engine = unsafe { &*(handle as *const FilterEngine) };
+    if url.len() > cosmetic::MAX_COSMETIC_URL_BYTES {
+        return std::ptr::null_mut();
+    }
+    let policy = combined_cosmetic_policy(engine, &url, &top_url);
+    let json = engine.cosmetic.scriptlets_json(&url, policy.document);
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_purebrowser_filter_NativeFilter_nativeCosmeticProcedural(
+    mut env: JNIEnv,
+    _class: JClass,
+    handle: jlong,
+    url: JString,
+    top_url: JString,
+) -> jstring {
+    if handle == 0 {
+        return std::ptr::null_mut();
+    }
+    let url: String = match env.get_string(&url) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let top_url: String = env.get_string(&top_url).map(Into::into).unwrap_or_default();
+    let engine = unsafe { &*(handle as *const FilterEngine) };
+    if url.len() > cosmetic::MAX_COSMETIC_URL_BYTES {
+        return std::ptr::null_mut();
+    }
+    let policy = combined_cosmetic_policy(engine, &url, &top_url);
+    let json = engine
+        .cosmetic
+        .procedural_json(&url, policy.document || policy.elemhide);
+    env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
 }

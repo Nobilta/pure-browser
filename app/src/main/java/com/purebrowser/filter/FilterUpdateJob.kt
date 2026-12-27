@@ -46,7 +46,7 @@ class FilterUpdateJob : JobService() {
         const val JOB_ID = 4107
         fun schedule(context: Context, enabled: Boolean) {
             val scheduler = context.getSystemService(JobScheduler::class.java) ?: return
-            if (!enabled || com.purebrowser.BuildConfig.MIGRATION_BRIDGE) {
+            if (!enabled) {
                 scheduler.cancel(JOB_ID)
                 return
             }

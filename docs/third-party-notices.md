@@ -16,7 +16,7 @@ Dependency versions are recorded in [app/gradle.lockfile](../app/gradle.lockfile
 
 ## Material Symbols
 
-The 45 `ic_ui_*` drawables marked “Material Symbols Rounded” in their XML are adapted
+All `ic_ui_*` drawables marked “Material Symbols Rounded” in their XML header comment are adapted
 from [Google Material Symbols](https://github.com/google/material-design-icons) (Rounded,
 24dp, outlined unless a filled state is named), under the
 [Apache License 2.0](../third_party/apache-2.0-LICENSE.txt). Their 960-unit SVG paths were
@@ -34,7 +34,7 @@ VectorDrawable resources: `ic_ui_pause` and `ic_ui_play` keep the upstream coord
 
 ## Project-drawn icons
 
-The other 15 of the 62 `ic_ui_*` drawables carry no source comment. Three are the Material Icons
+Among `ic_ui_*` drawables that carry no XML source comment, three are the Material Icons
 paths above (`ic_ui_pause`, `ic_ui_play`, `ic_ui_stop`) and one is the Lucide path below
 (`ic_ui_incognito`); the remaining eleven — `ic_ui_battery`, `ic_ui_check`, `ic_ui_fill_input`,
 `ic_ui_flash`, `ic_ui_globe`, `ic_ui_image`, `ic_ui_pip`, `ic_ui_refresh`, `ic_ui_rotate`,

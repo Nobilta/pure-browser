@@ -224,7 +224,7 @@ private fun SiteSummaryCard(
                             when {
                                 !canUsePageActions -> Image(painterResource(R.drawable.ic_launcher_foreground), null,
                                     Modifier.requiredSize(68.dp))
-                                favicon != null -> Image(favicon.asImageBitmap(), null,
+                                favicon != null -> Image(remember(favicon) { favicon.asImageBitmap() }, null,
                                     Modifier.size(if (compactIdentity) 20.dp else 28.dp))
                                 else -> Icon(painterResource(if (isLocalPage) R.drawable.ic_ui_file else R.drawable.ic_ui_globe),
                                     null, Modifier.size(22.dp), tint = colors.onSurfaceVariant)

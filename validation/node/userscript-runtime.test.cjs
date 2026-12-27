@@ -1328,3 +1328,292 @@ test('legacy non-private reply path honours commitSeq for out-of-order and cross
     commitPlan: [{ op: 0 }, { op: 1, ok: false }],
   }, permutationsOf(2), true);
 });
+
+test('v1.2 matching supports @match ports, .tld magic TLD, and safe regex @include/@exclude', () => {
+  const portMatch = fixture({ url: 'http://localhost:8080/app/index' });
+  portMatch.inject({ matches: ['http://localhost:8080/app*'] });
+  assert.equal(portMatch.context.apis.length, 1);
+
+  const wrongPort = fixture({ url: 'http://localhost:9090/app/index' });
+  wrongPort.inject({ matches: ['http://localhost:8080/app*'] });
+  assert.equal(wrongPort.context.apis.length, 0);
+
+  const tldJp = fixture({ url: 'https://www.google.co.jp/search?q=1' });
+  tldJp.inject({ matches: [], includes: ['https://www.google.tld/search*'] });
+  assert.equal(tldJp.context.apis.length, 1);
+
+  const tldSpoof = fixture({ url: 'https://www.google.com.evil.net/search?q=1' });
+  tldSpoof.inject({ matches: [], includes: ['https://www.google.tld/search*'] });
+  assert.equal(tldSpoof.context.apis.length, 0);
+
+  const tldPathSpoof = fixture({ url: 'https://evil.com/x/.google.com/' });
+  tldPathSpoof.inject({ matches: [], includes: ['https://*.google.tld/*'] });
+  assert.equal(tldPathSpoof.context.apis.length, 0);
+
+  const tldLiteralPath = fixture({ url: 'https://example.com/file.tld' });
+  tldLiteralPath.inject({ matches: [], includes: ['https://example.com/file.tld'] });
+  assert.equal(tldLiteralPath.context.apis.length, 1);
+
+  const tldTrailingDot = fixture({ url: 'https://www.google.com./search?q=1' });
+  tldTrailingDot.inject({ matches: [], includes: ['https://www.google.tld/search*'] });
+  assert.equal(tldTrailingDot.context.apis.length, 1);
+
+  const regexHit = fixture({ url: 'https://m.example.com/ARTICLE/99' });
+  regexHit.inject({ matches: [], includes: ['/^https?:\\/\\/(?:www\\.|m\\.)?example\\.com\\/article\\/[0-9]+/i'] });
+  assert.equal(regexHit.context.apis.length, 1);
+
+  const regexExcluded = fixture({ url: 'https://m.example.com/ARTICLE/99?secret=7' });
+  regexExcluded.inject({
+    matches: [],
+    includes: ['/^https?:\\/\\/(?:www\\.|m\\.)?example\\.com\\/article\\/[0-9]+/i'],
+    excludes: ['/secret=[0-9]+/'],
+  });
+  assert.equal(regexExcluded.context.apis.length, 0);
+});
+
+test('document-body executes once as soon as document.body appears', () => {
+  const f = fixture({ ready: 'loading' });
+  f.document.body = null;
+  f.inject({ runAt: 'document-body' });
+  assert.equal(f.context.apis.length, 0);
+  f.document.body = {};
+  f.observers[0].callback();
+  assert.equal(f.context.apis.length, 1);
+  // Later DOMContentLoaded must not run the script a second time.
+  f.domReady();
+  assert.equal(f.context.apis.length, 1);
+});
+
+test('window.onurlchange dispatches SPA pushState/replaceState/popstate/hashchange events', () => {
+  const f = fixture();
+  const dispatched = [];
+  f.context.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
+  f.context.dispatchEvent = (evt) => { dispatched.push(evt); };
+  f.context.History = function History() {};
+  f.context.History.prototype.pushState = function (_s, _t, next) { f.context.location = new URL(next, f.context.location); };
+  f.context.History.prototype.replaceState = function (_s, _t, next) { f.context.location = new URL(next, f.context.location); };
+  f.context.history = new f.context.History();
+  f.inject({ grants: ['window.onurlchange'] });
+  assert.equal(f.context.window.onurlchange, null);
+  const direct = [];
+  f.context.window.onurlchange = (info) => direct.push(info.url);
+  f.context.history.pushState({}, '', '/spa/1');
+  f.context.History.prototype.replaceState.call(f.context.history, {}, '', '/spa/2');
+  f.context.location = new URL('https://www.example.com/spa/2#sec');
+  f.event('hashchange');
+  assert.deepEqual(direct, [
+    'https://www.example.com/spa/1',
+    'https://www.example.com/spa/2',
+    'https://www.example.com/spa/2#sec',
+  ]);
+  assert.deepEqual(dispatched.map(e => e.url), direct);
+});
+
+test('window.close and window.focus stay isolated on privileged proxy without mutating page window', () => {
+  const f = capable(['window.close', 'window.focus']);
+  // Mirror Chromium's [LegacyUnforgeable] non-configurable window/top & non-configurable arrow fn.
+  vm.runInContext(
+    'Object.defineProperty(window, "window", { value: window, writable: false, configurable: false });' +
+    'Object.defineProperty(window, "top", { value: top, writable: false, configurable: false });' +
+    'Object.defineProperty(window, "fixedArrow", { value: () => 42, writable: false, configurable: false });',
+    f.context,
+  );
+  const pageCloseCalled = [];
+  f.context.close = () => pageCloseCalled.push(true);
+  const api = f.context.apis[0];
+  assert.ok(api.__window);
+  assert.equal(
+    vm.runInContext(
+      'const w = apis[0].__window; w === w.window && w === w.self && w === w.top && w.fixedArrow() === 42',
+      f.context,
+    ),
+    true,
+  );
+  api.__window.close();
+  api.__window.focus();
+  assert.equal(pageCloseCalled.length, 0);
+  assert.equal(f.posts.some(p => p.operation === 'windowClose'), true);
+  assert.equal(f.posts.some(p => p.operation === 'windowFocus'), true);
+  // Prototype preservation and non-configurable Object.defineProperty must obey Proxy invariants.
+  assert.equal(
+    vm.runInContext(
+      'Object.getPrototypeOf(apis[0].__window) === Object.getPrototypeOf(window) && (apis[0].__window instanceof Object)',
+      f.context,
+    ),
+    true,
+  );
+  Object.defineProperty(api.__window, 'lockedProp', { value: 42, configurable: false });
+  assert.equal(api.__window.lockedProp, 42);
+  assert.equal(Object.getOwnPropertyDescriptor(api.__window, 'lockedProp').configurable, false);
+  Object.defineProperty(api.__window, 'mutLockedProp', { value: 1, writable: true, configurable: false });
+  api.__window.mutLockedProp = 2;
+  assert.equal(api.__window.mutLockedProp, 2);
+  // Partial freeze on an existing non-configurable writable property, non-configurable arrow fn,
+  // non-configurable close override, and external freeze on real window must all obey Proxy invariants.
+  Object.defineProperty(api.__window, 'mutLockedProp', { writable: false });
+  assert.equal(Object.getOwnPropertyDescriptor(api.__window, 'mutLockedProp').writable, false);
+  Object.defineProperty(api.__window, 'proxyArrow', { value: () => 99, writable: false, configurable: false });
+  assert.equal(api.__window.proxyArrow(), 99);
+  Object.defineProperty(api.__window, 'extFreeze', { value: 7, writable: true, configurable: false });
+  Object.defineProperty(f.context, 'extFreeze', { writable: false });
+  assert.equal(Object.getOwnPropertyDescriptor(api.__window, 'extFreeze').writable, false);
+  // Page's own window.close remains untouched.
+  f.context.close();
+  assert.equal(pageCloseCalled.length, 1);
+});
+
+test('GM_openInTab over private bridge honors options and close handle', async () => {
+  const f = fixture({ privateReplies: true });
+  f.inject({ grants: ['GM_openInTab'] });
+  const api = f.context.apis[0];
+  let closedEvents = 0;
+  const handle = api.GM_openInTab('/child', { active: false, insert: true });
+  handle.onclose = () => { closedEvents++; };
+  const openReq = f.posts.find(p => p.operation === 'openTab');
+  assert.ok(openReq);
+  assert.equal(openReq.value.url, 'https://www.example.com/child');
+  assert.equal(openReq.value.active, false);
+  // Close before tabId reply arrives; closed flips only once native confirms closeOpenedTab.
+  handle.close();
+  assert.equal(handle.closed, false);
+  assert.equal(closedEvents, 0);
+  f.privateReply({ ok: true, tabId: 'tab-42' }, openReq);
+  await flush();
+  const closeReq = f.posts.find(p => p.operation === 'closeOpenedTab');
+  assert.ok(closeReq);
+  assert.equal(closeReq.key, 'tab-42');
+  f.privateReply({ ok: true }, closeReq);
+  await flush();
+  assert.equal(handle.closed, true);
+  assert.equal(closedEvents, 1);
+});
+
+test('GM_openInTab reconciles live handles when a cached document returns', async () => {
+  const f = fixture({ privateReplies: true });
+  f.inject({ grants: ['GM_openInTab'] });
+  const api = f.context.apis[0];
+  const kept = api.GM_openInTab('/kept');
+  assert.deepEqual(f.posts.at(-1).value, { url: 'https://www.example.com/kept', active: true, insert: true });
+  f.privateReply({ ok: true, tabId: 'kept' });
+  const gone = api.GM_openInTab('/gone', true);
+  assert.equal(f.posts.at(-1).value.active, false);
+  f.privateReply({ ok: true, tabId: 'gone' });
+  await flush();
+  let closes = 0;
+  gone.onclose = () => { closes++; };
+  f.event('pagehide', { persisted: true });
+  assert.equal(f.posts.at(-1).value.persisted, true);
+  f.event('pageshow', { persisted: true });
+  assert.equal(f.posts.at(-1).key, 'resume');
+  f.privateReply({ type: 'snapshot', values: {}, openedTabs: ['kept'] });
+  f.privateReply({ type: 'tabClosed', tabId: 'gone' });
+  assert.equal(closes, 1);
+  assert.equal(gone.closed, true);
+  assert.equal(kept.closed, false);
+  kept.close();
+  assert.equal(f.posts.at(-1).key, 'kept');
+});
+
+test('GM_openInTab reports tabs closed by the browser and makes close idempotent', async () => {
+  const f = fixture({ privateReplies: true });
+  f.inject({ grants: ['GM_openInTab'] });
+  const handle = f.context.apis[0].GM_openInTab('/child', { active: false });
+  const openReq = f.posts.find(p => p.operation === 'openTab');
+  f.privateReply({ ok: true, tabId: 'closed-externally' }, openReq);
+  await flush();
+  let closedEvents = 0;
+  handle.onclose = () => { closedEvents++; };
+  f.privateReply({ type: 'tabClosed', tabId: 'closed-externally' }, openReq);
+  assert.equal(handle.closed, true);
+  assert.equal(closedEvents, 1);
+  handle.close();
+  await flush();
+  assert.equal(closedEvents, 1);
+  assert.equal(f.posts.some(p => p.operation === 'closeOpenedTab'), false);
+});
+
+test('GM_download and GM_notification dispatch callbacks over private replies', async () => {
+  const f = capable(['GM_download', 'GM_notification']);
+  const api = f.context.apis[0];
+  let loaded = false, errored = '';
+  api.GM_download({
+    url: 'https://cdn.example.com/file.pdf',
+    name: 'report.pdf',
+    headers: { Referer: 'https://www.example.com/page' },
+    onload: () => { loaded = true; },
+    onerror: (e) => { errored = e.error; },
+  });
+  const dlReq = f.posts.find(p => p.operation === 'download');
+  assert.ok(dlReq);
+  assert.equal(dlReq.value.name, 'report.pdf');
+  assert.equal(dlReq.value.referer, 'https://www.example.com/page');
+  f.privateReply({ ok: true }, dlReq);
+  await flush();
+  assert.equal(loaded, true);
+  assert.equal(errored, '');
+
+  let clicked = false, doneClicked = null;
+  api.GM_notification({
+    title: 'Pure',
+    text: 'Done',
+    onclick: () => { clicked = true; },
+    ondone: (byClick) => { doneClicked = byClick; },
+  });
+  const notifyReq = f.posts.find(p => p.operation === 'notify');
+  assert.ok(notifyReq);
+  assert.equal(notifyReq.value.hasOnClick, true);
+  f.privateReply({ ok: true }, notifyReq);
+  f.privateReply({ type: 'notifyClick', notifyId: notifyReq.key }, notifyReq);
+  f.privateReply({ type: 'notifyDone', notifyId: notifyReq.key, clicked: true }, notifyReq);
+  assert.equal(clicked, true);
+  assert.equal(doneClicked, true);
+
+  // Duplicate notification rejected after notifyDone must not fire ondone twice.
+  let dupDoneCount = 0;
+  api.GM_notification({ title: 'Pure', text: 'Dup', ondone: () => { dupDoneCount++; } });
+  const dupReq = f.posts.filter(p => p.operation === 'notify')[1];
+  f.privateReply({ type: 'notifyDone', notifyId: dupReq.key, clicked: false }, dupReq);
+  f.privateReply({ ok: false, error: 'Notifications unavailable' }, dupReq);
+  await flush();
+  assert.equal(dupDoneCount, 1);
+});
+
+test('regex @include and @exclude handle oversized URLs fail-safe and fail-closed respectively', () => {
+  const longUrl = 'https://www.example.com/page?' + 'a'.repeat(4200);
+  // Regex @include on >4096 char URL does not match (fail-safe against ReDoS).
+  const f1 = fixture({ url: longUrl });
+  f1.inject({ matches: [], includes: ['/example\\.com\\/page/'] });
+  assert.equal(f1.context.apis.length, 0);
+
+  // Regex @exclude on >4096 char URL MUST fail closed even when @match matched.
+  const f2 = fixture({ url: longUrl });
+  f2.inject({ matches: ['https://www.example.com/*'], excludes: ['/secret/'] });
+  assert.equal(f2.context.apis.length, 0);
+
+  // Normal-length URL still evaluates regex @exclude accurately.
+  const f3 = fixture({ url: 'https://www.example.com/public' });
+  f3.inject({ matches: ['https://www.example.com/*'], excludes: ['/secret/'] });
+  assert.equal(f3.context.apis.length, 1);
+});
+
+test('window.onurlchange survives clobbered Function.prototype.apply and ignores foreign history receiver', () => {
+  const f = fixture({ url: 'https://www.example.com/start' });
+  const events = [];
+  f.context.History = function History() {};
+  f.context.History.prototype.pushState = function (_s, _t, url) {
+    if (this === f.context.history) f.context.location.href = 'https://www.example.com' + url;
+  };
+  f.context.History.prototype.replaceState = function (_s, _t, url) {
+    if (this === f.context.history) f.context.location.href = 'https://www.example.com' + url;
+  };
+  f.context.history = Object.create(f.context.History.prototype);
+  f.inject({ grants: ['window.onurlchange'] });
+  f.context.onurlchange = (e) => events.push(e.url);
+  vm.runInContext('Function.prototype.apply = function () { throw new Error("clobbered"); };', f.context);
+  // Foreign receiver on History.prototype must not fire window.onurlchange.
+  f.context.History.prototype.pushState.call({}, null, '', '/ignored');
+  assert.deepEqual(events, []);
+  // Real window.history fires normally despite clobbered Function.prototype.apply.
+  f.context.history.pushState(null, '', '/next');
+  assert.deepEqual(events, ['https://www.example.com/next']);
+});

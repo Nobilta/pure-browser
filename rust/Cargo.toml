@@ -2,6 +2,15 @@
 members = ["adblock", "url_utils", "site_identity", "browser_native"]
 resolver = "2"
 
+# Optimize host-side Rust test suites and Robolectric JNI libraries so parsing megabyte
+# filter fixtures takes ~1s instead of ~40s, without paying release LTO compile times.
+[profile.test]
+opt-level = 2
+
+[profile.host-test]
+inherits = "dev"
+opt-level = 2
+
 [profile.release]
 opt-level = "z"
 lto = true

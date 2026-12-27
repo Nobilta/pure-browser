@@ -59,10 +59,14 @@ import org.robolectric.shadows.ShadowTrace
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = [34], application = Application::class, qualifiers = "w360dp-h720dp-mdpi")
 class LargeTextEditFieldTest {
-    private val pageSize = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS
+    // Compact 8-page budget (1,024 / 128) keeps identical 9-page geometry while avoiding
+    // repeated 256 KiB Robolectric Skia text layouts; production 256 KiB defaults are covered
+    // end-to-end by `productionBudgetDefaultsPaginate262kValueEndToEnd` and the allocation test.
+    private val editThreshold = 1_024
+    private val pageSize = 128
 
-    /** A 262148 character value, which is one page past the 8 full pages covered by the threshold. */
-    private val initial = "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL"
+    /** A 1,028-character value, one page past the 8 full pages covered by the threshold. */
+    private val initial = "A".repeat(editThreshold) + "TAIL"
 
     @Test fun editingTheFirstPageKeepsTheTailAndAppliesTheWholeValue() = ui { fixture ->
         val pages = (initial.length + pageSize - 1) / pageSize
@@ -146,9 +150,9 @@ class LargeTextEditFieldTest {
 
 
     @Test fun aPageBoundaryInsideAnEmojiKeepsTheWholeSurrogatePairAndAppendsTextWithoutLoss() = ui(
-        "A".repeat(pageSize - 1) + "😀" + "B".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS - pageSize - 1) + "TAIL",
+        "A".repeat(pageSize - 1) + "😀" + "B".repeat(editThreshold - pageSize - 1) + "TAIL",
     ) { fixture ->
-        val value = "A".repeat(pageSize - 1) + "😀" + "B".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS - pageSize - 1) + "TAIL"
+        val value = "A".repeat(pageSize - 1) + "😀" + "B".repeat(editThreshold - pageSize - 1) + "TAIL"
         // The raw page boundary falls on the low surrogate, so page one must include both units.
         val firstPage = value.substring(0, boundaryFor(value, 1))
         assertTrue(firstPage.endsWith("😀"))
@@ -187,12 +191,11 @@ class LargeTextEditFieldTest {
 
     // Bound paragraph length in the full-field layout without moving a UTF-16 boundary.
     private fun thresholdText(size: Int): String {
-        val line = "A".repeat(255) + "\n"
+        val line = "A".repeat(63) + "\n"
         return line.repeat(size / line.length) + "A".repeat(size % line.length)
     }
 
     @Test fun bothThresholdsKeepTheLightweightFlowAtMinusOneExactAndPlusOne() {
-        val editThreshold = DevToolsBudgets.LARGE_VALUE_EDIT_CHARS
         for (size in listOf(editThreshold - 1, editThreshold, editThreshold + 1)) {
             val value = thresholdText(size - 1) + "Z"
             ui(value) { fixture ->
@@ -210,8 +213,7 @@ class LargeTextEditFieldTest {
                 assertEquals("size $size", value, fixture.applied?.second)
             }
         }
-        val pageThreshold = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS
-        for (size in listOf(pageThreshold - 1, pageThreshold, pageThreshold + 1)) {
+        for (size in listOf(pageSize - 1, pageSize, pageSize + 1)) {
             val value = "B".repeat(size - 1) + "Y"
             ui(value) { fixture ->
                 assertFalse("page-size $size stays below the edit threshold", fixture.hasPageLabel())
@@ -223,9 +225,9 @@ class LargeTextEditFieldTest {
     }
 
     @Test fun typingAtAPageTailKeepsImeCompositionVisibleThenFollowsTheCursorAcrossTheBoundary() = ui(
-        "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL",
+        "A".repeat(editThreshold) + "TAIL",
     ) { fixture ->
-        val value = "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL"
+        val value = "A".repeat(editThreshold) + "TAIL"
         val pages = expectedPages(value)
         assertEquals(9, pages)
         fixture.focus()
@@ -262,7 +264,7 @@ class LargeTextEditFieldTest {
     }
 
     @Test fun committingUnchangedCompositionTextAtTheEditThresholdRepaginates() {
-        val threshold = DevToolsBudgets.LARGE_VALUE_EDIT_CHARS
+        val threshold = editThreshold
         val value = thresholdText(threshold)
         ui(value) { fixture ->
             assertFalse(fixture.hasPageLabel())
@@ -306,7 +308,7 @@ class LargeTextEditFieldTest {
     }
 
     @Test fun pastingAcrossSeveralPagesOnlyReplacesThePageItWasMadeOn() = ui(initial) { fixture ->
-        val paste = "X".repeat(pageSize + 4096)
+        val paste = "X".repeat(pageSize + 32)
         fixture.setValue(initial.substring(0, pageSize) + paste)
         val expected = initial.substring(0, pageSize) + paste + initial.substring(pageSize)
         val pages = expectedPages(expected)
@@ -323,15 +325,15 @@ class LargeTextEditFieldTest {
     }
 
     @Test fun deletingTheLastPageRemovesItAndReturnsToTheLightweightFlowAtTheThreshold() = ui(
-        thresholdText(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAILZ",
+        thresholdText(editThreshold) + "TAILZ",
     ) { fixture ->
-        val value = thresholdText(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAILZ"
+        val value = thresholdText(editThreshold) + "TAILZ"
         val pages = expectedPages(value)
         assertEquals(9, pages)
         repeat(pages - 1) { fixture.click(fixture.next) }
         fixture.assertPage(pages, pages, "TAILZ")
         fixture.setValue("")
-        val trimmed = thresholdText(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS)
+        val trimmed = thresholdText(editThreshold)
         // The page no longer exists; exactly the threshold value uses the single lightweight field.
         assertFalse(fixture.hasPageLabel())
         assertSameText(trimmed, fixture.valueText())
@@ -340,7 +342,7 @@ class LargeTextEditFieldTest {
     }
 
     @Test fun cancellingAfterEditingLeavesTheOriginalValueUntouched() {
-        val value = "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL"
+        val value = "A".repeat(editThreshold) + "TAIL"
         ui(value) { fixture ->
             fixture.focus()
             fixture.setSelection(pageSize, pageSize)
@@ -378,14 +380,28 @@ class LargeTextEditFieldTest {
         }
     }
 
+    @Test fun productionBudgetDefaultsPaginate262kValueEndToEnd() {
+        val prodPageSize = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS
+        val fullValue = "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL"
+        ui(fullValue, useProductionBudgets = true) { fixture ->
+            assertEquals(9, fixture.pageCountShown())
+            assertSameText(fullValue.substring(0, prodPageSize), fixture.valueText())
+            fixture.click(fixture.next)
+            assertSameText(fullValue.substring(prodPageSize, 2 * prodPageSize), fixture.valueText())
+            fixture.click(fixture.apply)
+            assertSameText(fullValue, fixture.applied!!.second)
+        }
+    }
+
     @Test fun editingALargeValueAllocatesOnlyTheAffectedPageAndMatchesWholeValueEdits() {
+        val prodPageSize = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS
         val value = "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) + "TAIL"
         val bean = java.lang.management.ManagementFactory.getThreadMXBean() as? com.sun.management.ThreadMXBean
-        val session = LargeTextEditSession(value, pageSize)
+        val session = LargeTextEditSession(value, prodPageSize)
         fun allocated(): Long = bean?.getCurrentThreadAllocatedBytes() ?: -1L
         // Warm up both paths once so class loading is not part of the sample.
         session.replace(0, 0, "x"); session.replace(0, 1, "")
-        "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS).substring(0, pageSize) + "x" + value.substring(pageSize)
+        "A".repeat(DevToolsBudgets.LARGE_VALUE_EDIT_CHARS).substring(0, prodPageSize) + "x" + value.substring(prodPageSize)
         val edits = 20
         val allocNew = allocated()
         repeat(edits) { index ->
@@ -403,8 +419,8 @@ class LargeTextEditFieldTest {
         var legacy = value
         repeat(edits) { index ->
             val page = index % session.pageCount()
-            val start = boundaryFor(legacy, page)
-            val end = boundaryFor(legacy, page + 1)
+            val start = boundaryFor(legacy, page, prodPageSize)
+            val end = boundaryFor(legacy, page + 1, prodPageSize)
             val edited = legacy.substring(start, end) + "x"
             legacy = legacy.substring(0, start) + edited + legacy.substring(end)
         }
@@ -422,10 +438,17 @@ class LargeTextEditFieldTest {
         fun recordSections(enabled: Boolean) = setAppTracingAllowed(enabled)
     }
 
-    private fun ui(initialValue: String = initial, scale: Float = 1f, width: Int = 360, height: Int = 720, block: (Fixture) -> Unit) {
+    private fun ui(
+        initialValue: String = initial,
+        scale: Float = 1f,
+        width: Int = 360,
+        height: Int = 720,
+        useProductionBudgets: Boolean = false,
+        block: (Fixture) -> Unit,
+    ) {
         LayoutTrace.recordSections(false)
         try {
-            val fixture = Fixture(initialValue, scale, width, height)
+            val fixture = Fixture(initialValue, scale, width, height, useProductionBudgets)
             try { block(fixture) } finally { fixture.close() }
         } finally {
             LayoutTrace.recordSections(true)
@@ -441,8 +464,8 @@ class LargeTextEditFieldTest {
         }
     }
 
-    private fun boundaryFor(value: String, page: Int): Int {
-        val raw = page * pageSize
+    private fun boundaryFor(value: String, page: Int, step: Int = pageSize): Int {
+        val raw = page * step
         if (raw <= 0) return 0
         if (raw >= value.length) return value.length
         return if (value[raw].isLowSurrogate() && value[raw - 1].isHighSurrogate()) raw + 1 else raw
@@ -454,7 +477,13 @@ class LargeTextEditFieldTest {
         return pages
     }
 
-    private inner class Fixture(initialValue: String, private val scale: Float = 1f, private val width: Int = 360, private val height: Int = 720) {
+    private inner class Fixture(
+        initialValue: String,
+        private val scale: Float = 1f,
+        private val width: Int = 360,
+        private val height: Int = 720,
+        useProductionBudgets: Boolean = false,
+    ) {
         private val scheduler = TestCoroutineScheduler()
         private val clock = BroadcastFrameClock()
         private val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler) + clock)
@@ -481,16 +510,31 @@ class LargeTextEditFieldTest {
                     androidx.compose.ui.platform.LocalDensity provides androidx.compose.ui.unit.Density(1f, scale),
                 ) {
                 PureBrowserTheme {
-                    DevToolsEditDialog(
-                        title = "Edit value",
-                        initialValue = initialValue,
-                        onApply = { name, value ->
-                            applied = name to value
-                            PageResult.Ok(Unit)
-                        },
-                        onApplied = {},
-                        onDismiss = { dismissed++ },
-                    )
+                    if (useProductionBudgets) {
+                        DevToolsEditDialog(
+                            title = "Edit value",
+                            initialValue = initialValue,
+                            onApply = { name, value ->
+                                applied = name to value
+                                PageResult.Ok(Unit)
+                            },
+                            onApplied = {},
+                            onDismiss = { dismissed++ },
+                        )
+                    } else {
+                        DevToolsEditDialog(
+                            title = "Edit value",
+                            initialValue = initialValue,
+                            onApply = { name, value ->
+                                applied = name to value
+                                PageResult.Ok(Unit)
+                            },
+                            onApplied = {},
+                            onDismiss = { dismissed++ },
+                            largeEditThreshold = editThreshold,
+                            largePageSize = pageSize,
+                        )
+                    }
                 }
                 }
             }

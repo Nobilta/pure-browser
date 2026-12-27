@@ -61,9 +61,15 @@ internal fun BrowserAlertDialog(
             }
         }
         val fallbackFeedback = remember { SnackbarHostState() }
-        val feedback = LocalSnackbarHostState.current ?: fallbackFeedback
-        val feedbackOwner = rememberSnackbarWindow()
-        CompositionLocalProvider(LocalSnackbarHostState provides feedback, LocalSnackbarWindowOwner provides feedbackOwner) {
+        val inheritedFeedback = LocalSnackbarHostState.current
+        val feedback = inheritedFeedback ?: fallbackFeedback
+        val feedbackOwner = rememberSnackbarWindow(visible = inheritedFeedback != null, hostState = feedback)
+        val windows = if (inheritedFeedback != null) LocalSnackbarWindows.current else null
+        CompositionLocalProvider(
+            LocalSnackbarHostState provides feedback,
+            LocalSnackbarWindows provides windows,
+            LocalSnackbarWindowOwner provides feedbackOwner,
+        ) {
             // Dialog windows can retain their full measured height while the IME overlays
             // them. Constrain the surface to the remaining space before measuring actions.
             Surface(

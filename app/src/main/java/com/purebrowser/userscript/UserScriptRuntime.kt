@@ -32,10 +32,20 @@ class UserScriptRuntime(
      * the session and never written to the file a normal session would read.
      */
     private val isPrivate: () -> Boolean,
+    private val host: UserScriptHost = UserScriptHost.NONE,
+    private val afterRegistrationChange: () -> Unit = {},
 ) {
-    private val services = UserScriptServices(view, store, scope, isPrivate)
+    constructor(
+        view: WebView,
+        store: UserScriptStore,
+        scope: CoroutineScope,
+        isPrivate: () -> Boolean,
+    ) : this(view, store, scope, isPrivate, UserScriptHost.NONE)
+
+    private val services = UserScriptServices(view, store, scope, isPrivate, host)
     val commands get() = services.commands
     fun runCommand(command: UserScriptCommand) = services.run(command)
+    fun onTabClosed(tabId: String) = services.tabClosed(tabId)
     private val bridgeName = "__pureScript_" + UUID.randomUUID().toString().replace("-", "")
     private val tokens = mutableMapOf<String, String>()
     private val identities = mutableMapOf<String, String>()
@@ -171,8 +181,10 @@ class UserScriptRuntime(
         publishStatus(_status.value.url.ifEmpty { view.url.orEmpty() })
         val ids = scripts.map { it.metadata.id }.toSet()
         builtValues.keys.retainAll(ids)
+        var registrationDirty = false
         registrations.keys.filterNot { it in ids }.forEach { id ->
             registrations.remove(id)?.handler?.remove()
+            registrationDirty = true
         }
         tokens.keys.retainAll(ids)
         identities.keys.retainAll(ids)
@@ -194,9 +206,11 @@ class UserScriptRuntime(
                     registrations.remove(id)?.handler?.remove()
                     registrations[id] = Registration(script,
                         WebViewCompat.addDocumentStartJavaScript(view, program(script), setOf("*")))
+                    registrationDirty = true
                 }
             }
         }
+        if (registrationDirty) afterRegistrationChange()
     }
 
     /**
@@ -393,11 +407,13 @@ class UserScriptRuntime(
 
 /** API bindings stay in the parent scope so user declarations can shadow them. */
 internal fun userScriptFunction(requiredCode: List<String>, source: String): String {
-    val args = "GM, GM_info, GM_addStyle, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_log, GM_openInTab, GM_getResourceText, GM_getResourceURL, GM_addElement, GM_xmlhttpRequest, GM_setClipboard, GM_registerMenuCommand, GM_unregisterMenuCommand, GM_getValues, GM_setValues, GM_deleteValues, GM_addValueChangeListener, GM_removeValueChangeListener, unsafeWindow"
+    val args = "GM, GM_info, GM_addStyle, GM_getValue, GM_setValue, GM_deleteValue, GM_listValues, GM_log, GM_openInTab, GM_getResourceText, GM_getResourceURL, GM_addElement, GM_xmlhttpRequest, GM_setClipboard, GM_registerMenuCommand, GM_unregisterMenuCommand, GM_getValues, GM_setValues, GM_deleteValues, GM_addValueChangeListener, GM_removeValueChangeListener, GM_download, GM_notification, unsafeWindow"
     // Keep downloaded source out of the bootstrap grammar. Only a matched invocation
     // compiles it, and the resulting function cannot capture bridge-local bindings.
-    val body = "const {" + args + "} = api;\nreturn (function() {\n" +
-        requiredCode.joinToString("\n;\n") + "\n;\n" + source + "\n}).call(this);"
+    val body = "const {" + args + "} = api;\n" +
+        "const window = api.__window || globalThis, self = window, top = window.top === window ? window : globalThis.top;\n" +
+        "return (function() {\n" +
+        requiredCode.joinToString("\n;\n") + "\n;\n" + source + "\n}).call(api.__window || this);"
     return "(function(compile) { return function(api) { return compile('api', " +
         JSONObject.quote(body) + ").call(this, api); }; })(Function)"
 }

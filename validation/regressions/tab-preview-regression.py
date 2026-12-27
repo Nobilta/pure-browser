@@ -187,6 +187,8 @@ def main():
             assert selected is not None and selected.get('selected') == 'true', 'Current tab missing at open'
             if attempt == 0:
                 ux.adb('shell', 'input', 'keyevent', '4')
+                # Wait for the toolbar to return to the accessibility tree after the sheet exits.
+                ux.expect(ux._translations[0]['cd_menu'])
         for page in reversed(pages):
             card = visible_cards(case, [page])[page]
             ux.tap_node(ux.match(card, ux._translations[0]['cd_close_tab']))

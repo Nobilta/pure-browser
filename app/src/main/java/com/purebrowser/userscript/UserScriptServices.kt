@@ -10,6 +10,7 @@ import androidx.webkit.JavaScriptReplyProxy
 import androidx.webkit.WebViewOutcomeReceiver
 import androidx.webkit.WebViewFeature
 import com.purebrowser.privacy.IncognitoProfile
+import androidx.core.net.toUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -35,6 +36,7 @@ internal class UserScriptServices(
     private val store: UserScriptStore,
     private val scope: CoroutineScope,
     private val isPrivate: () -> Boolean,
+    private val host: UserScriptHost = UserScriptHost.NONE,
 ) {
     internal class Frame(val script: InstalledUserScript, val document: String, val page: String,
         val token: String, val proxy: JavaScriptReplyProxy, val main: Boolean,
@@ -42,10 +44,15 @@ internal class UserScriptServices(
         val allowedHosts = mutableSetOf<String>()
         val jobs = mutableMapOf<Int, Job>()
         val commands = linkedMapOf<String, UserScriptCommand>()
+        val owner = script.metadata.id to document
+        val openTabTimestamps = ArrayDeque<Long>()
+        val notifyTimestamps = ArrayDeque<Long>()
         var port: android.webkit.WebMessagePort? = null
     }
     val frameReplies = WebViewFeature.isFeatureSupported(WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD)
     private val frames = mutableListOf<Frame>()
+    // Keep only live tab ids. A cached document can reconnect with a different reply channel.
+    private val openedTabs = mutableMapOf<String, Pair<String, String>>()
     private val _commands = MutableStateFlow<List<UserScriptCommand>>(emptyList())
     val commands = _commands.asStateFlow()
     private var closed = false
@@ -80,7 +87,7 @@ internal class UserScriptServices(
                 val origin = page.newBuilder().encodedPath("/").query(null).fragment(null).build().toString()
                 view.postWebMessage(android.webkit.WebMessage(
                     JSONObject().put("pureScript", script.metadata.id).put("document", document).toString(), arrayOf(ports[1])),
-                    android.net.Uri.parse(origin))
+                    origin.toUri())
             }
         }
     }
@@ -93,11 +100,21 @@ internal class UserScriptServices(
             JSONObject().put("requestId", request).put("ok", ok).put("error", message))
         when (operation) {
             "hello" -> {
-                if (data.optString("key") == "resume") emit(frame, JSONObject().put("type", "snapshot")
-                    .put("values", JSONObject(store.valuesFor(metadata.id, frame.session != null))))
+                if (data.optString("key") == "resume") {
+                    val owned = openedTabs.filterValues { it == frame.owner }.keys
+                    emit(frame, JSONObject().put("type", "snapshot")
+                        .put("openedTabs", org.json.JSONArray(owned))
+                        .put("values", JSONObject(store.valuesFor(metadata.id, frame.session != null))))
+                }
                 answer(true)
             }
-            "leave" -> { remove(frame); publishCommands() }
+            "leave" -> {
+                remove(frame)
+                if (data.optJSONObject("value")?.optBoolean("persisted") != true) {
+                    openedTabs.values.removeAll { it == frame.owner }
+                }
+                publishCommands()
+            }
             "abort" -> frame.jobs.remove(data.optInt("key"))?.cancel()
             "http" -> {
                 if (!metadata.grants("GM_xmlhttpRequest")) { answer(false, "GM_xmlhttpRequest was not granted"); return }
@@ -173,6 +190,130 @@ internal class UserScriptServices(
                 if (!metadata.grants("GM_unregisterMenuCommand")) { answer(false, "GM_unregisterMenuCommand was not granted"); return }
                 frame.commands.remove(data.optString("key")); publishCommands(); answer(true)
             }
+            "windowClose" -> {
+                if (!metadata.grants("window.close")) { answer(false, "window.close was not granted"); return }
+                if (!frame.main) { answer(false, "window.close is only allowed in the top frame"); return }
+                answer(host.closeTabForView(view))
+            }
+            "windowFocus" -> {
+                if (!metadata.grants("window.focus")) { answer(false, "window.focus was not granted"); return }
+                if (!frame.main) { answer(false, "window.focus is only allowed in the top frame"); return }
+                answer(host.focusTabForView(view))
+            }
+            "openTab" -> {
+                if (!metadata.grants("GM_openInTab")) { answer(false, "GM_openInTab was not granted"); return }
+                val value = data.optJSONObject("value") ?: run { answer(false, "Invalid tab options"); return }
+                val targetUrl = value.optString("url")
+                if (!com.purebrowser.core.UrlUtils.isHttpUrl(targetUrl)) { answer(false, "Only HTTP(S) tabs are supported"); return }
+                val now = System.currentTimeMillis()
+                while (frame.openTabTimestamps.isNotEmpty() && now - frame.openTabTimestamps.first() > RATE_WINDOW_MS) {
+                    frame.openTabTimestamps.removeFirst()
+                }
+                if (frame.openTabTimestamps.size >= MAX_OPEN_TABS_PER_WINDOW) {
+                    answer(false, "Tab open rate limit exceeded")
+                    return
+                }
+                val active = value.optBoolean("active", true)
+                val insert = value.optBoolean("insert", true)
+                val openedTabId = host.openTab(view, targetUrl, active, insert)
+                if (openedTabId == null) {
+                    answer(false, "Unable to open tab")
+                } else {
+                    frame.openTabTimestamps.addLast(now)
+                    openedTabs[openedTabId] = frame.owner
+                    emit(frame, JSONObject().put("requestId", request).put("ok", true).put("tabId", openedTabId))
+                }
+            }
+            "closeOpenedTab" -> {
+                if (!metadata.grants("GM_openInTab")) { answer(false, "GM_openInTab was not granted"); return }
+                val tabId = data.optString("key")
+                if (openedTabs[tabId] != frame.owner) { answer(false, "Tab is not owned by this script"); return }
+                val closedTab = host.closeTabById(tabId)
+                if (closedTab) openedTabs.remove(tabId)
+                answer(closedTab, if (closedTab) "" else "Tab could not be closed")
+            }
+            "download" -> {
+                if (!metadata.grants("GM_download")) { answer(false, "GM_download was not granted"); return }
+                if (frame.jobs.size >= 8 || frame.jobs.containsKey(request)) { answer(false, "Too many active requests"); return }
+                val value = data.optJSONObject("value") ?: run { answer(false, "Invalid download details"); return }
+                val targetUrl = value.optString("url")
+                val parsed = runCatching { targetUrl.toHttpUrl() }.getOrNull()
+                if (parsed == null || parsed.username.isNotEmpty() || parsed.password.isNotEmpty()) {
+                    answer(false, "not_permitted")
+                    return
+                }
+                val filename = value.optString("name").takeIf { it.isNotBlank() }?.take(255)
+                val referer = value.optString("referer").takeIf { com.purebrowser.core.UrlUtils.isHttpUrl(it) } ?: frame.page
+                val expectedPrivate = frame.session != null
+                val job = scope.launch(start = CoroutineStart.LAZY) {
+                    try {
+                        val targetHost = parsed.host
+                        val allowed = withContext(Dispatchers.Main.immediate) {
+                            if (!live(frame)) return@withContext false
+                            UserScriptRequest.allows(metadata.connects, frame.page, targetUrl) ||
+                                targetHost in frame.allowedHosts ||
+                                store.interaction.allow(metadata.name, frame.page, targetHost).also { if (it) frame.allowedHosts += targetHost }
+                        }
+                        withContext(Dispatchers.Main.immediate) {
+                            if (!live(frame)) return@withContext
+                            if (!allowed) {
+                                answer(false, "not_whitelisted")
+                                return@withContext
+                            }
+                            val submitted = host.requestDownload(
+                                view = view,
+                                url = targetUrl,
+                                filename = filename,
+                                referer = referer,
+                                sourcePageUrl = frame.page,
+                                expectedPrivate = expectedPrivate,
+                            )
+                            if (submitted) answer(true) else answer(false, "not_succeeded")
+                        }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        withContext(Dispatchers.Main.immediate) {
+                            if (live(frame)) answer(false, "not_succeeded")
+                        }
+                    } finally {
+                        withContext(Dispatchers.Main.immediate) { frame.jobs.remove(request) }
+                    }
+                }
+                frame.jobs[request] = job
+                job.start()
+            }
+            "notify" -> {
+                if (!metadata.grants("GM_notification")) { answer(false, "GM_notification was not granted"); return }
+                val value = data.optJSONObject("value") ?: run { answer(false, "Invalid notification"); return }
+                val title = value.optString("title").trim().take(120)
+                val text = value.optString("text").trim().take(240)
+                val notifyId = data.optString("key")
+                if ((title.isEmpty() && text.isEmpty()) || notifyId.isEmpty() || notifyId.length > 64) {
+                    answer(false, "Invalid notification")
+                    return
+                }
+                val now = System.currentTimeMillis()
+                while (frame.notifyTimestamps.isNotEmpty() && now - frame.notifyTimestamps.first() > RATE_WINDOW_MS) {
+                    frame.notifyTimestamps.removeFirst()
+                }
+                if (frame.notifyTimestamps.size >= MAX_NOTIFICATIONS_PER_WINDOW) {
+                    answer(false, "Notification rate limit exceeded")
+                    return
+                }
+                val hasOnClick = value.optBoolean("hasOnClick", false)
+                val shown = host.showNotification(
+                    view = view,
+                    scriptName = metadata.name,
+                    title = title,
+                    text = text,
+                    hasOnClick = hasOnClick,
+                    onClick = { if (live(frame)) emit(frame, JSONObject().put("type", "notifyClick").put("notifyId", notifyId)) },
+                    onDone = { clicked -> if (live(frame)) emit(frame, JSONObject().put("type", "notifyDone").put("notifyId", notifyId).put("clicked", clicked)) },
+                )
+                if (shown) frame.notifyTimestamps.addLast(now)
+                answer(shown, if (shown) "" else "Notifications unavailable")
+            }
             else -> answer(false, "Unsupported operation")
         }
     }
@@ -197,8 +338,10 @@ internal class UserScriptServices(
     }
 
     fun retain(scripts: List<InstalledUserScript>) {
+        val enabledIds = scripts.mapTo(HashSet()) { it.metadata.id }
         frames.filter { old -> scripts.none { it.metadata.id == old.script.metadata.id && it.source == old.script.source && it.enabled } || !live(old) }
             .toList().forEach(::remove)
+        openedTabs.values.removeAll { it.first !in enabledIds }
         publishCommands()
     }
 
@@ -223,11 +366,27 @@ internal class UserScriptServices(
         frame.jobs.clear()
     }
     fun clear() { frames.toList().forEach(::remove); publishCommands() }
-    fun close() { clear(); closed = true; changes.cancel() }
+    fun close() {
+        clear()
+        openedTabs.clear()
+        closed = true
+        changes.cancel()
+    }
+
+    fun tabClosed(tabId: String) {
+        val owner = openedTabs.remove(tabId) ?: return
+        frames.find { it.owner == owner }?.let { frame ->
+            emit(frame, JSONObject().put("type", "tabClosed").put("tabId", tabId))
+        }
+    }
+
     companion object {
         // WebView 159 dispatches the asynchronous result even when given a null receiver.
         private val IGNORE_REPLY_RESULT = WebViewOutcomeReceiver<String, JavaScriptExecutionException> { }
         private val DOCUMENT_ID = Regex("[a-f0-9]{32}")
+        internal const val RATE_WINDOW_MS = 10_000L
+        internal const val MAX_NOTIFICATIONS_PER_WINDOW = 5
+        internal const val MAX_OPEN_TABS_PER_WINDOW = 5
         fun receiver(id: String) = "__pureScriptReply_$id"
     }
 }

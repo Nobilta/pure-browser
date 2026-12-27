@@ -2,6 +2,8 @@ package com.purebrowser.ui.shell
 
 import android.app.Application
 import android.os.Looper
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.fillMaxSize
@@ -9,11 +11,15 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.hapticfeedback.HapticFeedback
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.ViewRootForTest
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsActions
@@ -109,6 +115,225 @@ class CompactUiTest {
             assertEquals(96, resultsHeight)
             val scrollable = nodes.filter { (it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange)?.maxValue?.invoke() ?: 0f) > 0f }
             assertEquals(2, scrollable.size)
+        }
+    }
+
+    @Test fun toolbarSwipeGivesFeedbackOnlyAfterASuccessfulSwitch() {
+        for (width in listOf(320, 360, 600, null)) {
+            lateinit var view: View
+            val events = mutableListOf<String>()
+            val feedback = object : HapticFeedback {
+                override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                    assertEquals(HapticFeedbackType.TextHandleMove, hapticFeedbackType)
+                    events += "haptic"
+                }
+            }
+            var current = 0
+            val switch: (Int) -> Boolean = { step ->
+                events += "switch $step"
+                val next = current + step
+                val changed = next in 0..1
+                if (changed) current = next
+                changed
+            }
+            render(width ?: 360, 1f, {
+                view = LocalView.current
+                CompositionLocalProvider(LocalHapticFeedback provides feedback) {
+                    if (width == null) {
+                        BrowserToolbar(true, true, {}, {}, {}, {}, {}, 2, {}, swipeTabs = true, onSwitchTab = switch)
+                    } else {
+                        CombinedBrowserToolbar(true, true, {}, {}, {}, {}, {}, 2, {},
+                            swipeTabs = true, onSwitchTab = switch) {
+                            androidx.compose.material3.Text("Address", Modifier.height(48.dp))
+                        }
+                    }
+                }
+            }) { nodes ->
+                val counter = nodes.single {
+                    it.config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text == "2"
+                }
+                val y = counter.boundsInRoot.center.y
+                fun drag(delta: Float, end: Int = MotionEvent.ACTION_UP) {
+                    val down = SystemClock.uptimeMillis()
+                    fun send(action: Int, x: Float, ms: Long) {
+                        val e = MotionEvent.obtain(down, down + ms, action, x, y, 0)
+                        try { view.dispatchTouchEvent(e) } finally { e.recycle() }
+                    }
+                    send(MotionEvent.ACTION_DOWN, 160f, 0)
+                    send(MotionEvent.ACTION_MOVE, 160f + delta / 2, 20)
+                    send(MotionEvent.ACTION_MOVE, 160f + delta, 40)
+                    send(end, 160f + delta, 60)
+                }
+                drag(-40f)
+                drag(-120f, MotionEvent.ACTION_CANCEL)
+                assertTrue(events.isEmpty())
+                drag(120f)  // Already on the first tab.
+                drag(-120f)
+                drag(-120f) // Already on the last tab.
+                drag(120f)
+                assertEquals("dock width $width", listOf("switch -1", "switch 1", "haptic",
+                    "switch 1", "switch -1", "haptic"), events)
+            }
+        }
+    }
+
+    @Test fun editingDockDisablesToolbarSwipe() {
+        lateinit var view: View
+        var switched = 0
+        render(360, 1f, {
+            view = LocalView.current
+            CombinedBrowserToolbar(true, true, {}, {}, {}, {}, {}, 2, {},
+                swipeTabs = true, isEditing = true, onSwitchTab = { switched++; true }) {
+                androidx.compose.material3.Text("Address", Modifier.fillMaxWidth().height(48.dp))
+            }
+        }) { nodes ->
+            val address = nodes.single {
+                it.config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text == "Address"
+            }
+            val y = address.boundsInRoot.center.y
+            val down = SystemClock.uptimeMillis()
+            fun send(action: Int, x: Float, ms: Long) {
+                val e = MotionEvent.obtain(down, down + ms, action, x, y, 0)
+                try { view.dispatchTouchEvent(e) } finally { e.recycle() }
+            }
+            send(MotionEvent.ACTION_DOWN, 220f, 0)
+            send(MotionEvent.ACTION_MOVE, 140f, 20)
+            send(MotionEvent.ACTION_MOVE, 80f, 40)
+            send(MotionEvent.ACTION_UP, 80f, 60)
+            assertEquals(0, switched)
+        }
+    }
+
+    @Test fun pendingFileCardShowsTheFileNameInTheHeaderAndPreview() {
+        val host = SheetHost(SheetChromeState(), 0L)
+        val tab = TabState("p", title = "index.html", pinned = true,
+            localDocumentUri = android.net.Uri.parse("content://files.example/private-id"))
+        render(360, 1f, {
+            CompositionLocalProvider(LocalSheetHost provides host) {
+                TabsSheet(listOf(tab), 0, false, {}, {}, {}, {}, {}, onTogglePin = {})
+            }
+        }) { nodes ->
+            val texts = nodes.flatMap { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text }
+            }
+            assertEquals(2, texts.count { it == "index.html" })
+            assertTrue(texts.none { it.contains("private-id") })
+        }
+    }
+
+    @Test fun pinnedTabCardSwapsCloseForUnpinAndClearsFallbackMonogramSemantics() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val host = SheetHost(SheetChromeState(), 0L)
+        val pinned = TabState("p", title = "Docs", url = "https://example.com", pinned = true)
+        val regular = TabState("r", title = "News", url = "https://news.example", pinned = false)
+        val toggled = mutableListOf<String>()
+        val closed = mutableListOf<String>()
+        val haptics = mutableListOf<HapticFeedbackType>()
+        val feedback = object : HapticFeedback {
+            override fun performHapticFeedback(hapticFeedbackType: HapticFeedbackType) {
+                haptics += hapticFeedbackType
+            }
+        }
+        render(360, 1f, {
+            CompositionLocalProvider(LocalSheetHost provides host, LocalHapticFeedback provides feedback) {
+                TabsSheet(listOf(pinned, regular), 0, false, {}, { closed += it }, {}, {}, {},
+                    onTogglePin = { toggled += it })
+            }
+        }) { nodes ->
+            val unpin = nodes.single { it.config.getOrNull(SemanticsProperties.ContentDescription)
+                ?.contains(context.getString(R.string.cd_unpin_tab)) == true }
+            val close = nodes.single { it.config.getOrNull(SemanticsProperties.ContentDescription)
+                ?.contains(context.getString(R.string.cd_close_tab)) == true }
+            assertTrue(unpin.config[SemanticsActions.OnClick].action!!.invoke())
+            assertTrue(close.config[SemanticsActions.OnClick].action!!.invoke())
+            assertEquals(listOf("p"), toggled)
+            assertEquals(listOf("r"), closed)
+
+            val pinnedCard = nodes.single { it.config.getOrNull(SemanticsProperties.StateDescription) ==
+                context.getString(R.string.tab_pinned_state) }
+            assertTrue(pinnedCard.config[SemanticsActions.OnLongClick].action!!.invoke())
+            assertEquals(listOf("p", "p"), toggled)
+            assertEquals(listOf(HapticFeedbackType.LongPress), haptics)
+
+            // Fallback monogram letters ("E", "N") must not leak into semantics.
+            assertTrue(nodes.none { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "E" || it.text == "N" } == true
+            })
+        }
+    }
+
+    @Test fun tabsSheetClearDisabledWhenAllPinnedAndShowsIncognitoFallbackNoticeOnlyWhenRequested() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val host = SheetHost(SheetChromeState(), 0L)
+        val pinned = TabState("p", title = "Docs", url = "https://example.com", pinned = true)
+        render(360, 1f, {
+            CompositionLocalProvider(LocalSheetHost provides host) {
+                TabsSheet(
+                    tabs = listOf(pinned),
+                    currentIndex = 0,
+                    isIncognito = true,
+                    incognitoFallback = true,
+                    onSelectTab = {},
+                    onCloseTab = {},
+                    onNewTab = {},
+                    onCloseAll = {},
+                    onDismiss = {},
+                )
+            }
+        }) { nodes ->
+            val clearText = context.getString(R.string.ui_clear)
+            val clearNode = nodes.single { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == clearText } == true
+            }
+            val clearButton = requireNotNull(
+                generateSequence(clearNode) { it.parent }
+                    .firstOrNull { SemanticsProperties.Disabled in it.config || SemanticsActions.OnClick in it.config },
+            ) { "Clear button node must exist" }
+            assertTrue(
+                "Clear button must be disabled when all visible tabs are pinned",
+                SemanticsProperties.Disabled in clearButton.config,
+            )
+            assertTrue(nodes.any { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any {
+                    it.text == context.getString(R.string.incognito_fallback_notice)
+                } == true
+            })
+        }
+    }
+
+    @Test fun translationSheetOffersContinueTranslatingWhenInterruptedAndShowsKeyStorageError() {
+        val context = org.robolectric.RuntimeEnvironment.getApplication()
+        val host = SheetHost(SheetChromeState(), 0L)
+        var resumed = false
+        render(360, 1f, {
+            CompositionLocalProvider(LocalSheetHost provides host) {
+                com.purebrowser.ui.translate.TranslationSheet(
+                    mode = com.purebrowser.ui.translate.TranslationSheetMode.PAGE,
+                    settings = com.purebrowser.translate.TranslationSettings(),
+                    busy = false,
+                    progress = 40,
+                    pageTranslated = true,
+                    pageActive = true,
+                    error = "HTTP 503",
+                    onSettingsChange = {},
+                    onTranslatePage = { false },
+                    onRestorePage = {},
+                    onCancel = {},
+                    onDismiss = {},
+                    onTranslated = {},
+                    canResume = true,
+                    onResumeTranslation = { resumed = true; true },
+                )
+            }
+        }) { nodes ->
+            val resumeText = context.getString(R.string.translate_resume)
+            val resumeTextNode = nodes.single { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == resumeText } == true
+            }
+            val resumeButton = generateSequence(resumeTextNode) { it.parent }
+                .first { SemanticsActions.OnClick in it.config }
+            assertTrue(resumeButton.config[SemanticsActions.OnClick].action!!.invoke())
+            assertTrue(resumed)
         }
     }
 

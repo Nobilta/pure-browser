@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.resetMain
@@ -225,6 +226,46 @@ class TranslationControllerTest {
         } finally { controller.onPageStarted(); page.destroy() }
     }
 
+    @Test fun selectionWaitsForSavedProviderAndClearingBrokenKeysKeepsNewEdits() = runTest {
+        val prefs = context.getSharedPreferences("translation_settings", 0)
+        prefs.edit().putString("provider", TranslationProvider.DEEPL.name)
+            .putString("deepl_key", "saved").putString(TranslationSettingsRepository.ENC_AZURE_KEY, "broken").commit()
+        val page = object : WebView(context) {
+            override fun evaluateJavascript(script: String, callback: ValueCallback<String>?) {
+                callback?.onReceiveValue(JSONObject.quote("selected text"))
+            }
+        }
+        val storage = ArrayDeque<Runnable>()
+        val dispatcher = java.util.concurrent.Executor { storage.addLast(it) }.asCoroutineDispatcher()
+        var used: TranslationSettings? = null
+        val controller = TranslationController(context, backgroundScope, Host(page), dispatcher) { settings, texts ->
+            used = settings
+            texts
+        }
+        try {
+            controller.translateSelection(actionMode(page))
+            runCurrent()
+            assertNull(used)
+            storage.removeFirst().run()
+            runCurrent()
+            assertEquals(TranslationProvider.DEEPL, used?.provider)
+            assertEquals("saved", used?.deeplKey)
+            assertTrue(controller.keyStorageError)
+            controller.updateSettings(controller.settings.copy(targetLanguage = "fr"))
+            controller.updateSettings(controller.settings.copy(targetLanguage = "ja"))
+            controller.clearUnreadableKeys()
+            controller.reloadSettings()
+            runCurrent()
+            // Save, explicit removal, then reload each complete on the storage dispatcher.
+            repeat(3) { storage.removeFirst().run(); runCurrent() }
+            assertTrue(controller.settingsReady)
+            assertFalse(controller.keyStorageError)
+            assertFalse(prefs.contains(TranslationSettingsRepository.ENC_AZURE_KEY))
+            assertEquals("ja", TranslationSettingsRepository(context).load().targetLanguage)
+            assertEquals("saved", controller.settings.deeplKey)
+        } finally { controller.onPageStarted(); page.destroy() }
+    }
+
     @Test fun cancelledSelectionCannotClearTheBusyStateOfItsReplacement() = runTest {
         val page = object : WebView(context) {
             override fun evaluateJavascript(script: String, callback: ValueCallback<String>?) {
@@ -234,7 +275,7 @@ class TranslationControllerTest {
         val first = CompletableDeferred<List<String>>()
         val second = CompletableDeferred<List<String>>()
         var calls = 0
-        val controller = TranslationController(context, backgroundScope, Host(page)) { _, _ ->
+        val controller = TranslationController(context, backgroundScope, Host(page), StandardTestDispatcher(testScheduler)) { _, _ ->
             val result = if (calls++ == 0) first else second
             withContext(NonCancellable) { result.await() }
         }
@@ -281,8 +322,9 @@ class TranslationControllerTest {
         for (gone in listOf(false, true)) {
             val page = Page(); val host = Host(page)
             val owner = kotlinx.coroutines.SupervisorJob()
-            val ownedScope = kotlinx.coroutines.CoroutineScope(owner + StandardTestDispatcher(testScheduler))
-            val controller = TranslationController(context, ownedScope, host) { _, _ -> kotlinx.coroutines.awaitCancellation() }
+            val dispatcher = StandardTestDispatcher(testScheduler)
+            val ownedScope = kotlinx.coroutines.CoroutineScope(owner + dispatcher)
+            val controller = TranslationController(context, ownedScope, host, dispatcher) { _, _ -> kotlinx.coroutines.awaitCancellation() }
             try {
                 controller.translatePage(); runCurrent()
                 if (gone) host.view = null

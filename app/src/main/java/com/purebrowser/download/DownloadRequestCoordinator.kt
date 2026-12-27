@@ -11,7 +11,10 @@ import kotlinx.coroutines.flow.asStateFlow
  * session ViewModel only retains it across Activity recreation.
  * Call on the UI thread, like WebView's download/navigation callbacks.
  */
-class DownloadRequestCoordinator(private val handler: DownloadHandler) {
+class DownloadRequestCoordinator(
+    private val handler: DownloadHandler,
+    private val afterMetadataLoaded: (() -> Unit) -> Unit = handler::afterMetadataLoaded,
+) {
     data class Request(
         val url: String,
         val filename: String,
@@ -52,15 +55,17 @@ class DownloadRequestCoordinator(private val handler: DownloadHandler) {
 
     private class Document {
         var pending: Confirmation? = null
-        var newCopy = false
-        var parallel = false
+        var preparing: Request? = null
+        val request get() = pending?.request ?: preparing
         var intercepted = 0
         var budget = MAX_IMPLICIT_DIALOGS
         var noticed = false
         fun close() {
-            pending?.request?.response?.close()
-            pending?.request?.pageFileSource?.cancel()
+            request?.response?.close()
+            request?.pageFileSource?.cancel()
             pending?.directory?.close()
+            preparing = null
+            pending = null
         }
     }
     private val documents = mutableMapOf<String, Document>()
@@ -111,38 +116,42 @@ class DownloadRequestCoordinator(private val handler: DownloadHandler) {
     private fun submit(request: Request, explicit: Boolean): SubmitResult {
         val state = document
         val identity = request.identity
-        if (state.pending?.request?.let { it.identity == identity && it.isPrivate == request.isPrivate } == true) {
+        if (state.request?.let { it.identity == identity && it.isPrivate == request.isPrivate } == true) {
             return SubmitResult.Suppressed
         }
-        if (state.pending != null) {
+        if (state.request != null) {
             if (explicit) return SubmitResult.ConfirmationBusy
             return interceptNotice(awaitingConfirmation = true)
         }
         if (!explicit && state.budget <= 0) return interceptNotice(awaitingConfirmation = false)
-        val existing = handler.existingTaskFor(identity, request.isPrivate)
-        // Any unfinished record owns the prompt, not just the newest one: a newer completed record
-        // would otherwise promise a copy the dedup refuses because of the unfinished one.
-        val duplicate = handler.existingTaskFor(identity, request.isPrivate, includeCompleted = false) != null
-        val completed = existing?.second == DownloadStatus.COMPLETED
         if (!explicit) state.budget--
-        state.pending = Confirmation(request, isNewCopy = completed && !duplicate,
-            directory = handler.directorySelection(),
-            isDuplicate = duplicate)
-        state.newCopy = completed && !duplicate
-        state.parallel = duplicate
-        publish()
+        state.preparing = request
+        afterMetadataLoaded { prepareConfirmation(state) }
         return SubmitResult.Confirm(request)
+    }
+
+    private fun prepareConfirmation(state: Document) {
+        val request = state.preparing ?: return // Navigation or tab closure discarded this document.
+        state.preparing = null
+        val existing = handler.existingTaskFor(request.identity, request.isPrivate)
+        // A newer completed record can coexist with an unfinished copy.
+        val completed = existing?.second == DownloadStatus.COMPLETED
+        val duplicate = if (completed) {
+            handler.existingTaskFor(request.identity, request.isPrivate, includeCompleted = false) != null
+        } else existing != null
+        state.pending = Confirmation(request, isNewCopy = completed && !duplicate,
+            directory = handler.directorySelection(), isDuplicate = duplicate)
+        if (state === documents[tabId]) publish()
     }
 
     fun confirmPending(retryResponse: Boolean = false, filename: String? = null, destination: DownloadDestination? = null): DownloadHandler.EnqueueOutcome {
         val state = document
-        val request = state.pending?.request ?: return DownloadHandler.EnqueueOutcome.Rejected
-        val newCopy = state.newCopy
-        val parallel = state.parallel
+        val confirmation = state.pending ?: return DownloadHandler.EnqueueOutcome.Rejected
+        val request = confirmation.request
         val outcome = handler.enqueueOrGetExisting(
             request.url, request.userAgent, request.contentDisposition, request.mimeType,
             referer = request.referer, isPrivate = request.isPrivate, cookieHeader = request.cookieHeader,
-            newCopy = newCopy, parallel = parallel, pageFile = request.pageFile, response = request.response,
+            newCopy = confirmation.isNewCopy, parallel = confirmation.isDuplicate, pageFile = request.pageFile, response = request.response,
             retryResponse = retryResponse && request.response?.unavailable?.value != null,
             filename = filename, destination = destination,
         )
@@ -153,8 +162,6 @@ class DownloadRequestCoordinator(private val handler: DownloadHandler) {
             }
             state.pending?.directory?.close()
             state.pending = null
-            state.newCopy = false
-            state.parallel = false
             request.sourceOrigin?.let(cancelledOrigins::remove)
             publish()
         }
@@ -170,13 +177,8 @@ class DownloadRequestCoordinator(private val handler: DownloadHandler) {
      */
     fun rejectPending(): String? {
         val state = document
-        val request = state.pending?.request ?: return null
-        request.response?.close()
-        request.pageFileSource?.cancel()
-        state.pending?.directory?.close()
-        state.pending = null
-        state.newCopy = false
-        state.parallel = false
+        val request = state.request ?: return null
+        state.close()
         publish()
         val origin = request.sourceOrigin ?: return null
         if (origin in cancelledOrigins) return origin

@@ -20,20 +20,8 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
-// A bridge is built from the same sources, after its embedded new-package APK is signed.
-val migrationApk = providers.gradleProperty("pure.migrationApk").orNull?.let { rootProject.file(it) }
-val migrationReceiver = providers.gradleProperty("pure.migrationReceiver").orNull.toBoolean()
-check(!migrationReceiver || migrationApk == null) { "Build the receiver and bridge separately" }
-val migrationBuild = migrationReceiver || migrationApk != null
-if (migrationBuild) {
-    val directory = if (migrationReceiver) "migrationReceiver" else "migrationBridge"
-    layout.buildDirectory.set(layout.projectDirectory.dir("build/$directory"))
-}
-
-val newVersionCode = 116
-val newVersionName = "1.0.0"
-val receiverVersionCode = 115
-val receiverVersionName = "0.99.0"
+val newVersionCode = 117
+val newVersionName = "1.1.0"
 
 android {
     namespace = "com.purebrowser"
@@ -41,26 +29,11 @@ android {
     compileSdkMinor = libs.versions.compileSdkMinor.get().toInt()
 
     defaultConfig {
-        applicationId = if (migrationApk == null) "com.purebrowser" else "com.mybrowser"
+        applicationId = "com.purebrowser"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = when {
-            migrationReceiver -> receiverVersionCode
-            migrationApk != null -> 115
-            else -> newVersionCode
-        }
-        versionName = when {
-            migrationReceiver -> receiverVersionName
-            migrationApk != null -> "0.27.0"
-            else -> newVersionName
-        }
-        buildConfigField("boolean", "MIGRATION_BRIDGE", (migrationApk != null).toString())
-        buildConfigField("int", "EMBEDDED_CODE", receiverVersionCode.toString())
-        buildConfigField("String", "EMBEDDED_VERSION", "\"$receiverVersionName\"")
-        manifestPlaceholders["migrationPermission"] = "com.purebrowser.permission.MIGRATE"
-        manifestPlaceholders["migrationBridge"] = (migrationApk != null).toString()
-        manifestPlaceholders["browserEntry"] = (migrationApk == null).toString()
-        manifestPlaceholders["appLabel"] = if (migrationApk == null) "@string/app_name" else "@string/package_migration_old_name"
+        versionCode = newVersionCode
+        versionName = newVersionName
         testInstrumentationRunner = "com.purebrowser.validation.NativeFilterInstrumentation"
 
         // Release ships arm64-v8a only; Android version and CPU ABI are separate limits.
@@ -89,7 +62,6 @@ android {
     buildTypes {
         debug {
             applicationIdSuffix = ".debug"
-            manifestPlaceholders["migrationPermission"] = "com.purebrowser.debug.permission.MIGRATE"
             isMinifyEnabled = false
         }
         release {
@@ -131,21 +103,7 @@ android {
     sourceSets {
         // Full rule fixtures belong only to the instrumentation APK, never the browser APK.
         getByName("androidTest").assets.directories.add(rootProject.file("validation/fixtures/filter-lists").path)
-        // Debug compiles migration startup and PackageMigration sources plus the migration
-        // manifest so migration entry points and src/testDebug tests can exercise them.
-        // A debug build is not a real migration variant: its applicationId is
-        // com.purebrowser.debug (not PackageMigration.OLD/NEW), migrationBridge is false so
-        // the BridgeLauncher alias and provider stay disabled, shouldReceiveOnLaunch rejects
-        // its package name and PackageMigrationModel starts at Stage.OPEN. Regular release
-        // compiles only src/regular; bridge/receiver releases opt in via pure.migrationApk or
-        // pure.migrationReceiver with the com.mybrowser / com.purebrowser identities.
-        getByName("debug").kotlin.directories.add("src/migration/java")
-        getByName("debug").manifest.srcFile("src/migration/AndroidManifest.xml")
-        getByName("release").kotlin.directories.add(if (migrationBuild) "src/migration/java" else "src/regular/java")
-        if (migrationBuild) {
-            getByName("release").manifest.srcFile("src/migration/AndroidManifest.xml")
-        }
-        // Only package the checkout's generated Rust libraries, including in a bridge build.
+        // Only package the checkout's generated Rust libraries.
         getByName("main").jniLibs.directories.apply {
             clear()
             add(layout.buildDirectory.dir("rustJniLibs").get().asFile.absolutePath)
@@ -194,16 +152,15 @@ android {
             // Robolectric needs the merged manifest and resource table; without this it
             // fails at startup with "No such manifest file: build/intermediates/...".
             isIncludeAndroidResources = true
-            // All ~1700 JVM/Robolectric tests share one fork; the default 512m heap was exhausted
-            // once the Compose UI and large-text suites were added (OOM in a later test). Keep
-            // more headroom so the whole suite fits in a single worker.
-            all { it.maxHeapSize = "1024m" }
+            // Robolectric loads an Android runtime per worker, and a JVM allows only one
+            // classloader to load libbrowser_native. Keep a single worker so all JNI tests
+            // share the primary sdk=34/Application sandbox deterministically.
+            all {
+                it.maxHeapSize = "1024m"
+                it.maxParallelForks = 1
+            }
         }
     }
-}
-
-if (migrationApk != null) {
-    check(migrationApk.isFile && migrationApk.name == "new-browser.apk") { "Run release/bridge.py to prepare the signed embedded APK" }
 }
 
 val pythonCommand = providers.environmentVariable("PYTHON").orNull?.takeIf { it.isNotBlank() }
@@ -235,19 +192,9 @@ tasks.register<Exec>("testBrowserAssets") {
     environment("PURE_TEST_ASSETS", browserAssets.get().asFile.absolutePath)
     commandLine("node", "--test", "validation/node/*.test.cjs")
 }
-val migrationAssetsDir = layout.buildDirectory.dir("generated/migrationApk")
-val stageMigrationApk = if (migrationApk != null) {
-    tasks.register<Sync>("stageMigrationApk") {
-        from(migrationApk)
-        into(migrationAssetsDir)
-        rename { "new-browser.apk" }
-    }
-} else null
-
 android.sourceSets.getByName("main").assets.directories.apply {
     clear()
     add(browserAssets.get().asFile.path)
-    if (stageMigrationApk != null) add(migrationAssetsDir.get().asFile.path)
 }
 tasks.matching {
     (it.name.startsWith("merge") && it.name.endsWith("Assets")) ||
@@ -255,7 +202,6 @@ tasks.matching {
 }
     .configureEach {
         dependsOn(generateBrowserAssets)
-        if (stageMigrationApk != null) dependsOn(stageMigrationApk)
     }
 
 // Signed into the APK, so a same-version stale build cannot borrow a newer commit's CI result.
@@ -440,6 +386,94 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
     dependsOn(cargoBuildHostTests)
     inputs.dir(hostTestJni)
     systemProperty("java.library.path", hostTestJni.get().asFile.absolutePath)
+}
+
+// A JVM allows one classloader to load libbrowser_native, and every distinct Robolectric sandbox
+// (custom Application, shadows, another SDK) is its own classloader. Classes that use ONLY a single
+// plain sdk=34 / Application sandbox (with no method-level @Config overrides) can therefore run in
+// several forked JVMs, while multi-@Config / custom-Application / custom-shadow / non-Robolectric
+// classes stay in one serial JVM exactly as `testDebugUnitTest` runs them.
+// `testDebugUnitTest` itself is unchanged for `--tests` filtering; `testDebugUnitTestFast` runs both halves.
+// Using a Gradle ValueSource ensures Configuration Cache re-evaluates the source scan on every build
+// and invalidates automatically when test files are added, deleted, renamed, or change @Config.
+abstract class PlainRobolectricTestsSource :
+    org.gradle.api.provider.ValueSource<List<String>, PlainRobolectricTestsSource.Parameters> {
+    interface Parameters : org.gradle.api.provider.ValueSourceParameters {
+        val testSourceDir: org.gradle.api.file.DirectoryProperty
+    }
+
+    override fun obtain(): List<String> {
+        val root = parameters.testSourceDir.get().asFile
+        if (!root.isDirectory) return emptyList()
+        val runWithPattern = Regex("""@RunWith\s*\(\s*RobolectricTestRunner::class\s*\)""")
+        val configCallPattern = Regex("""@Config\s*\(""")
+        val declarationPattern = Regex(
+            """@Config\(([^)]*)\)\s*\r?\n\s*(?:internal |private )?(?:open )?class (\w+)""",
+        )
+        val plainConfig = Regex(
+            """\s*sdk\s*=\s*\[34],\s*application\s*=\s*(?:android\.app\.)?Application::class(?:,\s*qualifiers\s*=\s*"[^"]*")?\s*""",
+        )
+        val packagePattern = Regex("""^package\s+([\w.]+)""", RegexOption.MULTILINE)
+        return root.walkTopDown()
+            .filter { it.isFile && it.extension == "kt" }
+            .mapNotNull { source ->
+                val text = source.readText()
+                if (runWithPattern.findAll(text).count() != 1) return@mapNotNull null
+                // Any method-level @Config (e.g. App::class, shadows, or another SDK) creates a second
+                // Robolectric sandbox classloader and must stay out of the parallel JNI-bearing pool.
+                if (configCallPattern.findAll(text).count() != 1) return@mapNotNull null
+                val declaration = declarationPattern.find(text) ?: return@mapNotNull null
+                if (!plainConfig.matches(declaration.groupValues[1])) return@mapNotNull null
+                val pkg = packagePattern.find(text)?.groupValues?.get(1) ?: return@mapNotNull null
+                pkg + "." + declaration.groupValues[2]
+            }
+            .sorted()
+            .toList()
+    }
+}
+
+val plainRobolectricTestsProvider = providers.of(PlainRobolectricTestsSource::class) {
+    parameters.testSourceDir.set(layout.projectDirectory.dir("src/test/java"))
+}
+
+afterEvaluate {
+    val baseline = tasks.named<org.gradle.api.tasks.testing.Test>("testDebugUnitTest")
+    fun clone(name: String, parallel: Boolean) = tasks.register<org.gradle.api.tasks.testing.Test>(name) {
+        group = "verification"
+        val source = baseline.get()
+        val plainTests = plainRobolectricTestsProvider.get()
+        // Keep Test's native classpath/testClassesDirs sensitivities intact, and add ONLY AGP's
+        // Robolectric resource/asset/manifest/config outputs so resource/asset/manifest-only edits
+        // invalidate up-to-date and build-cache checks cleanly.
+        inputs.files(
+            tasks.named("mergeDebugAssets"),
+            tasks.named("processDebugUnitTestManifest"),
+            tasks.named("packageDebugUnitTestForUnitTest"),
+            tasks.named("generateDebugUnitTestConfig"),
+        ).withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+        testClassesDirs = source.testClassesDirs
+        classpath = source.classpath
+        // AGP hands Robolectric its resource/manifest locations through the baseline task.
+        systemProperties(source.systemProperties)
+        jvmArgs(source.jvmArgs ?: emptyList<String>())
+        jvmArgumentProviders.addAll(source.jvmArgumentProviders)
+        maxHeapSize = "1024m"
+        maxParallelForks = if (parallel) (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4) else 1
+        check(plainTests.isNotEmpty()) { "plainRobolectricTests matched no test classes" }
+        if (parallel) {
+            plainTests.forEach { filter.includeTestsMatching(it) }
+            filter.isFailOnNoMatchingTests = true
+        } else {
+            plainTests.forEach { filter.excludeTestsMatching(it) }
+        }
+    }
+    val parallelTests = clone("testDebugUnitTestParallel", parallel = true)
+    val serialTests = clone("testDebugUnitTestSerial", parallel = false)
+    tasks.register("testDebugUnitTestFast") {
+        group = "verification"
+        description = "Runs the same unit tests as testDebugUnitTest, plain Robolectric classes in parallel forks."
+        dependsOn(parallelTests, serialTests)
+    }
 }
 
 dependencies {

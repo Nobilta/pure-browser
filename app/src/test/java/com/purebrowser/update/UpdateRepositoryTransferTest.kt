@@ -38,7 +38,6 @@ import okhttp3.MediaType
 import okio.buffer
 import okio.source
 import java.net.SocketTimeoutException
-import java.net.URL
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream

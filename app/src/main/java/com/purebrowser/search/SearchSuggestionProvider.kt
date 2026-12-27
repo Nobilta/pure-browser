@@ -29,9 +29,13 @@ import java.nio.charset.CodingErrorAction
  *    with the osjson shape `["query",["term",…],[],{…}]`.
  *  - DuckDuckGo — `https://duckduckgo.com/ac/?q={query}&type=list` answers with the
  *    same osjson shape (also consumed as response[1] by SearXNG's DDG adapter).
- *  - Bing — `https://api.bing.com/osjson.aspx?query={query}` answers with the same
- *    osjson shape as Google. Only the paid Azure Autosuggest API was retired in
- *    2025-08; this consumer endpoint needs no key. No engine falls back to another.
+ *  - Bing — `https://www.bing.com/osjson.aspx?query={query}` answers with the same
+ *    osjson shape as Google (routing through regional edges such as `cn.bing.com` via
+ *    redirect when applicable). Only the paid Azure Autosuggest API was retired in
+ *    2025-08; this consumer endpoint needs no key. Requests send a fixed reduced mobile
+ *    browser User-Agent because Bing's `osjson.aspx` returns HTTP 204 for several OEM
+ *    `Dalvik/2.1.0` default User-Agents and default Dalvik strings also expose device
+ *    model/build metadata. No engine falls back to another.
  *
  * Custom engines may configure an HTTPS OpenSearch JSON template instead
  * (`[query,[term,…]]`).
@@ -70,7 +74,7 @@ class SearchSuggestionProvider internal constructor(
                 SuggestFormat.OPEN_SEARCH_JSON,
             ),
             "bing" to SuggestEndpoint(
-                "https://api.bing.com/osjson.aspx?query={query}",
+                "https://www.bing.com/osjson.aspx?query={query}",
                 SuggestFormat.OPEN_SEARCH_JSON,
             ),
             "duckduckgo" to SuggestEndpoint(
@@ -89,6 +93,14 @@ class SearchSuggestionProvider internal constructor(
         const val MAX_CACHE_ENTRIES = 100
         const val CACHE_TTL_MS = 5 * 60 * 1000L
         const val MAX_SUGGEST_TEMPLATE_LENGTH = 2_048
+
+        /**
+         * Fixed Chromium-reduced mobile User-Agent sent on suggest hops: avoids leaking
+         * device model/build via Android's default `Dalvik/2.1.0` string and avoids Bing's
+         * HTTP 204 responses on non-browser/OEM Dalvik User-Agents.
+         */
+        internal const val SUGGEST_USER_AGENT =
+            "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         /**
          * Validates a custom engine's suggest template: HTTPS only, a real host, at most
@@ -330,6 +342,7 @@ class SearchSuggestionProvider internal constructor(
                 connection.instanceFollowRedirects = false
                 connection.connectTimeout = TIMEOUT_MS
                 connection.readTimeout = TIMEOUT_MS
+                connection.setRequestProperty("User-Agent", SUGGEST_USER_AGENT)
                 connection.setRequestProperty("Accept", "application/json, text/javascript, */*")
                 connection.responseCode
             } catch (error: Throwable) {

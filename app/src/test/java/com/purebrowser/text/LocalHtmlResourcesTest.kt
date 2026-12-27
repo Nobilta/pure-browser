@@ -97,18 +97,23 @@ class LocalHtmlResourcesTest {
         val session = ViewModelProvider(controller.get(), ViewModelProvider.AndroidViewModelFactory(app))[BrowserSessionState::class.java]
         val uri = DocumentsContract.buildDocumentUri("html.resources.test", "main")
         try {
-            session.openLocalHtml(uri)
+            val target = session.normalTabs.currentTab!!.id
+            session.openLocalHtml(uri, target, userInitiated = false)
             shadowOf(android.os.Looper.getMainLooper()).idle()
             assertTrue(opening.await(5, TimeUnit.SECONDS))
             controller.recreate()
             val retained = ViewModelProvider(controller.get(), ViewModelProvider.AndroidViewModelFactory(app))[BrowserSessionState::class.java]
             assertSame(session, retained)
             assertTrue(retained.localHtmlOpenResults.value.isEmpty())
+            assertEquals(setOf(target), retained.openingLocalHtmlTabs)
+            retained.openLocalHtml(uri, target, userInitiated = false)
             proceed.countDown()
             awaitMain { retained.localHtmlOpenResults.value.size == 1 }
             retained.openLocalHtml(uri)
             awaitMain { retained.localHtmlOpenResults.value.size == 2 }
             val results = retained.localHtmlOpenResults.value
+            assertEquals(listOf(target, null), results.map { it.targetTabId })
+            assertEquals(listOf(false, true), results.map { it.userInitiated })
             assertEquals(2, results.map { it.document!!.url }.toSet().size)
             for (result in results) {
                 assertSame(retained.normalTabs, result.owner)
@@ -118,6 +123,7 @@ class LocalHtmlResourcesTest {
                     .data.bufferedReader().readText())
             }
             retained.consumeLocalHtmlOpenResults()
+            assertTrue(retained.openingLocalHtmlTabs.isEmpty())
             assertTrue(retained.localHtmlOpenResults.value.isEmpty())
         } finally {
             proceed.countDown()
@@ -164,6 +170,16 @@ class LocalHtmlResourcesTest {
             val queued = session.consumeLocalHtmlOpenResults().single()
             assertNull(queued.document)
             assertNull(queued.owner)
+
+            awaitMain { !session.privacy.isTransitioning }
+            val target = session.normalTabs.currentTab!!.id
+            session.openLocalHtml(DocumentsContract.buildDocumentUri("html.resources.test", "main"),
+                target, userInitiated = false)
+            awaitMain { session.localHtmlOpenResults.value.size == 1 }
+            session.beginPrivateSession()
+            assertTrue(session.consumeLocalHtmlOpenResults().isEmpty())
+            assertTrue(session.openingLocalHtmlTabs.isEmpty())
+            session.endPrivateSession()
         } finally {
             proceed.countDown()
             controller.pause().stop().destroy()
@@ -1139,9 +1155,85 @@ class LocalHtmlResourcesTest {
         assertTrue("Expected bounded candidate opens (<= 64), got $opens", opens <= 64)
     }
 
+    @Test
+    @Config(application = App::class, shadows = [BrowserSessionStateTest.NoProfiles::class])
+    fun pinnedSameDirectorySubpageRoundTripsAndRestoresOrFallsBackWhenUnavailable() {
+        val app = RuntimeEnvironment.getApplication() as App
+        shadowOf(app).grantPermissions(app.packageName + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION")
+        val provider = ResourcesProvider()
+        provider.attachInfo(app, android.content.pm.ProviderInfo().apply { authority = "html.subpage.test" })
+        ShadowContentResolver.registerProviderInternal("html.subpage.test", provider)
+        val entryUri = DocumentsContract.buildDocumentUri("html.subpage.test", "main")
+        val tree = DocumentsContract.buildTreeDocumentUri("html.subpage.test", "root")
+        val document = LocalHtmlDocument.open(app, entryUri)
+        val located = document.rememberDirectory(app, tree)
+        document.applyDirectory(tree, located)
+
+        // Navigating to a sibling file inside the granted folder preserves pin metadata on cold start.
+        val subpageUrl = document.subpageUrl("assets/a b.txt")!!
+        assertEquals("assets/a b.txt", document.subpagePath(subpageUrl))
+        assertNull(document.subpagePath(document.url))
+
+        val prefsName = "pinned_subpage_test"
+        app.getSharedPreferences(prefsName, android.content.Context.MODE_PRIVATE).edit().clear().commit()
+        val original = com.purebrowser.tabs.TabManager()
+        val restored = com.purebrowser.tabs.TabManager()
+        val controller = Robolectric.buildActivity(SessionHost::class.java).setup()
+        val session = ViewModelProvider(controller.get(), ViewModelProvider.AndroidViewModelFactory(app))[BrowserSessionState::class.java]
+        try {
+            val tabId = original.currentTab!!.id
+            original.currentTab!!.apply {
+                localHtml = document
+                url = subpageUrl
+                title = "a b.txt"
+            }
+            assertTrue(original.setPinned(0, true))
+            val captured = original.captureMetadata()
+            assertEquals(1, captured.localHtmlPins.size)
+            assertEquals(entryUri, captured.localHtmlPins.single().uri)
+            assertEquals("assets/a b.txt", captured.localHtmlPins.single().subpagePath)
+            // Exported backup snapshot still omits local file paths.
+            val exported = original.snapshotMetadata().getString("tabs").orEmpty()
+            assertFalse(exported.contains("assets/a"))
+            assertFalse(exported.contains("content://"))
+
+            kotlinx.coroutines.runBlocking {
+                original.saveMetadata(app, prefsName).join()
+                assertTrue(restored.restoreMetadata(app, prefsName))
+            }
+            val restoredTab = restored.tabs.single()
+            assertEquals(tabId, restoredTab.id)
+            assertTrue(restoredTab.pinned)
+            assertEquals(entryUri, restoredTab.localDocumentUri)
+            assertEquals("assets/a b.txt", restoredTab.localSubpagePath)
+            assertEquals("a b.txt", restoredTab.title)
+
+            // Valid subpage restores via sessionState.openLocalHtml and serves subpage content.
+            session.openLocalHtml(entryUri, tabId, userInitiated = false, subpagePath = restoredTab.localSubpagePath)
+            awaitMain { session.localHtmlOpenResults.value.size == 1 }
+            val ok = session.consumeLocalHtmlOpenResults().single()
+            assertNotNull(ok.document)
+            assertEquals("assets/a b.txt", ok.subpagePath)
+            val reopenedUrl = ok.document!!.subpageUrl(ok.subpagePath!!)!!
+            val response = ok.document!!.loader(app).shouldInterceptRequest(Uri.parse(reopenedUrl))!!
+            assertEquals("space 中文", response.data.readBytes().toString(Charsets.UTF_8))
+
+            // Missing subpage fails auto-restore cleanly so the tab stays on the reselect card.
+            session.openLocalHtml(entryUri, tabId, userInitiated = false, subpagePath = "assets/deleted.html")
+            awaitMain { session.localHtmlOpenResults.value.size == 1 }
+            val missing = session.consumeLocalHtmlOpenResults().single()
+            assertNull(missing.document)
+        } finally {
+            original.cleanup()
+            restored.cleanup()
+            controller.pause().stop().destroy()
+            app.downloadHandler.closeAndAwait()
+        }
+    }
+
     private fun Uri.resolve(relative: String): Uri = Uri.parse(java.net.URI(toString()).resolve(relative).toString())
 
-    private class ResourcesProvider(private val beforeOpen: () -> Unit = {}, private val beforeChildrenQuery: () -> Unit = {},
+    internal class ResourcesProvider(private val beforeOpen: () -> Unit = {}, private val beforeChildrenQuery: () -> Unit = {},
         private val beforeRootQuery: () -> Unit = {}) : ContentProvider() {
         private val files = mapOf("main" to ("index.html" to "<p>original</p>"),
             "other-file" to ("index.html" to "<p>other</p>"),

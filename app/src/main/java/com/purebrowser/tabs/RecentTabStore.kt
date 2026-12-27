@@ -20,6 +20,9 @@ class RecentTabStore<T>(private val dispose: (T) -> Unit) {
     /** Reads an entry without disturbing its position; null when the tab is not parked. */
     fun peek(id: String): T? = entries[id]
 
+    /** Finds the first parked id matching [predicate] without altering retention order. */
+    fun idOf(predicate: (T) -> Boolean): String? = entries.entries.firstOrNull { predicate(it.value) }?.key
+
     fun put(id: String, value: T) {
         entries.remove(id)?.let(dispose)
         entries[id] = value

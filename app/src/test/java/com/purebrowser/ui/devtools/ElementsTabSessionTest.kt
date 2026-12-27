@@ -6,9 +6,6 @@ import android.webkit.ValueCallback
 import android.webkit.WebView
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.semantics.SemanticsActions
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
 import com.purebrowser.R
 import com.purebrowser.devtools.DevToolsSession
 import com.purebrowser.devtools.EnhancedCaptureState

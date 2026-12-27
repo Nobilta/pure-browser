@@ -3,23 +3,36 @@ package com.purebrowser.ui.shell
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
+import android.os.Bundle
 import android.os.Looper
+import android.view.KeyEvent
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.BroadcastFrameClock
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.platform.WindowRecomposerPolicy
+import androidx.compose.ui.platform.createLifecycleAwareWindowRecomposer
 import androidx.lifecycle.ViewModelProvider
+import kotlinx.coroutines.Dispatchers
 import com.purebrowser.App
 import com.purebrowser.MainActivity
 import com.purebrowser.R
 import com.purebrowser.backup.ApplyResult
 import com.purebrowser.backup.ImportOutcome
+import com.purebrowser.backup.SettingsDocuments
+import com.purebrowser.core.BrowserPageHost
 import com.purebrowser.data.BrowserPreferencesRepository
+import com.purebrowser.download.DownloadRequestCoordinator
 import com.purebrowser.download.closeAndAwait
+import com.purebrowser.home.HomeRepository
 import com.purebrowser.privacy.PrivacyCleanupBarrier
 import com.purebrowser.tabs.BrowserSessionState
 import com.purebrowser.tabs.BrowserSessionStateTest
 import com.purebrowser.tabs.TabManager
+import com.purebrowser.tabs.TabState
 import com.purebrowser.tabs.resetApplicationFactory
 import com.purebrowser.text.LocalHtmlResourcesTest
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.runBlocking
 import org.junit.After
 import org.junit.Assert.*
 import org.junit.Before
@@ -95,6 +108,195 @@ class IncognitoSwitchTest {
         open()
         assertMode(enabled)
         assertNull(currentMessage)
+    }
+
+    private fun togglePin(index: Int) {
+        MainActivity::class.java.getDeclaredMethod("togglePinTab", Int::class.javaPrimitiveType)
+            .apply { isAccessible = true }.invoke(activity, index)
+    }
+
+    private fun shortcut(key: Int) {
+        assertTrue(activity.dispatchKeyEvent(KeyEvent(0L, 0L, KeyEvent.ACTION_DOWN, key, 0, KeyEvent.META_CTRL_ON)))
+    }
+
+    private fun clearUnpinned() {
+        MainActivity::class.java.getDeclaredMethod("closeAllTabs").apply { isAccessible = true }.invoke(activity)
+    }
+
+    private fun seedLocalPin(beforeOpen: () -> Unit): Uri {
+        val authority = "html.resources.test"
+        val provider = LocalHtmlResourcesTest.ResourcesProvider(beforeOpen = beforeOpen)
+        provider.attachInfo(app, android.content.pm.ProviderInfo().apply { this.authority = authority })
+        org.robolectric.shadows.ShadowContentResolver.registerProviderInternal(authority, provider)
+        val uri = android.provider.DocumentsContract.buildDocumentUri(authority, "main")
+        HomeRepository(app).importSettings(com.purebrowser.home.HomepageMode.FIXED_URL, "https://home.example/", true)
+        app.getSharedPreferences("normal_tabs", 0).edit()
+            .putString("tabs", """[{"id":"pin","url":""}]""")
+            .putString("pinned_local_html", """[{"id":"pin","uri":"$uri","title":"index.html"}]""")
+            .commit()
+        return uri
+    }
+
+    @Test fun sameDocumentReselectionBeforeColdRestoreRenewsAccessForTheNextStart() {
+        val uri = seedLocalPin {}
+        synchronized(app.getSharedPreferences("normal_tabs", 0)) {
+            window = Robolectric.buildActivity(MainActivity::class.java).setup()
+            assertFalse(session.initialized)
+            assertFalse(session.normalTabs.tabs.any { it.id == "pin" })
+            session.openLocalHtml(uri, "pin")
+        }
+        await("Loading reselected file") { selectedTabs.currentTab?.localHtml?.uri == uri }
+        assertTrue(app.contentResolver.persistedUriPermissions.any { it.uri == uri && it.isReadPermission })
+    }
+
+    @Test fun automaticFailureIsQuietManualFailureIsReportedAndUnpinLoadsTheConfiguredHome() {
+        val uri = seedLocalPin { throw SecurityException() }
+        open()
+        val state = ReflectionHelpers.getField<BrowserState>(activity, "state")
+        await("Unavailable local file") { state.pageTitle == "index.html" && session.openingLocalHtmlTabs.isEmpty() }
+        assertNull(currentMessage)
+        session.openLocalHtml(uri, "pin")
+        await("Manual error") { currentMessage == activity.getString(R.string.local_html_open_failed) }
+        togglePin(0)
+        await("Fixed homepage") { state.currentUrl == "https://home.example/" }
+        assertNull(state.pageTitle)
+        assertNull(selectedTabs.currentTab?.localDocumentUri)
+    }
+
+    @Test fun privatePinsSurviveRecreationButNeverEnterNormalStorageOrExport() {
+        HomeRepository(app).saveRestoreLastSession(true)
+        open()
+        fun switchMode(enabled: Boolean) {
+            MainActivity::class.java.getDeclaredMethod("toggleIncognito").apply { isAccessible = true }.invoke(activity)
+            await("Completing mode switch") { session.privacy.isIncognito == enabled && !session.privacy.isTransitioning }
+            assertMode(enabled)
+        }
+
+        val selected = selectedTabs.currentTab!!.id
+        val normalUrl = "https://normal.example/saved"
+        val normal = selectedTabs.createTab(normalUrl, select = false)
+        togglePin(1)
+        fun assertNormal(tabs: List<TabState>, current: Int) {
+            assertEquals(listOf(normal, selected), tabs.map { it.id })
+            assertEquals(listOf(true, false), tabs.map { it.pinned })
+            assertEquals(normalUrl, tabs.first().url)
+            assertEquals(selected, tabs[current].id)
+            assertTrue(tabs.none { it.url.contains("private.example") })
+        }
+        fun checkDisk() {
+            // readMetadata runs on the same serial dispatcher as the Activity's queued writes.
+            val saved = runBlocking { session.normalTabs.readMetadata(app, "normal_tabs") }
+            assertNormal(saved.tabs, saved.current)
+        }
+        checkDisk()
+        switchMode(true)
+        val privateUrl = "https://private.example/temporary"
+        val privateId = selectedTabs.createTab(privateUrl, select = false)
+        togglePin(1)
+        checkDisk()
+
+        requireNotNull(window).recreate()
+        assertMode(true)
+        val pinned = selectedTabs.tabs.single { it.pinned }
+        assertEquals(privateId, pinned.id)
+        assertEquals(privateUrl, pinned.url)
+        checkDisk()
+
+        // Exercise the export callback installed by the replacement Activity while private tabs are active.
+        val documents = ReflectionHelpers.getField<SettingsDocuments>(activity, "settingsDocuments")
+        val snapshot = ReflectionHelpers.getField<suspend () -> Bundle>(documents, "snapshotTabs")
+        val export = runBlocking {
+            app.settingsTransfer.collectMigration("test", snapshot(), partial = true, selectedGroups = setOf("tabs"))
+        }
+        assertTrue(export.failedGroups.isEmpty())
+        val backup = TabManager.storedTabs(export.backup.migration!!.tabSnapshot(), generation = 0L)
+        assertNormal(backup.tabs, backup.current)
+
+        switchMode(false)
+        assertFalse(session.privateTabs.tabs.single().pinned)
+        assertNotEquals(privateId, session.privateTabs.currentTab!!.id)
+        assertNormal(selectedTabs.tabs, selectedTabs.currentIndex)
+        reopen(false)
+        assertNormal(selectedTabs.tabs, selectedTabs.currentIndex)
+    }
+
+    @Test fun pinnedPageResistsCloseActionsAndKeepsItsViewWhenClearingOtherTabs() {
+        open()
+        val pages = ReflectionHelpers.getField<BrowserPageHost>(activity, "pages")
+        val current = selectedTabs.currentTab!!.id
+        await("Attaching the selected page") { pages.ownerTabId == current && pages.current != null }
+        val view = requireNotNull(pages.current)
+        val other = selectedTabs.createTab("https://other.example/", select = false)
+        togglePin(0)
+        activity.onCloseWindow(view)
+        shortcut(KeyEvent.KEYCODE_W)
+        activity.onBackPressedDispatcher.onBackPressed()
+        assertEquals(listOf(current, other), selectedTabs.tabs.map { it.id })
+        assertTrue(selectedTabs.isCurrentTabPinned)
+
+        clearUnpinned()
+        assertEquals(current, selectedTabs.tabs.single().id)
+        assertEquals(current, pages.ownerTabId)
+        assertSame(view, pages.current)
+        togglePin(0)
+        shortcut(KeyEvent.KEYCODE_W)
+        assertNotEquals(current, selectedTabs.tabs.single().id)
+    }
+
+    @OptIn(androidx.compose.ui.InternalComposeUiApi::class)
+    @Test fun clearingTheForegroundTabReattachesThePinnedPageAndItsPendingDownloadInOneFrame() {
+        // Use the window's own frame clock. A shared Robolectric Choreographer may still
+        // point at an earlier test's looper after the simulated Application is replaced.
+        val clock = BroadcastFrameClock()
+        WindowRecomposerPolicy.withFactory({ view ->
+            view.createLifecycleAwareWindowRecomposer(Dispatchers.Main.immediate + clock)
+        }) { open() }
+        val pages = ReflectionHelpers.getField<BrowserPageHost>(activity, "pages")
+        val pinnedId = selectedTabs.currentTab!!.id
+        await("Attaching the first WebView") { pages.ownerTabId == pinnedId && pages.current?.parent != null }
+        val initialAttachmentRevision = pages.attachmentRevision
+        val holder = pages.current!!.parent as android.view.ViewGroup
+        val view = requireNotNull(pages.current)
+        assertNotNull(view.parent)
+        val url = "https://pinned.example/"
+        view.loadUrl(url)
+        activity.onPageStarted(url)
+        activity.onPageFinished(url, false, false)
+        activity.onPageCommitVisible(url)
+        assertEquals(pinnedId, pages.readyTabId)
+        togglePin(0)
+
+        val downloads = session.downloadRequests
+        fun offer(name: String): DownloadRequestCoordinator.Request {
+            val request = DownloadRequestCoordinator.Request(
+                "https://files.example/$name", name, null, null, null, null, false, null, null,
+            )
+            assertTrue(downloads.submit(request) is DownloadRequestCoordinator.SubmitResult.Confirm)
+            return request
+        }
+        val first = offer("keep.bin")
+        // Do not advance the main looper between leaving the pinned page and returning to it.
+        shortcut(KeyEvent.KEYCODE_T)
+        val otherId = selectedTabs.currentTab!!.id
+        assertEquals(otherId, pages.ownerTabId)
+        assertSame(view, pages.parked.peek(pinnedId)?.view)
+        assertNull(view.parent)
+        assertNull(downloads.pending.value)
+        offer("discard.bin")
+        clearUnpinned()
+        assertEquals(pinnedId, selectedTabs.tabs.single().id)
+        assertEquals(pinnedId, pages.ownerTabId)
+        assertSame(view, pages.current)
+        assertSame(first, downloads.pending.value?.request)
+        downloads.selectTab(otherId)
+        assertNull("The removed page's pending request must be discarded", downloads.pending.value)
+        downloads.selectTab(pinnedId)
+        assertTrue(pages.attachmentRevision > initialAttachmentRevision)
+        Snapshot.sendApplyNotifications()
+        main.idle()
+        clock.sendFrame(16_000_000L)
+        main.idle()
+        assertSame(holder, view.parent)
     }
 
     /** Hold the provider after Android has published memory, before it confirms disk. */

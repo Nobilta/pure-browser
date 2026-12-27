@@ -216,12 +216,14 @@ def main():
               ('blob-download', ['blob-download-regression.py', '--output', str(OUT / (prefix + '-blob-download'))])]
     stages += [(name, [script, '--package', 'com.purebrowser', '--output', str(OUT / (prefix + '-' + name))])
                for name, script in upgrade]
-    additions = ['ftp-hls', 'reader-popup', 'tab-preview']
+    additions = ['ftp-hls', 'reader-popup', 'tab-preview', 'site-filter', 'userscript-services', 'address-chrome']
     if int(sdk) >= 33:  # These fixtures switch per-app locales through Android's locale service.
         additions += ['compact-ui', 'image-search', 'reader-sharing']
     stages += [(name, [name + '-regression.py', '--output', str(OUT / (prefix + '-' + name))])
                for name in additions]
-    stages += [('site-storage', ['site-storage-regression.py']),
+    stages += [('cosmetic-flash', ['cosmetic-flash-regression.py']),
+               ('bookmark-drag', ['bookmark-drag-regression.py']),
+               ('site-storage', ['site-storage-regression.py']),
               ('desktop-mode', ['desktop-mode-regression.py']),
               ('menu-navigation', ['menu-navigation-regression.py']),
               ('security', ['security-regression.py']),

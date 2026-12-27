@@ -3,7 +3,6 @@ package com.purebrowser.tabs
 import android.content.Context
 import android.os.Looper
 import com.purebrowser.App
-import com.purebrowser.backup.BrowserMigrationCodec
 import com.purebrowser.download.closeAndAwait
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch

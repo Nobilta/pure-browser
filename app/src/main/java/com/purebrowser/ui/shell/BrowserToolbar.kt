@@ -2,10 +2,8 @@ package com.purebrowser.ui.shell
 
 import com.purebrowser.ui.components.browserCombinedClickable
 import com.purebrowser.ui.components.browserFocusRing
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -18,6 +16,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
@@ -28,9 +28,44 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.lerp
 import com.purebrowser.R
+import kotlinx.coroutines.launch
 
 private val ChromeActionSize = 48.dp
+private val TabSwipeThreshold = 72.dp
+
+private class TabSwipe(val gesture: Modifier, val counter: Modifier)
+private val NoTabSwipe = TabSwipe(Modifier, Modifier)
+
+@Composable
+private fun rememberTabSwipe(enabled: Boolean, onSwitchTab: (Int) -> Boolean): TabSwipe {
+    if (!enabled) return NoTabSwipe
+    val switchTab by rememberUpdatedState(onSwitchTab)
+    val haptics by rememberUpdatedState(LocalHapticFeedback.current)
+    val scope = rememberCoroutineScope()
+    return remember(scope) {
+        val offset = Animatable(0f)
+        val gesture = Modifier.pointerInput(scope) {
+            var distance = 0f
+            detectHorizontalDragGestures(
+                onDragStart = { distance = 0f },
+                onHorizontalDrag = { change, delta -> change.consume(); distance += delta },
+                onDragEnd = {
+                    val step = if (distance < 0) 1 else -1
+                    if (kotlin.math.abs(distance) >= TabSwipeThreshold.toPx() && switchTab(step)) {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        scope.launch {
+                            offset.animateTo(0f, BrowserMotion.chromeSpatial(),
+                                initialVelocity = -step * BrowserMotion.TAB_SWIPE_VELOCITY_DP_PER_SECOND)
+                        }
+                    }
+                },
+            )
+        }
+        TabSwipe(gesture, Modifier.graphicsLayer { translationX = offset.value.dp.toPx() })
+    }
+}
 
 /** Bottom address and navigation share one dock; large text gets a full-width address row. */
 @Composable
@@ -47,72 +82,63 @@ fun CombinedBrowserToolbar(
     modifier: Modifier = Modifier,
     onNewTab: () -> Unit = onTabs,
     swipeTabs: Boolean = false,
-    onSwitchTab: (Int) -> Unit = {},
+    onSwitchTab: (Int) -> Boolean = { false },
     isEditing: Boolean = false,
     isIncognito: Boolean = false,
     progress: @Composable () -> Unit = {},
     address: @Composable () -> Unit,
 ) {
     val density = LocalDensity.current
-    val switchTab by rememberUpdatedState(onSwitchTab)
-    val haptics = LocalHapticFeedback.current
     Column(modifier.fillMaxWidth()) {
         progress()
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             // Breakpoints use the full dock width, independent of animated editor padding.
             val wide = maxWidth >= 600.dp
             val twoRows = maxWidth < 360.dp || density.fontScale > 1.5f
-            val horizontalPadding by animateDpAsState(
-                if (isEditing) 18.dp else 8.dp,
-                BrowserMotion.chromeSpatial(), label = "addressOuterPadding")
-            val gesture = Modifier.pointerInput(swipeTabs) {
-                if (swipeTabs) {
-                    var distance = 0f
-                    detectHorizontalDragGestures(onDragStart = { distance = 0f }, onDragCancel = { distance = 0f },
-                        onDragEnd = { if (kotlin.math.abs(distance) >= 72.dp.toPx()) {
-                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            switchTab(if (distance < 0) 1 else -1)
-                        } }, onHorizontalDrag = { change, delta -> change.consume(); distance += delta })
+            val reveal by animateFloatAsState(
+                if (isEditing) 0f else 1f, BrowserMotion.chromeSpatial(), visibilityThreshold = 0.001f, label = "dockActions")
+            val shown = reveal.coerceIn(0f, 1f)
+            val interactive = !isEditing && shown == 1f
+            val swipe = rememberTabSwipe(swipeTabs && interactive, onSwitchTab)
+            val restingPadding = if (twoRows)
+                minOf(8.dp, ((maxWidth - ChromeActionSize * 5) / 2).coerceAtLeast(0.dp))
+            else 8.dp
+            val sidePadding = lerp(18.dp, restingPadding, shown)
+            // Measure at full size so narrowing slots never cut an icon in half.
+            val actions = if (interactive) Modifier else {
+                val inactive = Modifier.withoutTransitionInput().focusProperties { canFocus = false }
+                if (twoRows) {
+                    inactive.graphicsLayer { alpha = shown; clip = true }.wrapContentHeight(Alignment.Top, unbounded = true)
+                } else {
+                    inactive.wrapContentWidth(unbounded = true).graphicsLayer {
+                        alpha = shown
+                        scaleX = shown
+                        scaleY = shown
+                    }
                 }
             }
-            val sidePadding = if (twoRows && !isEditing)
-                minOf(horizontalPadding, ((maxWidth - ChromeActionSize * 5) / 2).coerceAtLeast(0.dp))
-            else horizontalPadding
             Column(Modifier.padding(horizontal = sidePadding, vertical = 8.dp)) {
                 if (twoRows) {
                     // Keep the address field in the same slot when the navigation row folds.
                     address()
-                    AnimatedVisibility(
-                        visible = !isEditing,
-                        enter = expandVertically(BrowserMotion.chromeSpatial(), expandFrom = Alignment.Top),
-                        exit = shrinkVertically(BrowserMotion.chromeSpatial(), shrinkTowards = Alignment.Top),
-                    ) {
-                        Column {
+                    if (shown > 0f) {
+                        Column(Modifier.height((ChromeActionSize + 8.dp) * shown).then(actions)) {
                             Spacer(Modifier.height(8.dp))
-                            Row(Modifier.fillMaxWidth().then(gesture), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Row(Modifier.fillMaxWidth().then(swipe.gesture), horizontalArrangement = Arrangement.SpaceBetween) {
                                 ChromeButton(R.drawable.ic_ui_back, stringResource(R.string.cd_back), onBack, canGoBack, onBackLongPress)
                                 ChromeButton(R.drawable.ic_ui_forward, stringResource(R.string.cd_forward), onForward, canGoForward)
                                 ChromeButton(R.drawable.ic_ui_home, stringResource(R.string.cd_home), onHome)
-                                TabsButton(tabCount, onTabs, onNewTab, isIncognito)
+                                TabsButton(tabCount, onTabs, onNewTab, isIncognito, swipe.counter)
                                 ChromeButton(R.drawable.ic_ui_menu, stringResource(R.string.cd_menu), onMenu)
                             }
                         }
                     }
                 } else Row(
-                    Modifier.fillMaxWidth().then(if (isEditing) Modifier else gesture),
+                    Modifier.fillMaxWidth().then(swipe.gesture),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    val leadingWidth by animateDpAsState(
-                        if (isEditing) 0.dp else ChromeActionSize * (if (wide) 3 else 1),
-                        BrowserMotion.chromeSpatial(), label = "addressLeadingActions")
-                    val trailingWidth by animateDpAsState(
-                        if (isEditing) 0.dp else ChromeActionSize * 2,
-                        BrowserMotion.chromeSpatial(), label = "addressTrailingActions")
-                    val addressGap by animateDpAsState(
-                        if (isEditing) 0.dp else 12.dp,
-                        BrowserMotion.chromeSpatial(), label = "addressActionGap")
-                    Box(Modifier.width(leadingWidth)) {
-                        if (!isEditing) Row {
+                    if (shown > 0f) {
+                        Row(Modifier.width(ChromeActionSize * (if (wide) 3 else 1) * shown).then(actions)) {
                             ChromeButton(R.drawable.ic_ui_back, stringResource(R.string.cd_back), onBack, canGoBack,
                                 onBackLongPress)
                             if (wide) {
@@ -121,12 +147,10 @@ fun CombinedBrowserToolbar(
                             }
                         }
                     }
-                    // Preserve the editor's composition position while surrounding actions collapse.
-                    // The shared spring can overshoot zero; padding has a physical lower bound.
-                    Box(Modifier.weight(1f).padding(horizontal = addressGap.coerceAtLeast(0.dp))) { address() }
-                    Box(Modifier.width(trailingWidth), contentAlignment = Alignment.CenterEnd) {
-                        if (!isEditing) Row {
-                            TabsButton(tabCount, onTabs, onNewTab, isIncognito)
+                    Box(Modifier.weight(1f).padding(horizontal = 12.dp * shown)) { address() }
+                    if (shown > 0f) {
+                        Row(Modifier.width(ChromeActionSize * 2 * shown).then(actions)) {
+                            TabsButton(tabCount, onTabs, onNewTab, isIncognito, swipe.counter)
                             ChromeButton(R.drawable.ic_ui_menu, stringResource(R.string.cd_menu), onMenu)
                         }
                     }
@@ -150,18 +174,18 @@ internal fun ChromeButton(icon: Int, description: String, onClick: () -> Unit, e
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TabsButton(count: Int, onClick: () -> Unit, onNewTab: () -> Unit, isIncognito: Boolean) {
+private fun TabsButton(count: Int, onClick: () -> Unit, onNewTab: () -> Unit, isIncognito: Boolean, modifier: Modifier) {
     val label = stringResource(R.string.tabs_count, count) + if (isIncognito) " · " + stringResource(R.string.incognito_badge) else ""
     ChromeActionButton(onClick, Modifier.semantics { contentDescription = label }, onLongClick = onNewTab,
         onLongClickLabel = stringResource(R.string.new_tab_shortcut)) {
-        TabCountIcon(count, isIncognito)
+        TabCountIcon(count, isIncognito, modifier)
     }
 }
 
 @Composable
 private fun ChromeActionButton(
     onClick: () -> Unit,
-    semantics: Modifier = Modifier,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
     onLongClick: (() -> Unit)? = null,
     onLongClickLabel: String? = null,
@@ -171,7 +195,7 @@ private fun ChromeActionButton(
 ) {
     Box(
         modifier = Modifier.size(ChromeActionSize).browserFocusRing(CircleShape, enabled, inset = insetFocus,
-            verticalInset = focusVerticalInset).clip(CircleShape).then(semantics)
+            verticalInset = focusVerticalInset).clip(CircleShape).then(modifier)
             .browserCombinedClickable(enabled = enabled, onClick = onClick,
                 onLongClick = onLongClick, onLongClickLabel = onLongClickLabel),
         contentAlignment = Alignment.Center,
@@ -206,10 +230,9 @@ fun BrowserToolbar(
     isIncognito: Boolean = false,
     onNewTab: () -> Unit = onTabs,
     swipeTabs: Boolean = false,
-    onSwitchTab: (Int) -> Unit = {},
+    onSwitchTab: (Int) -> Boolean = { false },
 ) {
-    val switchTab by rememberUpdatedState(onSwitchTab)
-    val haptics = LocalHapticFeedback.current
+    val swipe = rememberTabSwipe(swipeTabs, onSwitchTab)
     Column(modifier = modifier.fillMaxWidth()) {
     HorizontalDivider(
         thickness = 0.5.dp,
@@ -219,19 +242,7 @@ fun BrowserToolbar(
         modifier = Modifier
             .fillMaxWidth()
             .height(48.dp)
-            .pointerInput(swipeTabs) {
-                if (swipeTabs) {
-                    var distance = 0f
-                    detectHorizontalDragGestures(onDragStart = { distance = 0f }, onDragCancel = { distance = 0f },
-                        onDragEnd = {
-                            if (kotlin.math.abs(distance) >= 72.dp.toPx()) {
-                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                switchTab(if (distance < 0) 1 else -1)
-                            }
-                        },
-                        onHorizontalDrag = { change, delta -> change.consume(); distance += delta })
-                }
-            },
+            .then(swipe.gesture),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ToolbarButton(
@@ -253,7 +264,7 @@ fun BrowserToolbar(
             onClick = onHome,
         )
         Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
-            TabsButton(tabCount, onTabs, onNewTab, isIncognito)
+            TabsButton(tabCount, onTabs, onNewTab, isIncognito, swipe.counter)
         }
         ToolbarButton(
             icon = R.drawable.ic_ui_menu,
@@ -280,9 +291,9 @@ private fun RowScope.ToolbarButton(
 
 /** Keep the tab count's shape and weight identical in both navigation layouts. */
 @Composable
-private fun TabCountIcon(count: Int, isIncognito: Boolean) {
+private fun TabCountIcon(count: Int, isIncognito: Boolean, modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
-    Box(Modifier.defaultMinSize(22.dp, 22.dp)
+    Box(modifier.defaultMinSize(22.dp, 22.dp)
         .background(if (isIncognito) colors.surfaceContainerHigh else Color.Transparent, MaterialTheme.shapes.extraSmall)
         .border(1.5.dp, colors.onSurface, MaterialTheme.shapes.extraSmall)
         .padding(horizontal = 2.dp), contentAlignment = Alignment.Center) {

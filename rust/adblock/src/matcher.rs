@@ -2,7 +2,9 @@
 //! Only candidates whose host or three-byte literal occurs in the request reach the
 //! wildcard matcher. Unanchored wildcards use one bounded dynamic-programming pass.
 
-use crate::rule::{canonicalize_url_host, Anchor, ResourceType, Rule, SkipReason};
+use crate::rule::{
+    canonicalize_url_host, Anchor, RedirectResource, RemoveParam, ResourceType, Rule, SkipReason,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 use std::{borrow::Cow, cell::OnceCell};
@@ -32,10 +34,31 @@ fn lowercase(value: &str) -> Cow<'_, str> {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum MatchAction {
+    Allow,
+    Block,
+    Redirect(RedirectResource),
+}
+
+impl MatchAction {
+    pub fn to_jni_code(self) -> i32 {
+        match self {
+            MatchAction::Allow => 0,
+            MatchAction::Block => 1,
+            MatchAction::Redirect(resource) => resource as i32,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Matcher {
     blocking: RuleSet,
     exceptions: RuleSet,
+    redirect_only: RuleSet,
+    removeparam: RuleSet,
+    removeparam_exceptions: RuleSet,
+    badfilters: HashSet<Rule>,
 }
 
 #[derive(Debug)]
@@ -79,7 +102,7 @@ pub struct PagePolicy {
     pub document: bool,
     /// `@@...$generichide`: generic cosmetic rules are suppressed.
     pub generichide: bool,
-    /// `@@...$elemhide`: every cosmetic rule is suppressed.
+    /// `@@...$elemhide`: CSS and procedural element hiding rules are suppressed (scriptlets follow `$document`).
     pub elemhide: bool,
 }
 
@@ -88,9 +111,13 @@ pub struct PagePolicy {
 struct RuleSet {
     domains: HashMap<String, Bucket<Rule>>,
     tokens: HashMap<[u8; 3], Bucket<TokenRule>>,
+    /// Unanchored match-all rules (`*` from empty patterns like `$removeparam=utm_source`),
+    /// evaluated by options only without allocating wildcard tables or consuming fallback quota.
+    match_all: Vec<Rule>,
     fallback: Vec<Rule>,
     fallback_bytes: usize,
     count: usize,
+    has_redirect: bool,
     /// Length of the longest `domains` key, so the suffix probe can stop early.
     max_domain_key: usize,
 }
@@ -149,7 +176,7 @@ struct Request<'a> {
 }
 
 impl Request<'_> {
-    fn matches(&self, rule: &Rule) -> bool {
+    fn matches_options(&self, rule: &Rule) -> bool {
         if !self.page_policy_probe
             && rule.options.types == 0
             && rule.options.excluded_types == 0
@@ -163,12 +190,15 @@ impl Request<'_> {
                     && !self.first_party_host.is_empty()
                     && !self.site.is_some_and(|site| site.contains(self.host))
             });
-        let options_match = if self.page_policy_probe {
+        if self.page_policy_probe {
             rule.page_options_apply(self.first_party_host, third_party)
         } else {
             rule.options_apply(self.resource_type, self.first_party_host, third_party)
-        };
-        options_match
+        }
+    }
+
+    fn matches(&self, rule: &Rule) -> bool {
+        self.matches_options(rule)
             && (pattern_matches(
                 &rule.pattern,
                 rule.anchor,
@@ -226,9 +256,25 @@ enum Refusal {
 impl RuleSet {
     /// Adds a rule, or reports why it could not be placed, so the caller can count the shortfall
     /// instead of silently dropping filters.
-    fn add(&mut self, rule: Rule) -> Result<(), Refusal> {
+    ///
+    /// When `cap_match_all` is true (all subresource-evaluated sets: `blocking`, `exceptions`,
+    /// `redirect_only`), wildcard-only `*` rules share the `MAX_FALLBACK_RULES` budget so a
+    /// crafted list cannot force an unbounded linear scan on every subresource request.
+    /// Document-only `$removeparam` sets pass `cap_match_all = false` and are bounded by
+    /// `MAX_REMOVEPARAM_RULES` at the caller.
+    fn add(&mut self, rule: Rule, cap_match_all: bool) -> Result<(), Refusal> {
         if self.count >= MAX_RULES {
             return Err(Refusal::Limit);
+        }
+        let has_redirect = rule.options.redirect.is_some();
+        if rule.pattern == "*" && rule.anchor == Anchor::None && !rule.anchor_end {
+            if cap_match_all && self.match_all.len() + self.fallback.len() >= MAX_FALLBACK_RULES {
+                return Err(Refusal::Limit);
+            }
+            self.match_all.push(rule);
+            self.count += 1;
+            self.has_redirect |= has_redirect;
+            return Ok(());
         }
         if rule.anchor == Anchor::Domain {
             let host = rule
@@ -244,6 +290,7 @@ impl RuleSet {
                 self.max_domain_key = self.max_domain_key.max(host.len());
                 bucket.rules.push(rule);
                 self.count += 1;
+                self.has_redirect |= has_redirect;
                 return Ok(());
             }
         }
@@ -267,6 +314,7 @@ impl RuleSet {
                 bucket.reserve_pattern(&rule.pattern)?;
                 bucket.rules.push(TokenRule { rule, literal });
                 self.count += 1;
+                self.has_redirect |= has_redirect;
                 return Ok(());
             }
             // No triplet means nothing to look the rule up by. The engine is loaded inside
@@ -276,7 +324,12 @@ impl RuleSet {
             debug_assert!(false, "extracted tokens have at least three bytes");
             return Err(Refusal::Unplaceable);
         }
-        if self.fallback.len() >= MAX_FALLBACK_RULES
+        let linear_count = if cap_match_all {
+            self.match_all.len() + self.fallback.len()
+        } else {
+            self.fallback.len()
+        };
+        if linear_count >= MAX_FALLBACK_RULES
             || self.fallback_bytes + rule.pattern.len() > MAX_FALLBACK_PATTERN_BYTES
         {
             return Err(Refusal::Limit);
@@ -284,6 +337,7 @@ impl RuleSet {
         self.fallback_bytes += rule.pattern.len();
         self.fallback.push(rule);
         self.count += 1;
+        self.has_redirect |= has_redirect;
         Ok(())
     }
 
@@ -353,6 +407,13 @@ impl RuleSet {
                 }
             }
         }
+        if self
+            .match_all
+            .iter()
+            .any(|rule| request.matches_options(rule) && predicate(rule))
+        {
+            return true;
+        }
         self.fallback
             .iter()
             .any(|rule| request.matches(rule) && predicate(rule))
@@ -397,12 +458,54 @@ impl Matcher {
             }
             match Rule::parse(line) {
                 Ok(rule) if !accept(&rule) => stats.skipped_unsupported += 1,
-                Ok(rule) if rule.is_exception => match self.exceptions.add(rule) {
+                Ok(mut rule) if rule.options.badfilter => {
+                    rule.options.badfilter = false;
+                    if self.badfilters.contains(&rule) {
+                        continue;
+                    }
+                    if self.badfilters.len() >= MAX_BADFILTER_RULES {
+                        stats.refused_by_limit += 1;
+                    } else {
+                        self.badfilters.insert(rule);
+                        stats.exceptions += 1;
+                    }
+                }
+                Ok(rule) if rule.options.removeparam.is_some() => {
+                    let is_exception = rule.is_exception;
+                    let target = if is_exception {
+                        &mut self.removeparam_exceptions
+                    } else {
+                        &mut self.removeparam
+                    };
+                    if target.count >= MAX_REMOVEPARAM_RULES {
+                        stats.refused_by_limit += 1;
+                    } else {
+                        match target.add(rule, false) {
+                            Ok(()) => {
+                                if is_exception {
+                                    stats.exceptions += 1;
+                                } else {
+                                    stats.blocking_rules += 1;
+                                }
+                            }
+                            Err(Refusal::Limit) => stats.refused_by_limit += 1,
+                            Err(Refusal::Unplaceable) => stats.skipped_unsupported += 1,
+                        }
+                    }
+                }
+                Ok(rule) if rule.options.redirect_rule_only => {
+                    match self.redirect_only.add(rule, true) {
+                        Ok(()) => stats.blocking_rules += 1,
+                        Err(Refusal::Limit) => stats.refused_by_limit += 1,
+                        Err(Refusal::Unplaceable) => stats.skipped_unsupported += 1,
+                    }
+                }
+                Ok(rule) if rule.is_exception => match self.exceptions.add(rule, true) {
                     Ok(()) => stats.exceptions += 1,
                     Err(Refusal::Limit) => stats.refused_by_limit += 1,
                     Err(Refusal::Unplaceable) => stats.skipped_unsupported += 1,
                 },
-                Ok(rule) => match self.blocking.add(rule) {
+                Ok(rule) => match self.blocking.add(rule, true) {
                     Ok(()) => stats.blocking_rules += 1,
                     Err(Refusal::Limit) => stats.refused_by_limit += 1,
                     Err(Refusal::Unplaceable) => stats.skipped_unsupported += 1,
@@ -414,6 +517,11 @@ impl Matcher {
             }
         }
         stats
+    }
+
+    #[inline]
+    fn is_badfiltered(&self, rule: &Rule) -> bool {
+        !self.badfilters.is_empty() && self.badfilters.contains(rule)
     }
 
     /// Exceptions that apply to the document itself rather than to one subresource.
@@ -447,6 +555,9 @@ impl Matcher {
         };
         let mut policy = PagePolicy::default();
         self.exceptions.any_matching(&request, |rule| {
+            if self.is_badfiltered(rule) {
+                return false;
+            }
             policy.document |=
                 rule.options.document && rule.options_apply(ResourceType::Document, host, false);
             policy.generichide |= rule.options.generichide;
@@ -466,15 +577,33 @@ impl Matcher {
         document: &DocumentContext,
         resource_type: ResourceType,
     ) -> bool {
+        self.match_action_context(url, document, resource_type) != MatchAction::Allow
+    }
+
+    pub fn match_action(
+        &self,
+        url: &str,
+        first_party: &str,
+        resource_type: ResourceType,
+    ) -> MatchAction {
+        self.match_action_context(url, &DocumentContext::new(first_party), resource_type)
+    }
+
+    pub fn match_action_context(
+        &self,
+        url: &str,
+        document: &DocumentContext,
+        resource_type: ResourceType,
+    ) -> MatchAction {
         if !is_http_url(url) {
-            return false;
+            return MatchAction::Allow;
         }
         if document
             .policy
             .get_or_init(|| self.page_policy(&document.url))
             .document
         {
-            return false;
+            return MatchAction::Allow;
         }
         let rootless = without_root_dot(url);
         let normalized = canonicalize_url_host(&rootless);
@@ -498,11 +627,207 @@ impl Matcher {
             is_third_party: OnceCell::new(),
             page_policy_probe: false,
         };
-        self.blocking.matches(&request) && !self.exceptions.matches(&request)
+        let mut blocked = false;
+        let mut redirect: Option<RedirectResource> = None;
+        if self.blocking.has_redirect {
+            self.blocking.any_matching(&request, |rule| {
+                if self.is_badfiltered(rule) {
+                    return false;
+                }
+                blocked = true;
+                if let Some(res) = rule.options.redirect {
+                    redirect = Some(res);
+                    return true;
+                }
+                false
+            });
+        } else if !self.badfilters.is_empty() {
+            blocked = self
+                .blocking
+                .any_matching(&request, |rule| !self.is_badfiltered(rule));
+        } else {
+            blocked = self.blocking.matches(&request);
+        }
+        let excepted = if !blocked {
+            false
+        } else if !self.badfilters.is_empty() {
+            self.exceptions
+                .any_matching(&request, |rule| !self.is_badfiltered(rule))
+        } else {
+            self.exceptions.matches(&request)
+        };
+        if !blocked || excepted {
+            return MatchAction::Allow;
+        }
+        if redirect.is_none() && self.redirect_only.count > 0 {
+            self.redirect_only.any_matching(&request, |rule| {
+                if self.is_badfiltered(rule) {
+                    return false;
+                }
+                if let Some(res) = rule.options.redirect {
+                    redirect = Some(res);
+                    return true;
+                }
+                false
+            });
+        }
+        match redirect {
+            Some(res) => MatchAction::Redirect(res),
+            None => MatchAction::Block,
+        }
+    }
+
+    /// Strips query parameters matched by `$removeparam` rules. Returns `Some(cleaned)` only
+    /// when at least one query parameter was removed.
+    pub fn clean_url(
+        &self,
+        url: &str,
+        document: &DocumentContext,
+        resource_type: ResourceType,
+    ) -> Option<String> {
+        if self.removeparam.count == 0 || !url.contains('?') || !is_http_url(url) {
+            return None;
+        }
+        if document
+            .policy
+            .get_or_init(|| self.page_policy(&document.url))
+            .document
+        {
+            return None;
+        }
+        let rootless = without_root_dot(url);
+        let normalized = canonicalize_url_host(&rootless);
+        let normalized_url = normalized.as_ref();
+        let lower = lowercase(normalized_url);
+        let raw_lower = (normalized_url != rootless.as_ref()).then(|| lowercase(&rootless));
+        let host_cow = canonical_extracted_host(&lower);
+        let host = host_cow.as_ref();
+        let first_party_host = document.host.as_str();
+        let request = Request {
+            original: normalized_url,
+            lower: &lower,
+            raw: raw_lower.as_ref().map(|raw_lower| RawUrl {
+                original: &rootless,
+                lower: raw_lower,
+            }),
+            host,
+            first_party_host,
+            resource_type,
+            site: document.site.as_ref(),
+            is_third_party: OnceCell::new(),
+            page_policy_probe: false,
+        };
+        let mut remove_all = false;
+        let mut to_remove: HashSet<String> = HashSet::new();
+        self.removeparam.any_matching(&request, |rule| {
+            if self.is_badfiltered(rule) {
+                return false;
+            }
+            match &rule.options.removeparam {
+                Some(RemoveParam::All) => remove_all = true,
+                Some(RemoveParam::Exact(name)) => {
+                    to_remove.insert(name.clone());
+                }
+                None => {}
+            }
+            false
+        });
+        if !remove_all && to_remove.is_empty() {
+            return None;
+        }
+        let mut exempt_all = false;
+        let mut exempt: HashSet<String> = HashSet::new();
+        if self.removeparam_exceptions.count > 0 {
+            self.removeparam_exceptions.any_matching(&request, |rule| {
+                if self.is_badfiltered(rule) {
+                    return false;
+                }
+                match &rule.options.removeparam {
+                    Some(RemoveParam::All) => {
+                        exempt_all = true;
+                        return true;
+                    }
+                    Some(RemoveParam::Exact(name)) => {
+                        exempt.insert(name.clone());
+                    }
+                    None => {}
+                }
+                false
+            });
+        }
+        if exempt_all {
+            return None;
+        }
+        let (without_fragment, fragment) = match url.split_once('#') {
+            Some((head, frag)) => (head, Some(frag)),
+            None => (url, None),
+        };
+        let (base, query) = without_fragment.split_once('?')?;
+        if query.is_empty() {
+            return None;
+        }
+        let mut kept = Vec::new();
+        let mut removed_any = false;
+        let mut stripped_prev = false;
+        for part in query.split('&') {
+            if part.is_empty() {
+                // Drop empty segments left directly adjacent to a stripped parameter (`?a=1&&id=2`).
+                if !stripped_prev {
+                    kept.push(part);
+                }
+                continue;
+            }
+            let raw_key = part.split_once('=').map_or(part, |(k, _)| k);
+            let decoded_key = percent_decode_param_key(raw_key);
+            let should_strip = if exempt.contains(raw_key) || exempt.contains(decoded_key.as_ref())
+            {
+                false
+            } else {
+                remove_all
+                    || to_remove.contains(raw_key)
+                    || to_remove.contains(decoded_key.as_ref())
+            };
+            if should_strip {
+                // Also drop any immediately preceding empty segments (`?id=1&&&a=2` -> `?id=1`,
+                // `?&&a=1&&` -> no trailing `?`).
+                while kept.last().is_some_and(|last: &&str| last.is_empty()) {
+                    kept.pop();
+                }
+                removed_any = true;
+                stripped_prev = true;
+            } else {
+                kept.push(part);
+                stripped_prev = false;
+            }
+        }
+        if !removed_any {
+            return None;
+        }
+        let mut out = String::with_capacity(url.len());
+        out.push_str(base);
+        if !kept.is_empty() {
+            out.push('?');
+            for (idx, part) in kept.iter().enumerate() {
+                if idx > 0 {
+                    out.push('&');
+                }
+                out.push_str(part);
+            }
+        }
+        if let Some(frag) = fragment {
+            out.push('#');
+            out.push_str(frag);
+        }
+        Some(out)
     }
 
     pub fn rule_count(&self) -> usize {
-        self.blocking.count + self.exceptions.count
+        self.blocking.count
+            + self.exceptions.count
+            + self.redirect_only.count
+            + self.removeparam.count
+            + self.removeparam_exceptions.count
+            + self.badfilters.len()
     }
 
     /// Only used on explicit diagnosis; no explanation strings are allocated by requests.
@@ -560,10 +885,34 @@ impl Matcher {
             is_third_party: OnceCell::new(),
             page_policy_probe: true,
         };
+        let mut badfilters: HashSet<Rule> = HashSet::new();
+        if content
+            .as_bytes()
+            .windows(b"badfilter".len())
+            .any(|w| w.eq_ignore_ascii_case(b"badfilter"))
+        {
+            for line in crate::filter_lines(content).filter(|line| line.len() <= MAX_RULE_LENGTH) {
+                if let Ok(mut rule) = Rule::parse(line) {
+                    if rule.options.badfilter {
+                        rule.options.badfilter = false;
+                        if badfilters.len() < MAX_BADFILTER_RULES {
+                            badfilters.insert(rule);
+                        }
+                    }
+                }
+            }
+        }
         let mut blocking = None;
         let mut exception = None;
         for line in crate::filter_lines(content).filter(|line| line.len() <= MAX_RULE_LENGTH) {
             if let Ok(rule) = Rule::parse(line) {
+                if rule.options.badfilter
+                    || rule.options.redirect_rule_only
+                    || rule.options.removeparam.is_some()
+                    || (!badfilters.is_empty() && badfilters.contains(&rule))
+                {
+                    continue;
+                }
                 let page_exception = rule.is_exception
                     && rule.options.document
                     && rule.options_apply(ResourceType::Document, &document.host, false)
@@ -586,6 +935,32 @@ impl Matcher {
     }
 }
 
+fn percent_decode_param_key(raw: &str) -> Cow<'_, str> {
+    if !raw.contains('%') {
+        return Cow::Borrowed(raw);
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    match String::from_utf8(out) {
+        Ok(decoded) => Cow::Owned(decoded),
+        Err(_) => Cow::Borrowed(raw),
+    }
+}
+
 /// True if `pattern` (with EasyList wildcards `*` and separator `^`) matches `url`.
 ///
 /// `^` means "an ASCII byte that is neither a letter, a digit, nor one of `.`, `-`, `_`, `%`" —
@@ -599,6 +974,9 @@ fn pattern_matches(pattern: &str, anchor: Anchor, anchor_end: bool, url: &str) -
     match anchor {
         Anchor::Start => wildcard_at(pat, bytes, 0, anchor_end),
         Anchor::None => {
+            if pat == b"*" && !anchor_end {
+                return true;
+            }
             if !pat.contains(&b'*') {
                 if !pat.contains(&b'^') {
                     return if anchor_end {
@@ -789,6 +1167,8 @@ const MAX_RULE_LENGTH: usize = 16 * 1024;
 /// engine bounds its own memory here. Loads past the cap report the shortfall as skipped
 /// instead of growing without limit.
 const MAX_RULES: usize = 200_000;
+const MAX_REMOVEPARAM_RULES: usize = 20_000;
+const MAX_BADFILTER_RULES: usize = 20_000;
 
 /// Rules the token and domain indices cannot place go to this fallback bucket and are
 /// scanned for every request, so the bucket is capped separately from indexed buckets.
@@ -1506,6 +1886,250 @@ mod tests {
             !doc_matcher
                 .page_policy("https://other.example/page")
                 .document
+        );
+    }
+
+    #[test]
+    fn redirect_and_redirect_rule_return_stubs_and_honor_exceptions() {
+        let mut matcher = Matcher::new();
+        matcher.load(
+            "||ads.example/sdk.js$script,redirect=noopjs\n\
+             ||tracker.example/pixel.gif$image\n\
+             ||tracker.example/pixel.gif$image,redirect-rule=1x1.gif\n\
+             ||unblocked.example/a.js$script,redirect-rule=noopjs\n\
+             @@||ads.example/sdk.js$domain=allowed.example",
+        );
+        assert_eq!(
+            matcher.match_action(
+                "https://ads.example/sdk.js",
+                "https://news.example/",
+                ResourceType::Script,
+            ),
+            MatchAction::Redirect(crate::rule::RedirectResource::NoopJs)
+        );
+        assert_eq!(
+            matcher.match_action(
+                "https://ads.example/sdk.js",
+                "https://allowed.example/",
+                ResourceType::Script,
+            ),
+            MatchAction::Allow
+        );
+        assert_eq!(
+            matcher.match_action(
+                "https://tracker.example/pixel.gif",
+                "https://news.example/",
+                ResourceType::Image,
+            ),
+            MatchAction::Redirect(crate::rule::RedirectResource::PixelGif)
+        );
+        // redirect-rule alone never blocks an otherwise allowed request.
+        assert_eq!(
+            matcher.match_action(
+                "https://unblocked.example/a.js",
+                "https://news.example/",
+                ResourceType::Script,
+            ),
+            MatchAction::Allow
+        );
+        // $redirect=empty maps to NoopText (empty body), not NoopJs.
+        let mut empty_matcher = Matcher::new();
+        empty_matcher.load("||beacon.example/x$xhr,redirect=empty");
+        assert_eq!(
+            empty_matcher.match_action(
+                "https://beacon.example/x",
+                "https://news.example/",
+                ResourceType::XmlHttpRequest,
+            ),
+            MatchAction::Redirect(crate::rule::RedirectResource::NoopText)
+        );
+    }
+
+    #[test]
+    fn bare_removeparam_rules_scale_past_fallback_cap() {
+        let list: String = (0..1200)
+            .map(|i| format!("$removeparam=track_{i}\n"))
+            .collect();
+        let mut matcher = Matcher::new();
+        let stats = matcher.load(&list);
+        assert_eq!(stats.refused_by_limit, 0);
+        assert_eq!(matcher.rule_count(), 1200);
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/p?id=1&track_1199=abc&track_0=xyz",
+                &DocumentContext::new("https://shop.example/p"),
+                ResourceType::Document,
+            ),
+            Some("https://shop.example/p?id=1".to_owned())
+        );
+    }
+
+    #[test]
+    fn removeparam_strips_named_or_all_params_and_honors_exceptions() {
+        let mut matcher = Matcher::new();
+        matcher.load(
+            "||shop.example^$removeparam=utm_source\n\
+             ||shop.example^$removeparam=fbclid\n\
+             ||clean.example^$removeparam\n\
+             @@||shop.example/keep^$removeparam=utm_source",
+        );
+        let ctx = DocumentContext::new("https://shop.example/");
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/item?id=42&utm_source=ad&fbclid=xyz#top",
+                &ctx,
+                ResourceType::Document,
+            ),
+            Some("https://shop.example/item?id=42#top".to_owned())
+        );
+        // Percent-encoded parameter name matches literal $removeparam target.
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/item?id=42&utm%5Fsource=ad",
+                &ctx,
+                ResourceType::Document,
+            ),
+            Some("https://shop.example/item?id=42".to_owned())
+        );
+        // Exception keeps utm_source on /keep while fbclid is still stripped.
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/keep?utm_source=ref&fbclid=xyz",
+                &ctx,
+                ResourceType::Document,
+            ),
+            Some("https://shop.example/keep?utm_source=ref".to_owned())
+        );
+        // Bare $removeparam strips entire query string.
+        assert_eq!(
+            matcher.clean_url(
+                "https://clean.example/p?a=1&b=2#sec",
+                &DocumentContext::new("https://clean.example/"),
+                ResourceType::Document,
+            ),
+            Some("https://clean.example/p#sec".to_owned())
+        );
+        // Non-matching query returns None.
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/item?id=42",
+                &ctx,
+                ResourceType::Document,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn blocking_match_all_rules_share_fallback_cap_while_removeparam_scales() {
+        let mut matcher = Matcher::new();
+        let blocking_lines = (0..1_200)
+            .map(|i| format!("*$script,domain=site{i}.example"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let stats = matcher.load(&blocking_lines);
+        assert_eq!(stats.blocking_rules, MAX_FALLBACK_RULES);
+        assert_eq!(stats.refused_by_limit, 1_200 - MAX_FALLBACK_RULES);
+
+        let mut rp_matcher = Matcher::new();
+        let mut rp_lines = (0..1_200)
+            .map(|i| format!("$removeparam=track_{i},domain=shop.example"))
+            .collect::<Vec<_>>();
+        rp_lines.push("/a$removeparam=short_fallback,domain=shop.example".to_owned());
+        let rp_stats = rp_matcher.load(&rp_lines.join("\n"));
+        assert_eq!(rp_stats.blocking_rules, 1_201);
+        assert_eq!(rp_stats.refused_by_limit, 0);
+    }
+
+    #[test]
+    fn badfilter_disables_matching_rules_in_any_order_and_cleans_adjacent_amp() {
+        let mut matcher = Matcher::new();
+        // Load $badfilter both before and after its targets, with reordered $domain lists,
+        // uppercase option casing, and a duplicate entry that must not inflate exception counts.
+        let list = "\
+            ||cdn.example/app.js$SCRIPT,domain=b.example|a.example,BADFILTER\n\
+            ||cdn.example/app.js$script,domain=a.example|b.example,badfilter\n\
+            ||cdn.example/app.js$script,domain=a.example|b.example\n\
+            ||tracker.example/ad.js$script,redirect=noopjs\n\
+            ||tracker.example/ad.js$script,redirect=noopjs,badfilter\n\
+            ||ads.example/banner.png\n\
+            @@||ads.example/banner.png\n\
+            @@||ads.example/banner.png$badfilter\n\
+            ||shop.example^$removeparam=utm_source\n\
+            ||shop.example^$removeparam=fbclid\n\
+            ||shop.example^$removeparam=fbclid,badfilter";
+        let stats = matcher.load(list);
+        // 4 unique $badfilter rules + 1 @@ exception = 5 exceptions (duplicate ignored).
+        assert_eq!(stats.exceptions, 5);
+        let a_ctx = DocumentContext::new("https://a.example/");
+        assert_eq!(
+            matcher.match_action_context(
+                "https://cdn.example/app.js",
+                &a_ctx,
+                ResourceType::Script
+            ),
+            MatchAction::Allow
+        );
+        assert_eq!(
+            matcher.match_action_context(
+                "https://tracker.example/ad.js",
+                &a_ctx,
+                ResourceType::Script
+            ),
+            MatchAction::Allow
+        );
+        // Exception rule was disabled by @@...$badfilter, so blocking rule applies again.
+        assert_eq!(
+            matcher.match_action_context(
+                "https://ads.example/banner.png",
+                &a_ctx,
+                ResourceType::Image
+            ),
+            MatchAction::Block
+        );
+        // explain honors $BADFILTER (case-insensitive) as well.
+        assert_eq!(
+            Matcher::explain(
+                list,
+                "https://cdn.example/app.js",
+                "https://a.example/",
+                ResourceType::Script
+            ),
+            (None, None)
+        );
+        // fbclid was badfiltered while utm_source still strips cleanly without leaving `?`, `?&`, or trailing `&`.
+        let shop = DocumentContext::new("https://shop.example/");
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/p?utm_source=ad&&fbclid=1&id=2",
+                &shop,
+                ResourceType::Document
+            ),
+            Some("https://shop.example/p?fbclid=1&id=2".to_owned())
+        );
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/p?id=2&&&utm_source=ad",
+                &shop,
+                ResourceType::Document
+            ),
+            Some("https://shop.example/p?id=2".to_owned())
+        );
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/p?&&utm_source=ad&&",
+                &shop,
+                ResourceType::Document
+            ),
+            Some("https://shop.example/p".to_owned())
+        );
+        assert_eq!(
+            matcher.clean_url(
+                "https://shop.example/p?&&utm_source=ad&&id=2",
+                &shop,
+                ResourceType::Document
+            ),
+            Some("https://shop.example/p?id=2".to_owned())
         );
     }
 }

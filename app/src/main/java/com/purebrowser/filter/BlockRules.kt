@@ -225,7 +225,8 @@ internal object BlockRules {
         // Mirrors the cosmetic parser's own unsupported list (rust/adblock/src/cosmetic.rs): a
         // selector it would drop is a rule that looks stored and blocks nothing, which is worse
         // than refusing it.
-        if (UNSUPPORTED_SELECTOR_FORMS.any(selector::contains)) return false
+        val normalizedSelector = selector.lowercase(Locale.ROOT)
+        if (UNSUPPORTED_SELECTOR_FORMS.any(normalizedSelector::contains)) return false
         return true
     }
 
@@ -259,7 +260,9 @@ internal object BlockRules {
 
     /** The forms the cosmetic parser skips wholesale; kept in step with the native engine. */
     private val UNSUPPORTED_SELECTOR_FORMS = listOf(
-        "+js(", ":has-text(", ":matches-css", ":xpath(", ":remove(", ":style(", ":-abp-",
+        "+js(", ":has-text(", ":matches-css", ":matches-attr(", ":matches-path(",
+        ":watch-attr(", ":min-text-length(", ":contains(", ":upward(", ":nth-ancestor(",
+        ":xpath(", ":remove(", ":style(", ":-abp-",
     )
 
     /** The selector length the engine counts in characters, in addition to [MAX_RULE_LENGTH]. */

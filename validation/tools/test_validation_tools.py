@@ -282,6 +282,8 @@ class ShellScriptTests(unittest.TestCase):
         gh = self.write_exec(self.tmp / 'gh',
                              '#!/bin/bash\n'
                              'if [[ "$1" == "api" ]]; then printf "' + sha + '\\r\\n"; exit 0; fi\n'
+                             'if [[ "$1" == "release" && "$2" == "view" ]]; then printf "false\\r\\n"; exit 0; fi\n'
+                             'if [[ "$1" == "release" && "$2" == "download" ]]; then exit 0; fi\n'
                              'if [[ "$1" == "release" && "$2" == "create" ]]; then\n'
                              f'  printf "%s\\n" "$@" > "{gh_log.as_posix()}"\n'
                              '  exit 0\n'
@@ -291,11 +293,12 @@ class ShellScriptTests(unittest.TestCase):
         python_shim = self.write_exec(self.tmp / 'python_shim',
                                       '#!/bin/bash\n'
                                       'printf "%s|%s\\n" "${PYTHONUTF8:-}" "${PYTHONIOENCODING:-}" >> "$ENV_LOG"\n'
+                                      'if [[ "$1" == "-c" ]]; then printf "v1.1.0\\r\\n"; fi\n'
                                       'exit 0\n')
 
         env = {**os.environ, 'PATH': str(bin_dir) + os.pathsep + os.environ.get('PATH', ''),
                'GH': gh.as_posix(), 'PYTHON': python_shim.as_posix(), 'ENV_LOG': env_log.as_posix()}
-        result = subprocess.run([os.environ.get('PURE_BASH', 'bash'), (ROOT / 'release/publish.sh').as_posix(), '--bridge', '/tmp/signed.apk'],
+        result = subprocess.run([os.environ.get('PURE_BASH', 'bash'), (ROOT / 'release/publish.sh').as_posix(), '/tmp/signed.apk', '/tmp/notes.txt'],
                                 env=env, capture_output=True, text=True, encoding='utf-8', timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         create_args = gh_log.read_text(encoding='utf-8').splitlines()

@@ -57,7 +57,11 @@ data class DownloadDeleteResult(
  * earlier versions remain readable through Android [DownloadManager] and migrate naturally as
  * the user clears or retries them.
  */
-class DownloadHandler(context: Context) : Closeable {
+class DownloadHandler internal constructor(
+    context: Context,
+    loadAsync: Boolean,
+) : Closeable {
+    constructor(context: Context) : this(context, loadAsync = false)
 
     private val appContext = context.applicationContext
     private val legacyManager =
@@ -116,6 +120,8 @@ class DownloadHandler(context: Context) : Closeable {
     private var refreshJob: Job? = null
     private var monitorJob: Job? = null
     private val nextLocalId = AtomicLong(-System.currentTimeMillis().coerceAtLeast(1L))
+    private val metadataReady = java.util.concurrent.CountDownLatch(1)
+    private val resumeRequested = AtomicBoolean(false)
     @Volatile private var closed = false
     /**
      * The identity tasks created now belong to: [DownloadIdentity.Normal] outside a private
@@ -130,10 +136,6 @@ class DownloadHandler(context: Context) : Closeable {
     }
 
     init {
-        // This preference snapshot is needed before the first composition so the
-        // downloads sheet never flashes empty. Mark the intentional startup I/O explicitly.
-        // UI actions persist only affected rows. Periodic progress and terminal snapshots
-        // compact them on the store's single writer.
         val oldPolicy = StrictMode.allowThreadDiskWrites()
         try {
             metadataStore = DownloadMetadataStore(appContext.getSharedPreferences(DownloadMetadataStore.PREFS_NAME, Context.MODE_PRIVATE))
@@ -143,19 +145,60 @@ class DownloadHandler(context: Context) : Closeable {
                 tasks.updateLimits(limit, minOf(2, limit))
                 rateLimiter.setLimit(settingsRepository.speedLimitKib * 1024L)
             }
-            restoreMetadata()
+            if (!loadAsync) {
+                restoreMetadata()
+                metadataReady.countDown()
+            }
         } finally {
             StrictMode.setThreadPolicy(oldPolicy)
         }
-        transferScope.launch { cleanupOrphanedTemporaryFiles() }
         ContextCompat.registerReceiver(
             appContext,
             completionReceiver,
             IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
             ContextCompat.RECEIVER_NOT_EXPORTED,
         )
-        publishSnapshots()
-        refresh()
+        if (loadAsync) {
+            transferScope.launch {
+                try {
+                    restoreMetadata()
+                } finally {
+                    metadataReady.countDown()
+                }
+                if (closed) return@launch
+                publishSnapshots()
+                cleanupOrphanedTemporaryFiles()
+                refresh()
+                if (resumeRequested.compareAndSet(true, false)) resumeInterrupted()
+                startLegacyMonitor()
+            }
+        } else {
+            transferScope.launch { cleanupOrphanedTemporaryFiles() }
+            publishSnapshots()
+            refresh()
+            startLegacyMonitor()
+        }
+    }
+
+    private fun awaitMetadataLoaded() {
+        if (metadataReady.count == 0L) return
+        try {
+            metadataReady.await()
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    /** A cold-start confirmation must see restored duplicates without waiting on the UI thread. */
+    internal fun afterMetadataLoaded(action: () -> Unit) {
+        if (metadataReady.count == 0L) return action()
+        transferScope.launch {
+            awaitMetadataLoaded()
+            withContext(Dispatchers.Main.immediate) { action() }
+        }
+    }
+
+    private fun startLegacyMonitor() {
         // Only legacy system tasks need polling. Local transfers push progress directly, and a
         // record set without one never gains one (only a restored process has that backend), so
         // the loop ends instead of waking this process every five seconds for nothing.
@@ -220,6 +263,8 @@ class DownloadHandler(context: Context) : Closeable {
         destination: DownloadDestination? = null,
         replacingLegacyId: Long? = null,
     ): EnqueueOutcome {
+        if (closed) return EnqueueOutcome.Rejected
+        awaitMetadataLoaded()
         if (closed) return EnqueueOutcome.Rejected
         val requestedScope = sessionIdentity
         val offer = pageFile
@@ -645,10 +690,12 @@ class DownloadHandler(context: Context) : Closeable {
     private val pageFileSources = ConcurrentHashMap<Long, PageFileSource>()
 
     /** The newest non-failed task already owning [identityUrl] in the given context, if any. */
-    fun existingTaskFor(identityUrl: String, isPrivate: Boolean, includeCompleted: Boolean = true): Pair<Long, DownloadStatus>? =
-        synchronized(taskLock) {
+    fun existingTaskFor(identityUrl: String, isPrivate: Boolean, includeCompleted: Boolean = true): Pair<Long, DownloadStatus>? {
+        awaitMetadataLoaded()
+        return synchronized(taskLock) {
             existingMetadataFor(identityUrl, if (isPrivate) privateQueryIdentity() else DownloadIdentity.Normal, includeCompleted)
         }?.let { it.id to it.status }
+    }
 
     /**
      * Starts a new private download scope. Private records only claim URLs inside the
@@ -750,7 +797,7 @@ class DownloadHandler(context: Context) : Closeable {
         includeCompleted: Boolean = true,
         excludeId: Long? = null,
     ): DownloadMetadata? =
-        metadata.values
+        metadata.values.asSequence()
             // Identity is the whole dedup scope: tasks of one private session coalesce with each
             // other, and never with another session's, while ordinary tasks share one identity.
             .filter { !it.recordOnly && it.id != excludeId && it.identity == identity && it.status != DownloadStatus.FAILED }
@@ -760,6 +807,7 @@ class DownloadHandler(context: Context) : Closeable {
 
     /** Cancels an active task and removes its incomplete data and browser record. */
     fun cancel(id: Long) {
+        awaitMetadataLoaded()
         if (closed) return
         val entry = synchronized(taskLock) {
             val current = metadata[id] ?: return
@@ -821,6 +869,7 @@ class DownloadHandler(context: Context) : Closeable {
         deleteFile: Boolean,
         onComplete: (DownloadDeleteResult) -> Unit,
     ) {
+        awaitMetadataLoaded()
         val accepted = synchronized(taskLock) {
             targets.mapNotNull { (id, expected) ->
                 val entry = metadata[id]
@@ -892,6 +941,7 @@ class DownloadHandler(context: Context) : Closeable {
     fun pause(id: Long) = pause(listOf(id))
 
     internal fun pause(ids: List<Long>, serviceStopped: Boolean = false) {
+        awaitMetadataLoaded()
         val paused = mutableListOf<Long>()
         synchronized(taskLock) {
             if (closed) return
@@ -919,28 +969,38 @@ class DownloadHandler(context: Context) : Closeable {
 
     /** Only tasks interrupted while running are resumed automatically, once foregrounded. */
     fun resumeInterrupted() {
+        resumeRequested.set(true)
+        if (metadataReady.count > 0L) return
+        if (!resumeRequested.compareAndSet(true, false)) return
         retry(interrupted.toList().filter { interrupted.remove(it) && it !in fromPageTasks })
     }
 
-    fun retry(id: Long): Long? = restart(id)
+    fun retry(id: Long): Long? {
+        awaitMetadataLoaded()
+        return restart(id)
+    }
 
     /** Queue resumable tasks together. Redownloads and legacy replacements create new records. */
-    internal fun retry(ids: List<Long>): Boolean = synchronized(taskLock) {
-        val queued = mutableListOf<Long>()
-        var accepted = true
-        for (id in ids) {
-            if (restart(id, batch = queued) == null) accepted = false
+    internal fun retry(ids: List<Long>): Boolean {
+        awaitMetadataLoaded()
+        return synchronized(taskLock) {
+            val queued = mutableListOf<Long>()
+            var accepted = true
+            for (id in ids) {
+                if (restart(id, batch = queued) == null) accepted = false
+            }
+            if (queued.isNotEmpty()) {
+                persistChanges(queued)
+                publishSnapshots()
+                queued.forEach { launchTransfer(it) }
+            }
+            accepted
         }
-        if (queued.isNotEmpty()) {
-            persistChanges(queued)
-            publishSnapshots()
-            queued.forEach { launchTransfer(it) }
-        }
-        accepted
     }
 
     /** Private cookies are obtained for the new URL from the requesting browser session. */
     suspend fun updateLink(id: Long, url: String, privateCookieFor: suspend (String) -> Result<String?>): Boolean {
+        awaitMetadataLoaded()
         val clean = validHttpUrl(url) ?: return false
         if (!canUpdateLink(id)) return false
         val privateCookie = if (metadata[id]?.identity?.isPrivate == true) {
@@ -951,6 +1011,7 @@ class DownloadHandler(context: Context) : Closeable {
 
     /** Read the checkpoint on demand, never while publishing progress snapshots. */
     suspend fun canUpdateLink(id: Long): Boolean = withContext(Dispatchers.IO) {
+        awaitMetadataLoaded()
         val entry = metadata[id] ?: return@withContext false
         canUpdateLink(entry) && DownloadCheckpoint.read(temporaryDirectory(id), entry.url) != null
     }
@@ -1069,6 +1130,7 @@ class DownloadHandler(context: Context) : Closeable {
     /** Called off the UI thread; only completed, readable content URIs may leave the app. */
     fun fileToOpen(id: Long): DownloadOpenResult {
         if (closed) return DownloadOpenResult.Unavailable
+        awaitMetadataLoaded()
         val entry = metadata[id] ?: return DownloadOpenResult.Unavailable
         DownloadNotifications.dismiss(appContext, id)
         val completed = if (entry.backend == DownloadBackend.LEGACY_SYSTEM) {
@@ -1083,26 +1145,6 @@ class DownloadHandler(context: Context) : Closeable {
         return DownloadFiles.inspect(appContext, uri, entry.filename)
     }
 
-    /** Clears terminal records in one transaction, optionally deleting every local file. */
-    fun clearCompleted(
-        deleteFiles: Boolean,
-        onComplete: (DownloadDeleteResult) -> Unit = {},
-    ) {
-        val terminalIds = _downloads.value
-            .filter { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }
-            .mapTo(HashSet()) { it.id }
-        val entries = terminalIds.mapNotNull(metadata::get).filter { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }
-        if (entries.isEmpty()) {
-            onComplete(DownloadDeleteResult(0, 0))
-            return
-        }
-        // The whole clear is one batch, and its result — including an immediate refusal — is
-        // delivered on the main thread.
-        transferScope.launch(Dispatchers.Main.immediate) {
-            deleteRecords(entries.map { it.id to it }, deleteFiles, onComplete)
-        }
-    }
-
     /**
      * Called when Android's foreground-service time budget expires.
      *
@@ -1113,13 +1155,14 @@ class DownloadHandler(context: Context) : Closeable {
      * delivering, which is also the only outcome a stopped transfer could have had.
      */
     fun pauseActiveTransfers() {
-        pause(metadata.values.filter { it.backend == DownloadBackend.LOCAL && it.status.active }.map { it.id }, serviceStopped = true)
+        val active = metadata.values.filter { it.backend == DownloadBackend.LOCAL && it.status.active }.map { it.id }
+        if (active.isNotEmpty()) pause(active, serviceStopped = true)
     }
 
     /** Refreshes only legacy DownloadManager records; local tasks publish their own state. */
     @Synchronized
     fun refresh() {
-        if (closed || refreshJob?.isActive == true) return
+        if (closed || metadataReady.count > 0L || refreshJob?.isActive == true) return
         refreshJob = transferScope.launch {
             val legacyEntries = metadata.values
                 .filter { it.backend == DownloadBackend.LEGACY_SYSTEM }
@@ -1152,6 +1195,7 @@ class DownloadHandler(context: Context) : Closeable {
     }
 
     override fun close() {
+        awaitMetadataLoaded()
         // A finishing transfer takes taskLock to publish its terminal state, so closing under the
         // same lock keeps the record and the job from disagreeing about the last write.
         val sources = synchronized(taskLock) {
@@ -1599,7 +1643,7 @@ class DownloadHandler(context: Context) : Closeable {
     )
 
     private fun publishSnapshots() = synchronized(metadataLock) {
-        if (closed) return@synchronized
+        if (closed || metadataReady.count > 0L) return@synchronized
         val local = metadata.values
             .filter { it.backend == DownloadBackend.LOCAL }
             .map(::localItem)
@@ -1675,6 +1719,7 @@ class DownloadHandler(context: Context) : Closeable {
 
     /** Records only: never exports credentials, device grants or partial transfer files. */
     fun exportRecords(): org.json.JSONArray {
+        awaitMetadataLoaded()
         val snapshot = synchronized(taskLock) {
             metadata.values.sortedByDescending { it.timestamp }.map { entry ->
                 Triple(
@@ -1698,26 +1743,32 @@ class DownloadHandler(context: Context) : Closeable {
         }
     }
 
-    fun canImportRecords(): Boolean = synchronized(taskLock) {
-        jobs.isEmpty() && deleting.isEmpty() && metadata.values.none { it.status.active }
+    fun canImportRecords(): Boolean {
+        awaitMetadataLoaded()
+        return synchronized(taskLock) {
+            jobs.isEmpty() && deleting.isEmpty() && metadata.values.none { it.status.active }
+        }
     }
 
-    fun importRecords(records: org.json.JSONArray) = synchronized(taskLock) {
-        check(canImportRecords()) { "Finish or pause downloads before restoring a backup" }
-        val restored = DownloadMetadataStore.importedRecords(records, ::createLocalId)
-        synchronized(metadataLock) {
-            metadataStore.save(restored, confirmed = true)
-            val replacedIds = metadata.keys.toList()
-            metadata.clear()
-            restored.forEach { metadata[it.id] = it }
-            interrupted.clear()
-            legacySnapshot = emptyList()
-            publishSnapshots()
-            transferScope.launch {
-                // One grant sweep for the whole replacement; every removed task still dismisses its
-                // own notification and deletes its own temporary files.
-                releaseUnusedDirectoryGrants()
-                replacedIds.forEach { cleanupRemovedTaskFiles(it) }
+    fun importRecords(records: org.json.JSONArray) {
+        awaitMetadataLoaded()
+        synchronized(taskLock) {
+            check(canImportRecords()) { "Finish or pause downloads before restoring a backup" }
+            val restored = DownloadMetadataStore.importedRecords(records, ::createLocalId)
+            synchronized(metadataLock) {
+                metadataStore.save(restored, confirmed = true)
+                val replacedIds = metadata.keys.toList()
+                metadata.clear()
+                restored.forEach { metadata[it.id] = it }
+                interrupted.clear()
+                legacySnapshot = emptyList()
+                publishSnapshots()
+                transferScope.launch {
+                    // One grant sweep for the whole replacement; every removed task still dismisses its
+                    // own notification and deletes its own temporary files.
+                    releaseUnusedDirectoryGrants()
+                    replacedIds.forEach { cleanupRemovedTaskFiles(it) }
+                }
             }
         }
     }
@@ -1824,22 +1875,25 @@ class DownloadHandler(context: Context) : Closeable {
         DirectorySelection().also { pendingDirectories.add(it) }
     }
 
-    internal fun releaseUnusedDirectoryGrants() = synchronized(taskLock) {
-        synchronized(com.purebrowser.text.LocalHtmlResources) {
-            com.purebrowser.text.LocalHtmlResources.forgetUnused(appContext)
-            val resolver = appContext.contentResolver
-            val retained = metadata.values.mapNotNullTo(HashSet()) { it.customTreeUri }
-            retained += com.purebrowser.text.LocalHtmlResources.retainedTrees(appContext)
-            settingsRepository.customTreeUri?.let(retained::add)
-            pendingDirectories.mapNotNullTo(retained) { it.destination?.treeUri }
-            resolver.persistedUriPermissions.filter { android.provider.DocumentsContract.isTreeUri(it.uri) &&
-                it.uri.toString() !in retained }.forEach { grant ->
-                val flags = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
-                    (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
-                try {
-                    resolver.releasePersistableUriPermission(grant.uri, flags)
-                } catch (_: SecurityException) {
-                    Unit
+    internal fun releaseUnusedDirectoryGrants() {
+        awaitMetadataLoaded()
+        synchronized(taskLock) {
+            synchronized(com.purebrowser.text.LocalHtmlResources) {
+                com.purebrowser.text.LocalHtmlResources.forgetUnused(appContext)
+                val resolver = appContext.contentResolver
+                val retained = metadata.values.mapNotNullTo(HashSet()) { it.customTreeUri }
+                retained += com.purebrowser.text.LocalHtmlResources.retainedTrees(appContext)
+                settingsRepository.customTreeUri?.let(retained::add)
+                pendingDirectories.mapNotNullTo(retained) { it.destination?.treeUri }
+                resolver.persistedUriPermissions.filter { android.provider.DocumentsContract.isTreeUri(it.uri) &&
+                    it.uri.toString() !in retained }.forEach { grant ->
+                    val flags = (if (grant.isReadPermission) Intent.FLAG_GRANT_READ_URI_PERMISSION else 0) or
+                        (if (grant.isWritePermission) Intent.FLAG_GRANT_WRITE_URI_PERMISSION else 0)
+                    try {
+                        resolver.releasePersistableUriPermission(grant.uri, flags)
+                    } catch (_: SecurityException) {
+                        Unit
+                    }
                 }
             }
         }

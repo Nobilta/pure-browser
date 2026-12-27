@@ -34,14 +34,73 @@ env:
   PYTHONIOENCODING: utf-8
 
 jobs:
+  detect:
+    name: Detect changed scope
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.scope.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # The PR merge commit and both parents are sufficient for the base diff.
+          fetch-depth: 2
+          persist-credentials: false
+
+      - id: scope
+        shell: bash
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if [[ -z "$base" ]] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed="$(git diff --no-renames --name-only "$base" HEAD)"
+          if [[ -z "$changed" ]]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if grep -qvE '^(docs/|README.*\.md$|CHANGELOG.*\.md$|AGENTS\.md$)' <<< "$changed"; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  docs-only:
+    name: Docs-only fast check
+    needs: detect
+    if: needs.detect.outputs.code == 'false'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Run localization and tooling checks
+        shell: bash
+        run: |
+          python validation/check-localization.py
+          python -m unittest discover -s release -p 'test_*.py'
+          python -m unittest discover -s scripts -p 'test_*.py'
+
   quick:
     name: Checks, tests and builds (${{ matrix.os }})
+    needs: detect
+    # A push or manual run skips scope detection and always checks all platforms.
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.detect.outputs.code == 'true') }}
     strategy:
       fail-fast: false
       matrix:
         # All three development hosts run the same quick entry point, so a "supported platform"
         # claim is backed by a job instead of by a convention.
-        os: [ubuntu-24.04, macos-15-intel, windows-latest]
+        os: [ubuntu-24.04, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
@@ -59,6 +118,8 @@ jobs:
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: validation/package-lock.json
 
       # Pin the interpreter as well: the harness resolves python3 or python, and the localization
       # and release scripts must not depend on whatever the runner image happens to ship.
@@ -71,20 +132,21 @@ jobs:
         shell: bash
         run: python -m pip install --disable-pip-version-check --no-input -r validation/requirements.txt
 
-      # rustfmt and clippy are part of the project's checks; both Android targets are needed so the
-      # release ABI and the emulator ABI can be cross-compiled on any host.
+      # rustfmt and clippy are part of the project's checks; Android cross-compile targets are only
+      # installed on Linux and Windows where APK packaging runs.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
           components: rustfmt, clippy
-          targets: aarch64-linux-android, x86_64-linux-android
 
-      # The action's targets input is not enough on every host image; make the cross targets
-      # explicit before Gradle runs cargoBuild in the debug/release steps.
       - name: Ensure Android Rust targets
+        if: runner.os != 'macOS'
         shell: bash
-        run: rustup target add aarch64-linux-android x86_64-linux-android
+        run: |
+          targets=(aarch64-linux-android)
+          if [[ "$RUNNER_OS" == Linux ]]; then targets+=(x86_64-linux-android); fi
+          rustup target add "${targets[@]}"
 
       # The action's default package list still asks for "tools", which no longer exists in the
       # SDK repository and makes the step fail; the packages this project needs are installed in
@@ -94,24 +156,43 @@ jobs:
         with:
           packages: platform-tools
 
-      # The NDK is what rust/build.sh links against for the Android targets; the package ids are
-      # the ones the verified local build uses. shell: bash keeps one command for all three hosts,
-      # which means finding sdkmanager ourselves: Git Bash resolves neither the cmdline-tools
-      # layout nor the .bat suffix that Windows uses.
+      - name: Cache Android SDK packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/platforms/android-37.1
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/build-tools/37.0.0
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/ndk/27.2.12479018
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/licenses
+          key: android-sdk-${{ runner.os }}-${{ env.ANDROID_PLATFORM }}-${{ env.BUILD_TOOLS }}-${{ runner.os == 'macOS' && 'no-ndk' || env.NDK_VERSION }}
+
+      # The NDK is what rust/build.sh links against for Android targets; macOS CI only runs
+      # --quick (host JNI + Robolectric) and skips the ~1.5 GB NDK download.
       - name: Install Android SDK packages
         shell: bash
         run: |
-          SDKMANAGER="$(command -v sdkmanager.bat || command -v sdkmanager || true)"
-          if [ -z "$SDKMANAGER" ]; then
-            SDKMANAGER="$(ls "$ANDROID_SDK_ROOT"/cmdline-tools/*/bin/sdkmanager.bat 2>/dev/null | tail -n 1)"
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          missing=()
+          [[ -d "$SDK_ROOT/platforms/android-37.1" ]] || missing+=("$ANDROID_PLATFORM")
+          [[ -d "$SDK_ROOT/build-tools/37.0.0" ]] || missing+=("$BUILD_TOOLS")
+          if [[ "$RUNNER_OS" != "macOS" ]]; then
+            [[ -d "$SDK_ROOT/ndk/$NDK_VERSION" ]] || missing+=("ndk;$NDK_VERSION")
+            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           fi
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $ANDROID_SDK_ROOT" >&2
-            exit 1
+          if [[ "${#missing[@]}" -gt 0 || ! -d "$SDK_ROOT/licenses" ]]; then
+            SDKMANAGER="$(command -v sdkmanager.bat || command -v sdkmanager || true)"
+            if [ -z "$SDKMANAGER" ]; then
+              SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager.bat 2>/dev/null | tail -n 1)"
+            fi
+            if [ -z "$SDKMANAGER" ]; then
+              echo "sdkmanager not found under $SDK_ROOT" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            if [[ "${#missing[@]}" -gt 0 ]]; then
+              "$SDKMANAGER" --install "${missing[@]}"
+            fi
           fi
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" --install "platform-tools" "$ANDROID_PLATFORM" "$BUILD_TOOLS" "ndk;$NDK_VERSION"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
 
       # Hosted runners share Maven Central quotas. Keep Gradle locks and checksum
       # verification in place when using the Google-hosted Central mirror.
@@ -145,6 +226,8 @@ jobs:
             ~/.gradle/caches
             ~/.gradle/wrapper
           key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/libs.versions.toml', '**/gradle-wrapper.properties', '**/gradle.lockfile', '**/settings-gradle.lockfile', '**/verification-metadata.xml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
 
       - name: Cache Cargo
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
@@ -154,96 +237,59 @@ jobs:
             ~/.cargo/git
             rust/target
           key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
 
       # Localization, Node, Rust and Robolectric checks, including the host JNI libraries.
+      # Ephemeral CI runners keep a Gradle daemon warm across subsequent build steps.
       - name: Quick checks
+        env:
+          GRADLE_ARGS: --daemon
         shell: bash
         run: ./build-and-test.sh --quick
 
       # Windows verifies the ARM64 Debug packaging path; Linux covers the Release/ARM64 path
-      # below. macOS runs the full quick checks on the Intel host image.
+      # below. macOS runs the full quick checks on Apple Silicon.
       - name: Debug build (arm64-v8a)
         if: runner.os == 'Windows'
         shell: bash
-        run: ./gradlew :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+        run: ./gradlew --daemon :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
       # The emulator ABI: an x86_64 host runs the API 37 emulator natively, and the harness needs a
       # debug package for that ABI. Linux covers this shared ABI path once.
       - name: Emulator test package (x86_64)
         if: runner.os == 'Linux'
         shell: bash
-        run: ./gradlew -Pmybrowser.abi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+        run: ./gradlew --daemon -Pmybrowser.abi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
-      # lintDebug needs no signing config: the release signing config is only created when
-      # keystore.properties exists, and this variant never touches it.
-      - name: Android lint
+      # R8, resource shrinking, release lint and native packaging only exist in the release variant.
+      # Without keystore.properties Gradle produces app-release-unsigned.apk, which verifies
+      # everything except the signature.
+      - name: Unsigned release build and lint
         if: runner.os == 'Linux'
         shell: bash
-        run: ./gradlew :app:lintDebug --console=plain
+        run: ./gradlew --daemon :app:assembleRelease :app:lintRelease --console=plain
 
-      # R8, resource shrinking and native packaging only exist in the release variant. Without
-      # keystore.properties Gradle produces app-release-unsigned.apk, which is exactly what CI
-      # can verify: everything except the signature.
-      - name: Unsigned release build
-        if: runner.os == 'Linux'
-        shell: bash
-        run: ./gradlew :app:assembleRelease :app:lintRelease --console=plain
-
-      - name: Build the embedded migration receiver
-        if: runner.os == 'Linux'
-        shell: bash
-        run: ./gradlew -Ppure.migrationReceiver=true :app:assembleRelease :app:lintRelease --console=plain
-
-      - name: Build the migration bridge with the unsigned receiver
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          # The receiver's directory becomes an assets source. Stage only the embedded APK.
-          staging="$(mktemp -d)"
-          trap 'rm -rf "$staging"' EXIT
-          cp app/build/migrationReceiver/outputs/apk/release/app-release-unsigned.apk "$staging/new-browser.apk"
-          ./gradlew -Ppure.migrationApk="$staging/new-browser.apk" :app:assembleRelease :app:lintRelease --console=plain
-
-      - name: Verify the release artifacts
+      - name: Verify the release artifact
         if: runner.os == 'Linux'
         run: |
           python3 - <<'PY'
-          import pathlib, tempfile, zipfile, sys, subprocess
+          import pathlib, re, subprocess, sys
           sys.path.insert(0, 'release')
           from source import require_source
-          from bridge import verify_entry
           from gate import source_version
-          from prepare import verify_apk_libraries
-          # Gradle only names the file "unsigned" when no signing config was applied, which is
-          # what CI expects; signatures themselves live in the APK Signing Block (v2), so their
-          # absence is not observable from the zip entries.
+          from prepare import android_tool, run, verify_apk_libraries, verify_public_entry
           apk = pathlib.Path('app/build/outputs/apk/release/app-release-unsigned.apk')
-          receiver = pathlib.Path('app/build/migrationReceiver/outputs/apk/release/app-release-unsigned.apk')
-          bridge = pathlib.Path('app/build/migrationBridge/outputs/apk/release/app-release-unsigned.apk')
-          assert all(p.is_file() for p in (apk, receiver, bridge)), 'an unsigned release APK is missing'
+          assert apk.is_file(), 'unsigned release APK is missing'
           code, name = source_version(pathlib.Path('app/build.gradle.kts'))
           commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
-          with tempfile.TemporaryDirectory() as directory:
-              with zipfile.ZipFile(bridge) as archive:
-                  embedded_bytes = archive.read('assets/new-browser.apk')
-              assert embedded_bytes == receiver.read_bytes(), 'embedded receiver differs'
-              embedded = pathlib.Path(directory) / 'new-browser.apk'
-              embedded.write_bytes(embedded_bytes)
-              native = None
-              for variant, identity, migration in (
-                  (apk, ('com.purebrowser', str(code), name), False),
-                  (embedded, ('com.purebrowser', '115', '0.99.0'), True),
-                  (bridge, ('com.mybrowser', '115', '0.27.0'), True),
-              ):
-                  verify_entry(variant, identity, migration)
-                  require_source(variant, commit=commit, embedded=variant == bridge)
-                  libs = verify_apk_libraries(variant)
-                  with zipfile.ZipFile(variant) as archive:
-                      payload = archive.read('lib/arm64-v8a/libbrowser_native.so')
-                  if native is not None:
-                      assert payload == native, f'JNI payload differs in {variant}'
-                  native = payload
-              print(f'OK: {apk.stat().st_size} bytes, all 3 variants verified (source, DEX, entry, 16 KiB ELF), libraries: {libs}')
+          badging = run(android_tool('aapt2'), 'dump', 'badging', str(apk))
+          match = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
+          assert match and match.groups() == ('com.purebrowser', str(code), name), f'Unexpected APK identity: {match}'
+          verify_public_entry(apk)
+          require_source(apk, commit=commit)
+          libs = verify_apk_libraries(apk)
+          print(f'OK: {apk.stat().st_size} bytes, release APK verified (source, DEX, entry, 16 KiB ELF), libraries: {libs}')
           PY
 
       # clippy is the static analysis that does not overlap with Android lint, and Rust code is
@@ -252,6 +298,12 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+
+      # Release Gradle cache locks before post-job actions/cache archiving (critical on Windows).
+      - name: Stop Gradle daemon
+        if: always()
+        shell: bash
+        run: ./gradlew --stop || true
 
       # Reports are worth keeping even when an earlier step failed.
       - name: Upload reports
@@ -263,7 +315,5 @@ jobs:
           retention-days: 14
           path: |
             app/build/reports/**
-            app/build/migrationReceiver/reports/**
-            app/build/migrationBridge/reports/**
             app/build/test-results/**
             app/build/outputs/apk/**/*.apk

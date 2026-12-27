@@ -71,13 +71,11 @@ fun DownloadsSheet(
     onUpdateLink: suspend (Long, String) -> Int? = { _, _ -> R.string.download_update_link_invalid },
     onOpenFile: (Long) -> Unit = {},
     onDeleteDownload: (List<Long>, deleteFile: Boolean) -> Unit = { _, _ -> },
-    onClearCompleted: (deleteFiles: Boolean) -> Unit = {},
     focusedId: Long? = null,
     onFocusConsumed: () -> Unit = {},
 ) {
     val textResources = localizedResources()
     var pendingDeleteId by rememberSaveable { mutableStateOf<Long?>(null) }
-    var confirmClearCompleted by rememberSaveable { mutableStateOf(false) }
     var selecting by rememberSaveable { mutableStateOf(false) }
     var selected by rememberSaveable { mutableStateOf<Set<Long>>(emptySet()) }
     var confirmDeleteSelected by rememberSaveable { mutableStateOf(false) }
@@ -108,19 +106,16 @@ fun DownloadsSheet(
         val dismiss = com.purebrowser.ui.shell.browserSheetDismiss()
         BackHandler(enabled = selecting, onBack = leaveSelection)
         val title = textResources.getString(R.string.ui_download_manager)
-        val hasTerminal = remember(downloads) { downloads.any {
-            it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED
-        } }
         val count = textResources.getString(R.string.ui_items, downloads.size)
         val measurer = rememberTextMeasurer()
         val type = MaterialTheme.typography
         val density = LocalDensity.current
         fun width(text: String, style: androidx.compose.ui.text.TextStyle): Dp =
             with(density) { measurer.measure(text, style, softWrap = false).size.width.toDp() }
-        val labels = when {
-            selecting -> listOf(stringResource(R.string.download_pause), stringResource(R.string.ui_retry), stringResource(R.string.cd_delete))
-            hasTerminal -> listOf(stringResource(R.string.cd_clear))
-            else -> emptyList()
+        val labels = if (selecting) {
+            listOf(stringResource(R.string.download_pause), stringResource(R.string.ui_retry), stringResource(R.string.cd_delete))
+        } else {
+            emptyList()
         }
         val padding = ButtonDefaults.TextButtonContentPadding
         val buttonPadding = padding.calculateLeftPadding(LayoutDirection.Ltr) + padding.calculateRightPadding(LayoutDirection.Ltr)
@@ -143,17 +138,12 @@ fun DownloadsSheet(
                     Text(stringResource(R.string.cd_delete))
                 }
             } else if (downloads.isNotEmpty()) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = count,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-
-                    if (hasTerminal) {
-                        BrowserTextButton(onClick = { confirmClearCompleted = true }, destructive = true) { Text(stringResource(R.string.cd_clear)) }
-                    }
-                }
+                Text(
+                    text = count,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(end = 8.dp),
+                )
             }
         }
         val controls: @Composable () -> Unit = {
@@ -298,19 +288,6 @@ fun DownloadsSheet(
                 onDeleteDownload(listOf(download.id), deleteFile)
             },
             onDismiss = { pendingDeleteId = null },
-        )
-    }
-
-    if (confirmClearCompleted) {
-        DeleteDownloadDialog(
-            stateKey = "completed",
-            title = textResources.getString(R.string.ui_clear_finished_records),
-            message = textResources.getString(R.string.ui_completed_and_failed_download_records_will_be_cleared),
-            onConfirm = { deleteFiles ->
-                confirmClearCompleted = false
-                onClearCompleted(deleteFiles)
-            },
-            onDismiss = { confirmClearCompleted = false },
         )
     }
 

@@ -60,6 +60,11 @@ fun TranslationSheet(
     onCancel: () -> Unit,
     onDismiss: () -> Unit,
     onTranslated: () -> Unit,
+    canResume: Boolean = false,
+    onResumeTranslation: () -> Boolean = { false },
+    keyStorageError: Boolean = false,
+    settingsReady: Boolean = true,
+    onClearUnreadableKeys: () -> Unit = {},
 ) {
     val fullscreen = mode == TranslationSheetMode.SETTINGS
     val showAdvanced = fullscreen
@@ -68,16 +73,23 @@ fun TranslationSheet(
         if (mode == TranslationSheetMode.PAGE) com.purebrowser.ui.shell.FirstUseHint(
             key = "translation_seen", text = stringResource(R.string.first_use_translation),
         )
-        TranslationFields(
-            mode = mode,
-            settings = settings,
-            providerOptions = providerOptions,
-            busy = busy,
-            progress = progress,
-            error = error,
-            editable = fullscreen || !pageActive,
-            onSettingsChange = onSettingsChange,
-        )
+        if (settingsReady) {
+            TranslationFields(
+                mode = mode,
+                settings = settings,
+                providerOptions = providerOptions,
+                busy = busy,
+                progress = progress,
+                error = error,
+                keyStorageError = fullscreen && keyStorageError,
+                editable = fullscreen || !pageActive,
+                onSettingsChange = onSettingsChange,
+                onClearUnreadableKeys = onClearUnreadableKeys,
+            )
+        } else {
+            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            Text(stringResource(R.string.translate_loading_settings), style = MaterialTheme.typography.bodySmall)
+        }
     }
 
     // A page tool is a bottom sheet over the page. The same UI opened from Settings is a
@@ -114,7 +126,18 @@ fun TranslationSheet(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     content = content,
                 )
-                TranslationActions(settings, busy, pageTranslated, onTranslatePage, onTranslated, onRestorePage, onCancel)
+                TranslationActions(
+                    settings = settings,
+                    settingsReady = settingsReady,
+                    busy = busy,
+                    pageTranslated = pageTranslated,
+                    canResume = canResume,
+                    onTranslatePage = onTranslatePage,
+                    onResumeTranslation = onResumeTranslation,
+                    onTranslated = onTranslated,
+                    onRestorePage = onRestorePage,
+                    onCancel = onCancel,
+                )
             }
         }
     }
@@ -128,8 +151,10 @@ private fun ColumnScope.TranslationFields(
     busy: Boolean,
     progress: Int,
     error: String?,
+    keyStorageError: Boolean,
     editable: Boolean,
     onSettingsChange: (TranslationSettings) -> Unit,
+    onClearUnreadableKeys: () -> Unit,
 ) {
     var providerMenu by remember { mutableStateOf(false) }
     var targetMenu by remember { mutableStateOf(false) }
@@ -267,6 +292,16 @@ private fun ColumnScope.TranslationFields(
         LinearProgressIndicator(progress = { progress.coerceIn(0, 100) / 100f }, modifier = Modifier.fillMaxWidth())
         Text(stringResource(R.string.translate_busy, progress.coerceIn(0, 100)))
     }
+    if (keyStorageError) {
+        Text(
+            stringResource(R.string.translate_key_storage_error),
+            color = MaterialTheme.colorScheme.error,
+            style = MaterialTheme.typography.bodySmall,
+        )
+        BrowserSecondaryButton(onClick = onClearUnreadableKeys) {
+            Text(stringResource(R.string.translate_clear_unreadable_keys))
+        }
+    }
     error?.let {
         Text(
             stringResource(R.string.translate_error, it),
@@ -279,24 +314,41 @@ private fun ColumnScope.TranslationFields(
 
 @Composable
 private fun TranslationActions(
-    settings: TranslationSettings, busy: Boolean, pageTranslated: Boolean,
-    onTranslatePage: () -> Boolean, onTranslated: () -> Unit,
-    onRestorePage: () -> Unit, onCancel: () -> Unit,
+    settings: TranslationSettings,
+    settingsReady: Boolean,
+    busy: Boolean,
+    pageTranslated: Boolean,
+    canResume: Boolean,
+    onTranslatePage: () -> Boolean,
+    onResumeTranslation: () -> Boolean,
+    onTranslated: () -> Unit,
+    onRestorePage: () -> Unit,
+    onCancel: () -> Unit,
 ) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (!busy) {
             if (!pageTranslated) BrowserPrimaryButton(
                 onClick = { if (onTranslatePage()) onTranslated() },
-                enabled = settings.configured,
+                enabled = settingsReady && settings.configured,
                 shape = CircleShape,
                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
             ) { Text(stringResource(R.string.translate_page)) }
-            else BrowserActionPill(
-                text = stringResource(R.string.translate_restore),
-                onClick = onRestorePage,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            else {
+                if (canResume) {
+                    BrowserPrimaryButton(
+                        onClick = { if (onResumeTranslation()) onTranslated() },
+                        enabled = settingsReady,
+                        shape = CircleShape,
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    ) { Text(stringResource(R.string.translate_resume)) }
+                }
+                BrowserActionPill(
+                    text = stringResource(R.string.translate_restore),
+                    onClick = onRestorePage,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
         if (busy) {
             BrowserSecondaryButton(onClick = onCancel, modifier = Modifier.align(Alignment.Start)) {

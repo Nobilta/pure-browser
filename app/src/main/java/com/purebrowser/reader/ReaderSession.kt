@@ -1,7 +1,8 @@
 package com.purebrowser.reader
 
 import android.annotation.SuppressLint
-import android.net.Uri
+import androidx.core.net.toUri
+import androidx.core.text.htmlEncode
 import android.view.ViewGroup
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebResourceRequest
@@ -53,7 +54,7 @@ internal class ReaderSession(
                 if (!request.isForMainFrame || !request.hasGesture()) return true
                 val target = request.url
                 if (target.fragment != null && target.buildUpon().fragment(null).build() ==
-                    Uri.parse(this@ReaderSession.url).buildUpon().fragment(null).build()) return false
+                    this@ReaderSession.url.toUri().buildUpon().fragment(null).build()) return false
                 if (UrlUtils.isHttpUrl(target.toString())) openLink(target.toString())
                 return true
             }
@@ -102,7 +103,7 @@ internal class ReaderSession(
 }
 
 internal fun readerHtml(document: ReaderDocument): String {
-    fun escape(value: String) = android.text.TextUtils.htmlEncode(value)
+    fun escape(value: String) = value.htmlEncode()
     val meta = listOf(document.byline, document.siteName).filter { it.isNotBlank() }.joinToString(" · ")
     return """<!doctype html><html lang="${escape(document.language)}"><head>
         <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">

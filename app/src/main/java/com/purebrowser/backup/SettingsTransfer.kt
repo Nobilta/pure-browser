@@ -52,6 +52,8 @@ data class ImportPreview(
     val bookmarksMerge: Pair<Int, Int>?,
     /** (in file, already here) history counts; existing URLs keep the newer visit. */
     val historyMerge: Pair<Int, Int>?,
+    /** Android 10–12 has no per-app LocaleManager; the language group will be skipped. */
+    val languageUnsupported: Boolean = false,
 )
 
 /**
@@ -100,6 +102,8 @@ internal data class ApplyResult(
     val importedTabs: com.purebrowser.tabs.TabManager.StoredTabs? = null,
     /** Refused by the single-import lock before validation or any write. */
     val importBusy: Boolean = false,
+    /** Language group was carried by the backup but skipped on Android 10–12 (API < 33). */
+    val skippedLanguage: Boolean = false,
 )
 
 /**
@@ -160,14 +164,14 @@ class SettingsTransfer(
     ): MigrationExport {
         val app = appContext as com.purebrowser.App
         if (!partial) {
-            val base = collect(appVersion)
+            val filterSnapshot = readBackupGroup("filtering") { filterSubscriptions.exportBackupSnapshot(includePayloads = true) }
+            val base = collect(appVersion, preloadedFilter = filterSnapshot)
             val passwords = readBackupGroup("passwords") { app.passwords.snapshot() }
             if (base.skippedGroups.isNotEmpty()) {
                 throw SettingsBackupException("Saved settings could not be read", base.skippedGroups)
             }
-            val payloads = readBackupGroup("filtering") { filterSubscriptions.exportPayloads() }
             val migration = BrowserMigrationCodec.collect(
-                appContext, app.userScripts, app.downloadHandler, tabs, payloads, tabsUnavailable = tabsUnavailable,
+                appContext, app.userScripts, app.downloadHandler, tabs, filterSnapshot.payloads, tabsUnavailable = tabsUnavailable,
             )
             val backup = base.backup.copy(schemaVersion = SettingsBackup.PASSWORD_VERSION, migration = migration, passwords = passwords)
             return SettingsBackupCodec.prepareExport(backup)
@@ -178,24 +182,28 @@ class SettingsTransfer(
         if (selected.isEmpty()) {
             throw SettingsBackupException("No backup groups selected")
         }
-        val base = collect(appVersion, selected)
         val failed = linkedSetOf<String>()
-        failed += base.skippedGroups
-        var settings = base.backup.settings
-        val payloads = if ("filtering" !in selected || "filtering" in failed) {
-            FilterSnapshots(emptyMap())
+        val filterSnapshot = if ("filtering" !in selected) {
+            null
         } else {
             try {
-                filterSubscriptions.exportPayloads()
+                filterSubscriptions.exportBackupSnapshot(includePayloads = true)
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
                 Log.w(TAG, "Unreadable export group: filtering", error)
                 failed += "filtering"
-                settings = settings.copy(filtering = null)
-                FilterSnapshots(emptyMap())
+                null
             }
         }
+        val base = collect(
+            appVersion,
+            selectedGroups = if ("filtering" in failed) selected - "filtering" else selected,
+            preloadedFilter = filterSnapshot,
+        )
+        failed += base.skippedGroups
+        var settings = base.backup.settings
+        val payloads = filterSnapshot?.payloads ?: FilterSnapshots(emptyMap())
         val passwords = if ("passwords" !in selected) {
             null
         } else {
@@ -268,10 +276,24 @@ class SettingsTransfer(
         throw SettingsBackupException("Partial backup could not exclude unreadable groups")
     }
 
-    suspend fun collect(appVersion: String, selectedGroups: Set<String>? = null): ExportResult {
+    suspend fun collect(
+        appVersion: String,
+        selectedGroups: Set<String>? = null,
+        preloadedFilter: FilterSubscriptions.BackupSnapshot? = null,
+    ): ExportResult {
         val wanted = selectedGroups ?: SettingsBackup.ALL_GROUPS.toSet()
-        if ("filtering" in wanted) filterSubscriptions.initialize()
         val skipped = mutableListOf<String>()
+        val filterSnapshot = if ("filtering" in wanted) {
+            preloadedFilter ?: try {
+                filterSubscriptions.exportBackupSnapshot(includePayloads = false)
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.w(TAG, "Unreadable export group: filtering", error)
+                skipped += "filtering"
+                null
+            }
+        } else null
         fun <T> group(id: String, read: () -> T): T? {
             if (id !in wanted) return null
             return try {
@@ -295,18 +317,13 @@ class SettingsTransfer(
         val preferences = group("browser") {
             val repository = BrowserPreferencesRepository(appContext)
             if (repository.clearScopeDamaged) throw java.io.IOException("Clear scope store unreadable")
-            // Only the bridge build reads the old app's own preference file, where a saved speed
-            // may outlive the retired "remember playback speed" switch; the exported value is
-            // mapped, the source device keeps what it saved.
-            if (BuildConfig.MIGRATION_BRIDGE) repository.loadForMigration() else repository.load()
+            repository.load()
         }
         val home = group("home") { HomeRepository(appContext).loadSettings() }
         val web = group("webSearch") { search(SearchEngineKind.WEB) }
         val image = group("imageSearch") { search(SearchEngineKind.IMAGE) }
         val downloads = group("downloads") { DownloadSettingsRepository(appContext).load() }
         val sitesCorrupt = "sites" in wanted && sites.needsRepair.value
-        val filteringCorrupt = "filtering" in wanted && (filterSubscriptions.loadFailed || filterSubscriptions.userRulesLoadFailed)
-        if (filteringCorrupt && "filtering" !in skipped) skipped += "filtering"
         if (sitesCorrupt && "sites" !in skipped) skipped += "sites"
 
         val backup = SettingsBackup(
@@ -368,11 +385,11 @@ class SettingsTransfer(
                     maxConcurrentDownloads = value.maxConcurrentDownloads,
                     speedLimitKib = value.speedLimitKib,
                 ) },
-                filtering = if (filteringCorrupt) null else group("filtering") {
-                    val subscriptions = filterSubscriptions.subscriptions.value
+                filtering = filterSnapshot?.let { snapshot ->
+                    val subscriptions = snapshot.subscriptions
                     BackupFiltering(
                         enabled = filter.enabled.value,
-                        autoUpdate = filterSubscriptions.autoUpdate.value,
+                        autoUpdate = snapshot.autoUpdate,
                         builtIns = subscriptions
                             .filter { it.builtIn }.map { BackupBuiltInSubscription(it.id, it.enabled) },
                         customSubscriptions = subscriptions
@@ -380,7 +397,7 @@ class SettingsTransfer(
                         // Always written, even when empty: an export is a full picture of the settings,
                         // and a rule the user wrote by hand is the one thing here they cannot rebuild
                         // from a subscription list.
-                        userRules = filterSubscriptions.userRules.value,
+                        userRules = snapshot.userRules,
                     )
                 },
                 sites = if (sitesCorrupt) null else group("sites") { sites.entries.value.map { (origin, settings) ->
@@ -462,6 +479,8 @@ class SettingsTransfer(
             siteStoreUnreadable = sites.needsRepair.value,
             bookmarksMerge = settings.bookmarks?.let { it.entries.size to bookmarks.countBookmarks() },
             historyMerge = settings.history?.let { it.size to history.countHistory() },
+            languageUnsupported = android.os.Build.VERSION.SDK_INT < 33 &&
+                backup.migration != null && "language" !in backup.missingGroups,
         )
     }
 
@@ -732,6 +751,7 @@ class SettingsTransfer(
                 applied += "passwords"
             } catch (error: Exception) { noteFailure("passwords", error) }
         }
+        var skippedLanguage = false
         backup.migration?.let { data ->
             val app = appContext as com.purebrowser.App
             val missing = backup.missingGroups.toSet()
@@ -746,12 +766,19 @@ class SettingsTransfer(
             restore("preferences") { BrowserMigrationCodec.restorePreferences(appContext, data) }
             restore("tabs") { importedTabs = BrowserMigrationCodec.restoreTabs(appContext, data) }
             restore("downloadRecords") { app.downloadHandler.importRecords(data.downloads) }
-            restore("language") { BrowserMigrationCodec.restoreLanguage(appContext, data) }
+            if ("language" !in missing) {
+                try {
+                    if (BrowserMigrationCodec.restoreLanguage(appContext, data)) applied += "language"
+                    else skippedLanguage = true
+                } catch (error: Exception) { noteFailure("language", error) }
+            }
         }
+        val skipped = if (skippedLanguage) setOf("language") else emptySet()
         return ApplyResult(applied, failed, pendingFilterUpdates, importedBookmarks, importedHistory,
-            unmigrated = importGroups(backup, passwords != null || backup.passwords != null) - applied.toSet(),
+            unmigrated = importGroups(backup, passwords != null || backup.passwords != null) - applied.toSet() - skipped,
             displayApplied = displayGroups(applied, backup), displayFailed = displayGroups(failed, backup),
-            importedTabs = if ("tabs" in applied) importedTabs else null)
+            importedTabs = if ("tabs" in applied) importedTabs else null,
+            skippedLanguage = skippedLanguage)
     }
 }
 

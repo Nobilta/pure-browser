@@ -1,7 +1,6 @@
 package com.purebrowser.search
 
 import android.app.Application
-import android.content.Context
 import com.sun.net.httpserver.HttpServer
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.async
@@ -127,21 +126,54 @@ class SearchSuggestionProviderTest {
         val bing = SearchSuggestionProvider.BUILTIN_ENDPOINTS["bing"]
         assertNotNull(bing)
         assertEquals(SuggestFormat.OPEN_SEARCH_JSON, bing!!.format)
-        assertTrue(bing.urlTemplate.startsWith("https://api.bing.com/osjson.aspx"))
+        assertTrue(bing.urlTemplate.startsWith("https://www.bing.com/osjson.aspx"))
         assertEquals(bing, provider.endpointFor(SearchEngine.BING))
     }
 
     @Test fun bingShapedResponsesParseToPlainTerms() = runBlocking {
-        // api.bing.com/osjson.aspx answers with Google's shape and needs no cvid/key.
-        serve("/bing", body = """["安卓浏览器",["安卓浏览器","安卓浏览器 推荐","安卓浏览器 下载"]]""")
+        // www.bing.com/osjson.aspx routes through regional edges (e.g. cn.bing.com) and
+        // returns HTTP 204 for several OEM Dalvik UAs unless a standard browser UA is sent.
+        val seenUserAgents = mutableListOf<String?>()
+        server.createContext("/bing-root") { exchange ->
+            seenUserAgents += exchange.requestHeaders.getFirst("User-Agent")
+            exchange.responseHeaders.add("Location", "https://cn.bing.com/osjson.aspx?query=%E5%AE%89%E5%8D%93")
+            exchange.sendResponseHeaders(302, -1)
+            exchange.responseBody.close()
+        }
+        server.createContext("/bing-regional") { exchange ->
+            val ua = exchange.requestHeaders.getFirst("User-Agent")
+            seenUserAgents += ua
+            if (ua != SearchSuggestionProvider.SUGGEST_USER_AGENT) {
+                exchange.sendResponseHeaders(204, -1)
+                exchange.responseBody.close()
+                return@createContext
+            }
+            val bytes = """["安卓浏览器",["安卓浏览器","安卓浏览器 推荐","安卓浏览器 下载"]]""".toByteArray(Charsets.UTF_8)
+            exchange.responseHeaders.add("Content-Type", "application/json; charset=utf-8")
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
         val client = SearchSuggestionProvider(openConnection = { endpoint ->
-            assertEquals("api.bing.com", endpoint.host)
-            assertTrue(endpoint.query.contains("query=%E5%AE%89%E5%8D%93"))
-            URL("http://127.0.0.1:${server.address.port}/bing").openConnection() as HttpURLConnection
+            val path = when (endpoint.host) {
+                "www.bing.com" -> {
+                    assertTrue(endpoint.query.contains("query=%E5%AE%89%E5%8D%93"))
+                    "/bing-root"
+                }
+                "cn.bing.com" -> {
+                    assertTrue(endpoint.query.contains("query=%E5%AE%89%E5%8D%93"))
+                    "/bing-regional"
+                }
+                else -> fail("Unexpected host: ${endpoint.host}")
+            }
+            URL("http://127.0.0.1:${server.address.port}$path").openConnection() as HttpURLConnection
         })
         assertEquals(
             listOf("安卓浏览器", "安卓浏览器 推荐", "安卓浏览器 下载"),
             client.fetch(SearchEngine.BING, "安卓", false),
+        )
+        assertEquals(
+            listOf(SearchSuggestionProvider.SUGGEST_USER_AGENT, SearchSuggestionProvider.SUGGEST_USER_AGENT),
+            seenUserAgents,
         )
     }
 

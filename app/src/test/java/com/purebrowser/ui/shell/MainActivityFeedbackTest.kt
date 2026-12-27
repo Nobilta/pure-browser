@@ -40,8 +40,8 @@ class MainActivityFeedbackTest {
     private fun MainActivity.notify(message: String, action: String? = null, important: Boolean = false) {
         javaClass.getDeclaredMethod(
             "snackbar", String::class.java, String::class.java,
-            Boolean::class.javaPrimitiveType, kotlin.jvm.functions.Function0::class.java,
-        ).apply { isAccessible = true }.invoke(this, message, action, important, null)
+            Boolean::class.javaPrimitiveType, String::class.java, kotlin.jvm.functions.Function0::class.java,
+        ).apply { isAccessible = true }.invoke(this, message, action, important, null, null)
         shadowOf(Looper.getMainLooper()).idle()
     }
 

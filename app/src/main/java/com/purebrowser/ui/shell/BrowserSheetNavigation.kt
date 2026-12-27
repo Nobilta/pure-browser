@@ -186,24 +186,28 @@ internal fun BrowserSheetHost(
         val defaultChrome = SheetChrome(SheetMaxWidth, MaterialTheme.colorScheme.surfaceContainer, true, true)
         val lastChrome = remember { mutableStateOf(defaultChrome) }
         SideEffect { if (published != null && published != lastChrome.value) lastChrome.value = published }
-        BrowserSheetWindow(
-            sheetState = sheetState,
-            chrome = published ?: lastChrome.value,
-            // The component asks after its own hide, which a busy page vetoes; a vetoed hide must
-            // not close anything. When it did hide, a stack that is still open cannot be answered
-            // by a single page's Back, so dismissing the sheet closes the whole hierarchy; at its
-            // root the page answers for itself.
-            onDismissRequest = {
-                val key = navigation.current?.route?.key
-                when {
-                    !chrome.dismissEnabled(key) -> Unit
-                    navigation.routes.size > 1 -> onDismissStack()
-                    else -> chrome.dismiss(key)?.invoke()
-                }
-            },
-            hidden = hidden,
-        ) {
-            SheetRoutes(navigation, mounted, chrome, savedState, snackbarHostState, content)
+        val effectiveSnackbarHost = snackbarHostState ?: LocalSnackbarHostState.current
+        CompositionLocalProvider(LocalSnackbarHostState provides effectiveSnackbarHost) {
+            BrowserSheetWindow(
+                sheetState = sheetState,
+                chrome = published ?: lastChrome.value,
+                // The component asks after its own hide, which a busy page vetoes; a vetoed hide must
+                // not close anything. When it did hide, a stack that is still open cannot be answered
+                // by a single page's Back, so dismissing the sheet closes the whole hierarchy; at its
+                // root the page answers for itself.
+                onDismissRequest = {
+                    val key = navigation.current?.route?.key
+                    when {
+                        !chrome.dismissEnabled(key) -> Unit
+                        navigation.routes.size > 1 -> onDismissStack()
+                        else -> chrome.dismiss(key)?.invoke()
+                    }
+                },
+                hidden = hidden,
+                exiting = navigation.current == null,
+            ) {
+                SheetRoutes(navigation, mounted, chrome, savedState, content)
+            }
         }
     }
 }
@@ -221,7 +225,6 @@ private fun SheetRoutes(
     mounted: BrowserSheetNavigation.Presentation,
     chrome: SheetChromeState,
     savedState: SaveableStateHolder,
-    snackbarHostState: SnackbarHostState?,
     content: @Composable (BrowserSheetNavigation.Presentation) -> Unit,
 ) {
     // An inner Back is handled before the sheet's own dismissal, and only while the page allows
@@ -243,7 +246,6 @@ private fun SheetRoutes(
             }
             CompositionLocalProvider(
                 LocalSheetExiting provides (navigation.current == null),
-                LocalSnackbarHostState provides snackbarHostState,
                 LocalSheetHost provides host,
             ) {
                 // Stable keys restore parent state without hidden dialogs or stale Back callbacks.

@@ -40,6 +40,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -303,7 +304,7 @@ private fun AddItem(onClick: () -> Unit, modifier: Modifier = Modifier) {
 internal fun HomeShortcutIcon(title: String, url: String, icon: Bitmap?, modifier: Modifier = Modifier) {
     if (icon != null && !icon.isRecycled) {
         Image(
-            bitmap = icon.asImageBitmap(),
+            bitmap = remember(icon) { icon.asImageBitmap() },
             contentDescription = null,
             contentScale = ContentScale.Fit,
             modifier = modifier.padding(7.dp),

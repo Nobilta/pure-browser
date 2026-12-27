@@ -47,7 +47,7 @@ def run(args):
     reverse_added = False
     saved = {}
     output = ROOT / 'results'; output.mkdir(exist_ok=True)
-    result = {'serial': args.serial, 'package': args.package, 'baseline': args.expect_flash,
+    result = {'passed': False, 'serial': args.serial, 'package': args.package, 'baseline': args.expect_flash,
               'cases': [], 'error': None,
               'androidApi': ux.adb('shell', 'getprop', 'ro.build.version.sdk')}
     directory = '/data/user/0/' + args.package
@@ -210,8 +210,8 @@ def run(args):
             steps.append(('adbd', restore_adbd))
         cleanup_errors = ux.run_cleanup(steps)
         result['cleanupErrors'] = cleanup_errors
+        result['passed'] = not primary and result['error'] is None and not cleanup_errors
         if cleanup_errors:
-            result['passed'] = False
             print('CLEANUP FAILED:', json.dumps(cleanup_errors, ensure_ascii=False), flush=True)
         name = 'cosmetic-flash-' + ('baseline-' if args.expect_flash else '') + args.serial + '.json'
         try:

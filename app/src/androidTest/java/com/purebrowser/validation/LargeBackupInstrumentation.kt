@@ -9,8 +9,6 @@ import android.os.Process
 import android.webkit.WebView
 import com.purebrowser.App
 import com.purebrowser.backup.EncryptedBackup
-import com.purebrowser.backup.SettingsBackupCodec
-import com.purebrowser.data.ImportedHistory
 import kotlinx.coroutines.runBlocking
 import org.json.JSONArray
 import org.json.JSONObject

@@ -1,12 +1,12 @@
 package com.purebrowser.ui.shell
 
-import android.net.Uri
+import androidx.core.net.toUri
 import java.net.IDN
 import java.util.Locale
 
 /** Host fallback for a page without a title; excludes credentials and paths. */
 internal fun addressHost(url: String): String {
-    val uri = Uri.parse(url)
+    val uri = url.toUri()
     val scheme = uri.scheme?.lowercase(Locale.ROOT)
     if (scheme != "http" && scheme != "https") return ""
     val rawHost = uri.host.orEmpty()

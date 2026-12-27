@@ -122,6 +122,32 @@ class LocalHtmlDocument private constructor(
 
     fun sameOrigin(candidate: String): Boolean = candidate.toUri().host.equals(host, ignoreCase = true)
 
+    /**
+     * Relative path inside the granted folder tree when [candidate] is a same-origin subpage
+     * distinct from this entry document. Returns null for the entry document itself or when no
+     * folder tree is mounted.
+     */
+    internal fun subpagePath(candidate: String): String? {
+        val current = mount
+        if (current.tree == null || current.dir == null || !sameOrigin(candidate)) return null
+        val normalized = candidate.substringBefore('#').substringBefore('?')
+        val path = normalized.toUri().path?.trimStart('/').orEmpty()
+        val effective = mapProbePath(path, current.dir) ?: path
+        if (effective == documentPath(current.dir)) return null
+        return effective.takeIf(LocalHtmlResources::validPath)
+    }
+
+    internal fun subpageUrl(relativePath: String): String? {
+        if (mount.tree == null || !LocalHtmlResources.validPath(relativePath)) return null
+        return "https://$host/${encodePath(relativePath)}"
+    }
+
+    internal fun canOpenSubpage(context: Context, relativePath: String): Boolean {
+        val tree = mount.tree ?: return false
+        if (!LocalHtmlResources.validPath(relativePath)) return false
+        return LocalHtmlResources.resolve(context, tree, relativePath) != null
+    }
+
     fun loader(context: Context): WebViewAssetLoader = WebViewAssetLoader.Builder()
         .setDomain(host)
         .addPathHandler("/", WebViewAssetLoader.PathHandler { path ->

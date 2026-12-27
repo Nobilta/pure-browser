@@ -57,13 +57,12 @@ class UserScriptStoreTest {
 
     @Test fun escapedManifestCannotExceedTheReloadLimit() = runBlocking {
         // Valid JS comments can contain C0 characters; JSON expands each one to six bytes.
-        val comment = "/*" + "\u0001".repeat(600_000) + "*/"
-        repeat(6) { index ->
-            store.install(source.replace("@name Test", "@name Test $index") + comment, null)
-        }
+        fun comment(length: Int) = "/*" + "\u0001".repeat(length) + "*/"
+        // Reach the same near-limit manifest in one write instead of rewriting it six times.
+        store.install(source + comment(3_600_000), null)
         val previous = store.scripts.value
         try {
-            store.install(source.replace("@name Test", "@name Overflow") + comment, null)
+            store.install(source.replace("@name Test", "@name Overflow") + comment(600_000), null)
             fail("An unreadable manifest must not replace the saved library")
         } catch (_: IllegalArgumentException) {
             assertEquals(previous, store.scripts.value)
@@ -134,7 +133,7 @@ class UserScriptStoreTest {
     }
 
     @Test fun unsupportedScriptsCannotBeEnabled() = runBlocking {
-        val script = store.install(source.replace("GM_getValue", "GM_download"), null)
+        val script = store.install(source.replace("GM_getValue", "GM_webRequest"), null)
         assertFalse(script.enabled)
         store.setEnabled(script.metadata.id, true)
         assertFalse(store.scripts.value.single().enabled)

@@ -1,6 +1,7 @@
 package com.purebrowser.backup
 
 import android.net.Uri
+import androidx.core.net.toUri
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.compose.runtime.getValue
@@ -47,7 +48,7 @@ internal class SettingsExportFeedback(activity: ComponentActivity) {
         val output = state.getString(OUTPUT) ?: return null
         val missing = state.getStringArray(MISSING)?.toList().orEmpty()
         val failed = if (state.containsKey(FAILED)) state.getStringArray(FAILED)?.toList().orEmpty() else missing
-        return ExportNotice(Uri.parse(output), missing, failed)
+        return ExportNotice(output.toUri(), missing, failed)
     }
 
     private companion object {

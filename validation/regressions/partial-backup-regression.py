@@ -163,6 +163,9 @@ def create_export(name, expect_precheck=True, unselect=()):
     ensure_backup_screen()
     tap('settings_export')
     ux.expect(label('backup_select_title'), timeout=15)
+    ts=texts()
+    assert label('backup_library') in ts and label('backup_tabs') in ts, ts
+    assert label('search_engine_web') not in ts and label('settings_group_home') not in ts, ts
     for key in unselect:
         root,raw=ux.nodes()
         rows=[n for n in root.iter('node') if n.get('checkable')=='true' and ux.match(n,label(key)) is not None]
@@ -261,9 +264,9 @@ def main(argv=None):
 
         # 3) An unselected group is missing, not failed; a selected unreadable group is both.
         name2=prefix+'partial.json'
-        p2=create_export(name2,unselect=('password_manager',))
+        p2=create_export(name2,unselect=('package_migration_group_passwords',))
         ts=texts()
-        assert label('search_engine_web') in ts and label('password_manager') not in ts, ts
+        assert label('search_engine_web') in ts and label('package_migration_group_passwords') not in ts, ts
         tap('backup_partial_action')
         ux.expect(label('password_backup_create'), timeout=12)
         secret_fields('migration-test-password', confirm=True)
@@ -275,7 +278,8 @@ def main(argv=None):
         assert not_backed<backed, ts
         failed_text=ts[not_backed+1:backed]
         assert label('search_engine_web') in failed_text, failed_text
-        assert label('password_manager') not in ts, 'An unselected group must not be reported as failed: '+repr(ts)
+        assert label('package_migration_group_browser') not in failed_text, failed_text
+        assert label('package_migration_group_passwords') not in ts, 'An unselected group must not be reported as failed: '+repr(ts)
         assert label('backup_view_file') in ts and label('backup_done') in ts, ts
         shot('t3a-result')
         tap('backup_done')
@@ -299,7 +303,7 @@ def main(argv=None):
         ux.expect(label('migration_replace_action'), timeout=30)
         ts=texts()
         assert label('backup_not_restored') in ts and label('backup_will_restore') in ts, ts
-        assert label('search_engine_web') in ts and label('password_manager') in ts, ts
+        assert label('search_engine_web') in ts and label('package_migration_group_passwords') in ts, ts
         shot('t3a-restore-preview')
         tap('action_cancel')
         expect('migration_replace_action', present=False, timeout=6)

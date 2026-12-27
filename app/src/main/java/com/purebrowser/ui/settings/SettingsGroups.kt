@@ -3,8 +3,8 @@ package com.purebrowser.ui.settings
 import com.purebrowser.R
 
 /**
- * One spelling of the settings-group ids shared by import preview, import results and export
- * warnings. Unknown ids return null so a newer file can still be displayed verbatim.
+ * Labels for individual settings groups and legacy imports. Backup categories have their own titles.
+ * Unknown ids return null so a newer file can still be displayed verbatim.
  */
 internal fun settingsGroupTitle(id: String): Int? = when (id) {
     "passwords" -> R.string.password_manager

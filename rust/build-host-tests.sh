@@ -27,7 +27,7 @@ esac
 # --locked keeps the host-test dependency graph identical to the one recorded in Cargo.lock,
 # which the release path already enforces; without it a host test can resolve differently from
 # the library that actually ships.
-cargo build --locked --manifest-path "$(to_native_path "$rust_root/Cargo.toml")" -p browser_native
+cargo build --locked --profile host-test --manifest-path "$(to_native_path "$rust_root/Cargo.toml")" -p browser_native
 
 mkdir -p "$destination"
-cp "$CARGO_TARGET_DIR/debug/${prefix}browser_native.$extension" "$destination/${prefix}browser_native.$extension"
+cp "$CARGO_TARGET_DIR/host-test/${prefix}browser_native.$extension" "$destination/${prefix}browser_native.$extension"

@@ -1,6 +1,7 @@
 (function pureUserScript(config, run) {
   'use strict';
   var MAX_VALUE_KEY_CHARS = 256;
+  var MAX_REGEX_URL_CHARS = 4096;
   if (!/^https?:$/.test(location.protocol)) return;
   if (config.noframes && window.top !== window) return;
   config.privateReplies = !!config.privateReplies && (!!config.frameReplies || window.top === window);
@@ -16,31 +17,101 @@
     while (p < pattern.length && pattern[p] === '*') p++;
     return p === pattern.length;
   }
+  var COMMON_SLDS = {
+    co: 1, com: 1, org: 1, net: 1, gov: 1, gouv: 1, gob: 1, edu: 1, ac: 1, or: 1, ne: 1, go: 1,
+    gr: 1, ad: 1, ed: 1, lg: 1, id: 1, web: 1, mil: 1, sch: 1, nom: 1, plc: 1, ltd: 1, me: 1, int: 1
+  };
+  var NativeRegExp = window.RegExp;
+  function tldForHost(host) {
+    var clean = String(host || '').replace(/\.+$/, '').toLowerCase();
+    if (!clean || clean.charAt(0) === '[') return null;
+    var labels = clean.split('.');
+    if (labels.length < 2) return null;
+    for (var li = 0; li < labels.length; li++) if (!labels[li]) return null;
+    var last = labels[labels.length - 1];
+    if (!last || /^[0-9]+$/.test(last)) return null;
+    if (labels.length >= 3 && last.length === 2 && COMMON_SLDS[labels[labels.length - 2]]) {
+      return labels[labels.length - 2] + '.' + last;
+    }
+    return last;
+  }
+  function matchMagicTld(pattern) {
+    var schemeEnd = pattern.indexOf('://');
+    if (schemeEnd <= 0) return null;
+    var schemePattern = pattern.slice(0, schemeEnd).toLowerCase();
+    var authorityStart = schemeEnd + 3;
+    var authorityEnd = pattern.length;
+    for (var i = authorityStart; i < pattern.length; i++) {
+      var c = pattern.charAt(i);
+      if (c === '/' || c === '?' || c === '#') { authorityEnd = i; break; }
+    }
+    var authority = pattern.slice(authorityStart, authorityEnd);
+    if (authority.indexOf('@') >= 0) return null;
+    var colon = authority.indexOf(':');
+    var hostPart = (colon >= 0 ? authority.slice(0, colon) : authority).toLowerCase();
+    var portPart = colon >= 0 ? authority.slice(colon + 1) : null;
+    if (hostPart.length <= 4 || hostPart.slice(-4) !== '.tld') return null;
+    var hostPrefix = hostPart.slice(0, -4);
+    var actualScheme = location.protocol.replace(/:$/, '').toLowerCase();
+    if (!glob(schemePattern, actualScheme)) return false;
+    var cleanHost = location.hostname.replace(/\.+$/, '').toLowerCase();
+    var tld = tldForHost(cleanHost);
+    if (!tld) return false;
+    if (!glob(hostPrefix + '.' + tld, cleanHost)) return false;
+    if (portPart !== null && portPart !== '*') {
+      var actualPort = location.port || (actualScheme === 'https' ? '443' : '80');
+      if (actualPort !== portPart) return false;
+    }
+    var rest = pattern.slice(authorityEnd);
+    var pathPattern = !rest ? '/*' : (rest.charAt(0) === '?' ? '/' + rest : rest);
+    return glob(pathPattern, location.pathname + location.search);
+  }
+  function matchInclude(pattern, onTooLong) {
+    if (!pattern) return false;
+    if (pattern.charAt(0) === '/') {
+      if (location.href.length > MAX_REGEX_URL_CHARS) return !!onTooLong;
+      var ignoreCase = pattern.slice(-2) === '/i';
+      var endSlash = ignoreCase ? pattern.length - 2 : pattern.length - 1;
+      if (endSlash <= 1 || pattern.charAt(endSlash) !== '/') return false;
+      try {
+        return new NativeRegExp(pattern.slice(1, endSlash), ignoreCase ? 'i' : '').test(location.href);
+      } catch (_) { return false; }
+    }
+    var tldResult = matchMagicTld(pattern);
+    if (tldResult !== null) return tldResult;
+    return glob(pattern, location.href);
+  }
   function match(pattern) {
     if (pattern === '<all_urls>') return true;
-    var parts = /^(\*|https?):\/\/(\*|\*\.[a-zA-Z0-9.-]+|[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(\/.*)$/.exec(pattern);
+    var parts = /^(\*|https?):\/\/(\*|\*\.[a-zA-Z0-9.-]+|[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\])(?::(\*|[0-9]{1,5}))?(\/.*)$/.exec(pattern);
     if (!parts) return false;
     if (parts[1] !== '*' && parts[1] + ':' !== location.protocol) return false;
     var host = parts[2].toLowerCase(), actual = location.hostname.toLowerCase();
     if (host !== '*' && host !== actual &&
         !(host.startsWith('*.') && (actual === host.slice(2) || actual.endsWith(host.slice(1))))) return false;
-    return glob(parts[3], location.pathname + location.search);
+    if (parts[3] && parts[3] !== '*') {
+      var actualPort = location.port || (location.protocol === 'https:' ? '443' : '80');
+      if (actualPort !== parts[3]) return false;
+    }
+    return glob(parts[4], location.pathname + location.search);
   }
-  if (!(config.matches.some(match) || config.includes.some(function (p) { return glob(p, location.href); })) ||
-      config.excludes.some(function (p) { return glob(p, location.href); }) || config.excludeMatches.some(match)) return;
+  if (!(config.matches.some(match) || config.includes.some(function (p) { return matchInclude(p, false); })) ||
+      config.excludes.some(function (p) { return matchInclude(p, true); }) || config.excludeMatches.some(match)) return;
   var marker = '__pureUserScriptDone_' + config.id;
   if (window[marker]) return;
   var bridge = config.bridge ? window[config.bridge] : null;
   if (config.needsStorage && !bridge) return;
   Object.defineProperty(window, marker, { value: true, configurable: false });
 
-  // Capture the transport and JSON helpers before page scripts can replace their globals.
+  // The browser reorders the cosmetic registration after refreshed script handles.
   var encode = JSON.stringify.bind(JSON), decode = JSON.parse.bind(JSON);
   var post = bridge ? bridge.postMessage.bind(bridge) : null;
   var own = Function.call.bind(Object.prototype.hasOwnProperty);
+  var callApply = Function.call.bind(Function.prototype.apply);
   var create = Object.create.bind(Object);
   // These helpers receive private GM values after page code has started running.
   var defineProperty = Object.defineProperty.bind(Object), keys = Object.keys.bind(Object);
+  var getPrototypeOf = Object.getPrototypeOf.bind(Object);
   var isArray = Array.isArray.bind(Array);
   var NativeSet = Set, setHas = Function.call.bind(Set.prototype.has);
   var setAdd = Function.call.bind(Set.prototype.add), setDelete = Function.call.bind(Set.prototype.delete);
@@ -263,8 +334,17 @@
     return style;
   }
   var listeners = new Map(), listenerSerial = 0, commands = new Map(), commandSerial = 0;
-  var requests = new Map();
+  var requests = new Map(), notifications = new Map(), openedHandles = new Map(), notifySerial = 0;
   var NativeBlob = window.Blob, NativeResponse = window.Response, NativeURL = window.URL;
+  var NativeCustomEvent = window.CustomEvent, NativeProxy = window.Proxy, NativeWeakMap = window.WeakMap;
+  var reflectGet = typeof Reflect !== 'undefined' ? Reflect.get.bind(Reflect) : null;
+  var reflectSet = typeof Reflect !== 'undefined' ? Reflect.set.bind(Reflect) : null;
+  var reflectHas = typeof Reflect !== 'undefined' ? Reflect.has.bind(Reflect) : null;
+  var reflectDelete = typeof Reflect !== 'undefined' ? Reflect.deleteProperty.bind(Reflect) : null;
+  var reflectDefine = typeof Reflect !== 'undefined' ? Reflect.defineProperty.bind(Reflect) : null;
+  var reflectOwnKeys = typeof Reflect !== 'undefined' ? Reflect.ownKeys.bind(Reflect) : null;
+  var getOwnDesc = Object.getOwnPropertyDescriptor.bind(Object);
+  var bindFn = Function.call.bind(Function.prototype.bind);
   var responseBuffer = NativeResponse ? Function.call.bind(NativeResponse.prototype.arrayBuffer) : null;
   var responseHeaders = NativeResponse ? Function.call.bind(Object.getOwnPropertyDescriptor(NativeResponse.prototype, 'headers').get) : null;
   var headerGet = window.Headers ? Function.call.bind(Headers.prototype.get) : null;
@@ -374,6 +454,11 @@
       if (data.token !== config.token || data.document !== documentId || data.id !== config.id) return;
       if (data.type === 'value') { notifyValue(data); return; }
       if (data.type === 'snapshot') {
+        if (data.openedTabs) {
+          var liveTabs = new NativeSet();
+          for (var ti = 0; ti < data.openedTabs.length; ti++) setAdd(liveTabs, data.openedTabs[ti]);
+          eachMap(openedHandles, function(_, id) { if (!setHas(liveTabs, id)) markTabClosed(id); });
+        }
         var currentKeys = keys(values), next = data.values;
         for (var si = 0; si < currentKeys.length; si++) {
           var oldKey = currentKeys[si];
@@ -389,11 +474,30 @@
         if (command) { try { command.callback(new NativeMouseEvent('click')); } catch (error) { warn(error); } }
         return;
       }
+      if (data.type === 'notifyClick') {
+        var clickedNote = mapGet(notifications, data.notifyId);
+        if (clickedNote && typeof clickedNote.onclick === 'function') {
+          try { clickedNote.onclick(); } catch (error) { warn(error); }
+        }
+        return;
+      }
+      if (data.type === 'notifyDone') {
+        var doneNote = mapGet(notifications, data.notifyId);
+        if (doneNote) {
+          mapDelete(notifications, data.notifyId);
+          if (typeof doneNote.ondone === 'function') {
+            try { doneNote.ondone(!!data.clicked); } catch (error) { warn(error); }
+          }
+        }
+        return;
+      }
+      if (data.type === 'tabClosed') { markTabClosed(data.tabId); return; }
       if (mapGet(requests, data.requestId)) { httpEvent(data); return; }
       var task = dropPending(data.requestId);
       if (!task) return;
       cancelTimer(task.timer);
-      if (data.ok) task.resolve(data.commitSeq); else task.reject(new Error(data.error || 'GM operation failed'));
+      if (data.ok) task.resolve(data.tabId !== undefined ? data.tabId : data.commitSeq);
+      else task.reject(new Error(data.error || 'GM operation failed'));
     };
     if (config.frameReplies) defineProperty(window, config.receiver, { __proto__: null, value: receivePrivate });
     else {
@@ -417,8 +521,8 @@
       }, true);
     }
     then(send('hello', '', null), undefined, warn);
-    window.addEventListener('pagehide', function() {
-      try { sendEvent('leave', '', null, ++serial); } catch (_) {}
+    window.addEventListener('pagehide', function(event) {
+      try { sendEvent('leave', '', { persisted: !!event.persisted }, ++serial); } catch (_) {}
       // Cancellation callbacks can call GM APIs synchronously after the reply channel closed.
       documentLeft = true;
       eachMap(requests, function(task, id) { httpEvent({ __proto__: null, requestId: id, type: 'abort' }); });
@@ -539,10 +643,274 @@
     parent.appendChild(element); return element;
   }
   var open = window.open.bind(window);
-  function openInTab(raw) {
+  function markTabClosed(id) {
+    var handle = mapGet(openedHandles, id);
+    if (!handle) return;
+    mapDelete(openedHandles, id);
+    handle.closed = true;
+    if (typeof handle.onclose === 'function') {
+      try { handle.onclose(); } catch (error) { warn(error); }
+    }
+  }
+  function openInTab(raw, options) {
     var url = new NativeURL(raw, location.href);
     if (!/^https?:$/.test(url.protocol)) throw new Error('Only HTTP(S) tabs are supported');
+    var active = typeof options === 'boolean' ? !options : !(options && typeof options === 'object' && options.active === false);
+    var insert = !(options && typeof options === 'object' && options.insert === false);
+    if (config.privateReplies && post) {
+      var tabId = null, wantClose = false;
+      function performClose(id) {
+        then(send('closeOpenedTab', id, null), function () { markTabClosed(id); }, warn);
+      }
+      var handle = {
+        closed: false,
+        onclose: null,
+        close: function () {
+          if (handle.closed) return;
+          if (tabId) performClose(tabId);
+          else wantClose = true;
+        }
+      };
+      then(send('openTab', '', { url: url.href, active: active, insert: insert }), function (createdId) {
+        tabId = createdId;
+        mapSet(openedHandles, tabId, handle);
+        if (wantClose && tabId) performClose(tabId);
+      }, warn);
+      return handle;
+    }
     return open(url.href, '_blank');
+  }
+  function gmDownload(urlOrDetails, maybeName, promiseMode) {
+    var details;
+    if (typeof urlOrDetails === 'string') {
+      details = { url: urlOrDetails, name: typeof maybeName === 'string' ? maybeName : '' };
+    } else if (urlOrDetails && typeof urlOrDetails === 'object') {
+      details = urlOrDetails;
+    } else {
+      var typeErr = new TypeError('Download details are required');
+      if (promiseMode) return reject(typeErr);
+      throw typeErr;
+    }
+    if (!config.privateReplies) {
+      var envErr = new Error('Update Android System WebView to use GM_download');
+      if (promiseMode) return reject(envErr);
+      throw envErr;
+    }
+    var parsed;
+    try {
+      parsed = new NativeURL(details.url, location.href);
+      if (!/^https?:$/.test(parsed.protocol)) throw new Error('Only HTTP(S) downloads are supported');
+    } catch (error) {
+      if (typeof details.onerror === 'function') { try { details.onerror({ error: 'not_permitted', details: String(error) }); } catch (e) { warn(e); } }
+      if (promiseMode) return reject(error);
+      return { abort: function () {} };
+    }
+    var referer = '';
+    if (details.headers && typeof details.headers === 'object') {
+      var hKeys = keys(details.headers);
+      for (var hi = 0; hi < hKeys.length; hi++) {
+        if (hKeys[hi].toLowerCase() === 'referer') { referer = String(details.headers[hKeys[hi]]); break; }
+      }
+    }
+    var p = then(send('download', '', {
+      url: parsed.href,
+      name: details.name != null ? String(details.name) : '',
+      referer: referer
+    }), function () {
+      if (typeof details.onload === 'function') { try { details.onload(); } catch (e) { warn(e); } }
+    }, function (error) {
+      var reason = error && error.message ? error.message : 'not_succeeded';
+      if (typeof details.onerror === 'function') { try { details.onerror({ error: reason }); } catch (e) { warn(e); } }
+      if (promiseMode) throw error;
+    });
+    if (!promiseMode) then(p, undefined, function () {});
+    var abort = function () {};
+    if (promiseMode) {
+      defineProperty(p, 'abort', { __proto__: null, value: abort });
+      return p;
+    }
+    return { abort: abort };
+  }
+  function gmNotification(detailsOrText, titleOrDone, image, onclick, promiseMode) {
+    if (!config.privateReplies) {
+      var envErr = new Error('Update Android System WebView to use GM_notification');
+      if (promiseMode) return reject(envErr);
+      throw envErr;
+    }
+    var title = '', text = '', clickCb = null, doneCb = null;
+    if (detailsOrText && typeof detailsOrText === 'object') {
+      title = detailsOrText.title != null ? String(detailsOrText.title) : '';
+      text = detailsOrText.text != null ? String(detailsOrText.text) : '';
+      clickCb = typeof detailsOrText.onclick === 'function' ? detailsOrText.onclick : null;
+      doneCb = typeof detailsOrText.ondone === 'function' ? detailsOrText.ondone : (typeof titleOrDone === 'function' ? titleOrDone : null);
+    } else {
+      text = detailsOrText != null ? String(detailsOrText) : '';
+      title = typeof titleOrDone === 'string' ? titleOrDone : '';
+      clickCb = typeof onclick === 'function' ? onclick : null;
+    }
+    var notifyId = String(++notifySerial);
+    mapSet(notifications, notifyId, { onclick: clickCb, ondone: doneCb });
+    return then(send('notify', notifyId, { title: title, text: text, hasOnClick: !!clickCb }), undefined, function (error) {
+      if (mapDelete(notifications, notifyId) && doneCb) {
+        try { doneCb(false); } catch (e) { warn(e); }
+      }
+      if (promiseMode) throw error;
+      warn(error);
+    });
+  }
+  function installUrlChange() {
+    var key = '__pureUrlChangeInstalledV1';
+    if (window[key]) return;
+    try { defineProperty(window, key, { __proto__: null, value: true, configurable: false }); } catch (_) { window[key] = true; }
+    var handler = null;
+    if (!own(window, 'onurlchange')) {
+      try {
+        defineProperty(window, 'onurlchange', {
+          __proto__: null,
+          configurable: true,
+          get: function () { return handler; },
+          set: function (fn) { handler = typeof fn === 'function' ? fn : null; }
+        });
+      } catch (_) {}
+    }
+    var lastUrl = location.href;
+    function notify() {
+      var nextUrl = location.href;
+      if (nextUrl === lastUrl) return;
+      lastUrl = nextUrl;
+      try {
+        var evt = NativeCustomEvent ? new NativeCustomEvent('urlchange', { detail: { url: nextUrl } }) : { type: 'urlchange' };
+        try { defineProperty(evt, 'url', { __proto__: null, value: nextUrl, enumerable: true }); } catch (_) {}
+        if (typeof window.dispatchEvent === 'function') window.dispatchEvent(evt);
+      } catch (error) { warn(error); }
+      if (typeof handler === 'function') {
+        try { handler({ url: nextUrl }); } catch (error) { warn(error); }
+      }
+    }
+    if (window.history) {
+      var histProto = typeof window.History === 'function' ? window.History.prototype : null;
+      var patchHistory = function (method) {
+        var protoFn = histProto && typeof histProto[method] === 'function' ? histProto[method] : null;
+        if (protoFn) {
+          try {
+            histProto[method] = function () {
+              var res = callApply(protoFn, this, arguments);
+              if (this === window.history) notify();
+              return res;
+            };
+            return;
+          } catch (_) {}
+        }
+        var instFn = window.history[method];
+        if (typeof instFn === 'function') {
+          window.history[method] = function () {
+            var res = callApply(instFn, this, arguments);
+            if (this === window.history) notify();
+            return res;
+          };
+        }
+      };
+      patchHistory('pushState');
+      patchHistory('replaceState');
+    }
+    window.addEventListener('popstate', notify);
+    window.addEventListener('hashchange', notify);
+  }
+  function createPrivilegedWindow(canClose, canFocus) {
+    if (!NativeProxy || !reflectGet || !reflectSet) return null;
+    var boundCache = NativeWeakMap ? new NativeWeakMap() : null;
+    var wmGet = boundCache ? Function.call.bind(NativeWeakMap.prototype.get) : null;
+    var wmSet = boundCache ? Function.call.bind(NativeWeakMap.prototype.set) : null;
+    var closeFn = function () { then(send('windowClose', '', null), undefined, warn); };
+    var focusFn = function () { then(send('windowFocus', '', null), undefined, warn); };
+    // Use a null-prototype sandbox target so Chromium's [LegacyUnforgeable] non-configurable
+    // window/top properties and non-configurable bound functions never violate Proxy invariants.
+    var sandbox = create(null);
+    var handler = create(null);
+    var proxy;
+    handler.get = function (target, prop) {
+      var targetDesc = getOwnDesc(target, prop);
+      if (targetDesc && !targetDesc.configurable && !targetDesc.writable && !targetDesc.get) {
+        return targetDesc.value;
+      }
+      if (prop === 'close' && canClose) return closeFn;
+      if (prop === 'focus' && canFocus) return focusFn;
+      if (prop === 'window' || prop === 'self') return proxy;
+      if ((prop === 'top' && window === window.top) || (prop === 'parent' && window === window.parent)) {
+        return proxy;
+      }
+      var value = reflectGet(window, prop, window);
+      if (typeof value === 'function' && value.prototype === undefined) {
+        if (boundCache) {
+          var cached = wmGet(boundCache, value);
+          if (cached) return cached;
+          var bound = bindFn(value, window);
+          wmSet(boundCache, value, bound);
+          return bound;
+        }
+        return bindFn(value, window);
+      }
+      return value;
+    };
+    handler.set = function (_target, prop, value) {
+      return reflectSet(window, prop, value, window);
+    };
+    handler.has = function (_target, prop) {
+      return reflectHas ? reflectHas(window, prop) : prop in window;
+    };
+    handler.deleteProperty = function (_target, prop) {
+      return reflectDelete ? reflectDelete(window, prop) : delete window[prop];
+    };
+    handler.getPrototypeOf = function () {
+      return getPrototypeOf(window);
+    };
+    handler.defineProperty = function (target, prop, desc) {
+      if (!reflectDefine) return false;
+      var ok = reflectDefine(window, prop, desc);
+      if (ok) {
+        var actual = getOwnDesc(window, prop);
+        if (actual && !actual.configurable) {
+          // Mirror the resulting non-configurable descriptor onto the sandbox target so both
+          // initial non-configurable definitions and subsequent partial freezes ({ writable: false })
+          // satisfy ECMA-262 §10.5.6 Proxy invariants.
+          var mirror = create(null);
+          for (var k in actual) if (own(actual, k)) mirror[k] = actual[k];
+          if (prop === 'window' || prop === 'self' ||
+              (prop === 'top' && window === window.top) ||
+              (prop === 'parent' && window === window.parent)) {
+            mirror.value = proxy;
+            delete mirror.get;
+            delete mirror.set;
+          }
+          reflectDefine(target, prop, mirror);
+        }
+      }
+      return ok;
+    };
+    handler.getOwnPropertyDescriptor = function (target, prop) {
+      var desc = getOwnDesc(window, prop);
+      if (!desc) return undefined;
+      var targetDesc = getOwnDesc(target, prop);
+      if (targetDesc && !targetDesc.configurable) {
+        if (targetDesc.writable && !desc.writable && !desc.get && reflectDefine) {
+          // Real window property was frozen externally after being defined non-configurable via proxy.
+          reflectDefine(target, prop, desc);
+        }
+        return desc;
+      }
+      if (!desc.configurable) {
+        var copy = create(null);
+        for (var k in desc) if (own(desc, k)) copy[k] = desc[k];
+        copy.configurable = true;
+        return copy;
+      }
+      return desc;
+    };
+    handler.ownKeys = function () {
+      return reflectOwnKeys ? reflectOwnKeys(window) : keys(window);
+    };
+    proxy = new NativeProxy(sandbox, handler);
+    return proxy;
   }
   var info = { scriptHandler: 'PureBrowser', version: config.browserVersion || '',
     script: { name: config.name, namespace: config.namespace, version: config.version,
@@ -577,6 +945,18 @@
   if (allowed('GM_registerMenuCommand')) { api.GM_registerMenuCommand = registerMenu; api.GM.registerMenuCommand = function(n, c, o) { return resolve(registerMenu(n, c, o)); }; }
   if (allowed('GM_unregisterMenuCommand')) { api.GM_unregisterMenuCommand = function(id) { then(unregisterMenu(id), undefined, warn); }; api.GM.unregisterMenuCommand = unregisterMenu; }
   if (allowed('GM_setClipboard')) { api.GM_setClipboard = function(t, i, cb) { then(clipboard(t, i), cb, warn); }; api.GM.setClipboard = clipboard; }
+  if (allowed('GM_download')) {
+    api.GM_download = function(u, n) { return gmDownload(u, n, false); };
+    api.GM.download = function(u, n) { return gmDownload(u, n, true); };
+  }
+  if (allowed('GM_notification')) {
+    api.GM_notification = function(d, t, i, c) { gmNotification(d, t, i, c, false); };
+    api.GM.notification = function(d, t, i, c) { return gmNotification(d, t, i, c, true); };
+  }
+  if (allowed('window.onurlchange')) installUrlChange();
+  if (allowed('window.close') || allowed('window.focus')) {
+    api.__window = createPrivilegedWindow(allowed('window.close'), allowed('window.focus'));
+  }
   function resource(name, field) {
     name = String(name);
     if (!config.resources || !own(config.resources, name)) throw new Error('Unknown userscript resource');
@@ -590,13 +970,29 @@
     api.GM_getResourceURL = function(name) { return resource(name, 'url'); };
     api.GM.getResourceUrl = api.GM.getResourceURL = function(name) { return resolve(resource(name, 'url')); };
   }
+  var executed = false;
   function execute() {
+    if (executed) return;
+    executed = true;
     try { run(api); } catch (error) { warn('PureBrowser userscript: ' + config.name, error); }
   }
   function ready() {
     if (config.runAt === 'document-idle') schedule(execute, 0); else execute();
   }
   if (config.runAt === 'document-start') execute();
+  else if (config.runAt === 'document-body') {
+    if (document.body || document.readyState !== 'loading') execute();
+    else {
+      var bodyObserver = new MutationObserver(function () {
+        if (document.body) { bodyObserver.disconnect(); execute(); }
+      });
+      bodyObserver.observe(document, { childList: true, subtree: true });
+      document.addEventListener('DOMContentLoaded', function () {
+        bodyObserver.disconnect();
+        execute();
+      }, { once: true });
+    }
+  }
   else if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', ready, { once: true });
   else ready();
 })

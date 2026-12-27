@@ -29,7 +29,13 @@ class UpdateRepository internal constructor(
     private val newCall: (Request) -> Call = { com.purebrowser.network.BrowserNetwork.newCall(it, 5, 10) },
     private val mirror: Source? = cnb,
     private val now: () -> Long = System::currentTimeMillis,
-    private val usableSpace: (File) -> Long = { it.usableSpace },
+    private val usableSpace: (File) -> Long = { dir ->
+        val manager = context.applicationContext.getSystemService(android.os.storage.StorageManager::class.java)
+        val allocatable = runCatching {
+            manager?.getAllocatableBytes(manager.getUuidForPath(dir))
+        }.getOrNull()
+        if (allocatable != null && allocatable > 0L) allocatable else dir.usableSpace
+    },
 ) {
     private val app = context.applicationContext
     data class Source(val releases: String, val latest: String, val retryKey: String, val manifest: Boolean = false) {

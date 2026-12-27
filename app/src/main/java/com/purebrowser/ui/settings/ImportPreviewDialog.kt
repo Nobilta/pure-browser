@@ -97,6 +97,9 @@ fun ImportPreviewDialog(
                 if (summary.directoryHintCustom) {
                     Note(stringResource(R.string.settings_import_directory_note))
                 }
+                if (summary.languageUnsupported) {
+                    Note(stringResource(R.string.settings_import_language_unsupported))
+                }
                 if (summary.siteStoreUnreadable) {
                     Note(stringResource(R.string.settings_import_site_store_unreadable_note))
                 }
@@ -106,7 +109,13 @@ fun ImportPreviewDialog(
                     // The full-coverage sentence names passwords/API keys. A partial file's real
                     // groups are already listed above; do not contradict its missing password group.
                     if (backup.missingGroups.isEmpty()) {
-                        Text(stringResource(R.string.migration_contents), style = MaterialTheme.typography.bodySmall)
+                        if (backup.passwords != null) {
+                            Text(stringResource(R.string.migration_contents), style = MaterialTheme.typography.bodySmall)
+                        }
+                        // Schema 2 was complete without the password group.
+                        val groups = if (backup.passwords == null) SettingsBackup.ALL_GROUPS - "passwords"
+                            else SettingsBackup.ALL_GROUPS
+                        BackupGroupNames(R.string.backup_will_restore, groups)
                     }
                     if (backup.migration.scripts.isNotEmpty()) {
                         val count = backup.migration.scripts.size

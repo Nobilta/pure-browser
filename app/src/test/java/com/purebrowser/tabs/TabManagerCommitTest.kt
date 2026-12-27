@@ -44,10 +44,11 @@ class TabManagerCommitTest {
         private fun wrapEditor(delegate: SharedPreferences.Editor): SharedPreferences.Editor = Proxy.newProxyInstance(
             SharedPreferences.Editor::class.java.classLoader, arrayOf(SharedPreferences.Editor::class.java),
         ) { proxy, method, args ->
-            // A storage-level commit failure does not write the staged edit to disk; returning
-            // false after delegate.commit() would actually persist it and falsify the failure test.
+            // Expose the changed map before reporting failure, as Android does before disk I/O.
+            // The writer must undo that value before the next read or grant comparison.
             if (method.name == "commit" && failNextCommit) {
                 failNextCommit = false
+                delegate.apply()
                 rejectedCommits.incrementAndGet()
                 false
             } else {
@@ -60,6 +61,27 @@ class TabManagerCommitTest {
             method.invoke(target, *(args.orEmpty()))
         } catch (error: InvocationTargetException) {
             throw error.targetException
+        }
+    }
+
+    @Test fun identicalRetryAfterFailedPinWriteStillAcquiresAndReleasesTheGrant() = runBlocking {
+        val app = RuntimeEnvironment.getApplication() as CommitApp
+        val manager = TabManager()
+        val uri = android.net.Uri.parse("content://files.example/index.html")
+        fun hasAccess() = app.contentResolver.persistedUriPermissions.any { it.uri == uri }
+        try {
+            manager.currentTab!!.localDocumentUri = uri
+            manager.setPinned(0, true)
+            for (pinned in listOf(true, false)) {
+                if (!pinned) manager.setPinned(0, false)
+                app.failNextCommit = true
+                manager.saveMetadata(app, "commit_tabs").join()
+                assertEquals(!pinned, hasAccess())
+                manager.saveMetadata(app, "commit_tabs").join()
+                assertEquals(pinned, hasAccess())
+            }
+        } finally {
+            manager.cleanup()
         }
     }
 

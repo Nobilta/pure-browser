@@ -103,7 +103,10 @@ class DownloadDeletionTest {
             }
             DownloadHandler::class.java.getDeclaredField("metadataStore").apply { isAccessible = true }
                 .set(handler, DownloadMetadataStore(counting))
-            handler.clearCompleted(false) { result.set(it) }
+            val terminalIds = handler.downloads.value
+                .filter { it.status == DownloadStatus.COMPLETED || it.status == DownloadStatus.FAILED }
+                .map { it.id }
+            handler.delete(terminalIds, false) { result.set(it) }
             withTimeout(5_000) {
                 while (result.get() == null) {
                     shadowOf(android.os.Looper.getMainLooper()).idle()

@@ -20,6 +20,16 @@ object UrlUtils {
         return parsed == second?.toHttpUrlOrNull()
     }
 
+    /** True when Chromium internally upgraded an `http://` request to `https://` on the same resource. */
+    fun isHttpsUpgrade(actual: String, expected: String?): Boolean {
+        val from = expected?.toHttpUrlOrNull() ?: return false
+        val to = actual.toHttpUrlOrNull() ?: return false
+        return from.scheme == "http" && to.scheme == "https" &&
+            to.port == (if (from.port == 80) 443 else from.port) &&
+            from.host == to.host && from.encodedPath == to.encodedPath &&
+            from.encodedQuery == to.encodedQuery
+    }
+
     /** Parsing a URL does not need the filtering library. Load it only for PSL or IDNA queries. */
     private val nativeAvailable by lazy {
         try {

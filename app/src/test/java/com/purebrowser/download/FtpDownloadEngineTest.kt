@@ -40,11 +40,14 @@ class FtpDownloadEngineTest {
 
     @Test fun laterDnsAddressCanConnectWhenTheFirstIsUnreachable() = runBlocking {
         FakeFtpServer(byteArrayOf(1, 2, 3)).use { server ->
-            val engine = FtpDownloadEngine(resolve = {
-                // The fixture listens only on 127.0.0.1. Some hosts accept ::1 and close it
-                // before the greeting, which exercises login failure instead of connect fallback.
-                listOf(InetAddress.getByName("127.0.0.2"), InetAddress.getByName("127.0.0.1"))
-            })
+            val engine = FtpDownloadEngine(
+                resolve = {
+                    // The fixture listens only on 127.0.0.1. Some hosts accept ::1 and close it
+                    // before the greeting, which exercises login failure instead of connect fallback.
+                    listOf(InetAddress.getByName("127.0.0.2"), InetAddress.getByName("127.0.0.1"))
+                },
+                connectTimeoutMs = 250,
+            )
             val result = engine.download(server.url(), DownloadRequestHeaders("", null, null), 1,
                 tempDirectory()) { _, _, _ -> }
             assertArrayEquals(byteArrayOf(1, 2, 3), result.parts.single().readBytes())

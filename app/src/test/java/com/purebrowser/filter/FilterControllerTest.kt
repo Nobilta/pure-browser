@@ -94,6 +94,49 @@ class FilterControllerTest {
         }
     }
 
+    @Test fun redirectResourceNamesMatchTheImageAndXmlActuallyReturned() {
+        val controller = FilterController(RuntimeEnvironment.getApplication())
+        try {
+            checkNotNull(NativeFilter.createOrNull()).use { engine ->
+                fun response(name: String): ByteArray {
+                    val url = "https://cdn.test/$name"
+                    engine.addList("|$url|\$redirect=$name")
+                    val action = engine.matchAction(url, "https://site.test/", com.purebrowser.core.ResourceType.OTHER)
+                    return checkNotNull(controller.stubResponse(FilterController.FilterAction.fromCode(action))).data.use { it.readBytes() }
+                }
+                for ((name, width, height) in listOf(Triple("2x2.png", 2, 2), Triple("2x2-transparent.png", 2, 2),
+                    Triple("3x2.png", 3, 2), Triple("32x32.png", 32, 32))) {
+                    val image = javax.imageio.ImageIO.read(response(name).inputStream())
+                    assertEquals(width, image.width)
+                    assertEquals(height, image.height)
+                    assertEquals(0, image.getRGB(0, 0))
+                }
+                for (version in listOf("2.0", "3.0", "4.0")) {
+                    assertEquals("<VAST version=\"$version\"/>", response("noopvast-$version").decodeToString())
+                }
+                val vmap = response("noopvmap-1.0").decodeToString()
+                assertTrue(vmap.startsWith("<vmap:VMAP ") && vmap.contains("version=\"1.0\""))
+            }
+        } finally { controller.close() }
+    }
+
+    @Test fun badfilterInAnotherSubscriptionIsHonouredByExplanation() = runBlocking {
+        org.junit.Assume.assumeTrue("host JNI library required", NativeFilter.isAvailable)
+        val controller = FilterController(RuntimeEnvironment.getApplication(), rebuildDebounceMs = 0)
+        try {
+            controller.setEnabled(true)
+            val sources = listOf(
+                "First" to "||ads.example/banner.png^${'$'}image",
+                "Second" to "||ads.example/banner.png^${'$'}image,badfilter",
+            )
+            controller.replaceLists(sources.map { it.second }, sources.map { it.first })!!.join()
+            val explanation = controller.explain(
+                "https://ads.example/banner.png", "https://site.example/", com.purebrowser.core.ResourceType.IMAGE,
+            )
+            assertNull(explanation.blocking)
+        } finally { controller.close() }
+    }
+
     @Test fun firstBuildFailureCompletesReadinessAndStaleBuildCannotReplaceNewerEngine() = runBlocking {
         org.junit.Assume.assumeTrue("host JNI library required", NativeFilter.isAvailable)
         var calls = 0
@@ -182,6 +225,40 @@ class FilterControllerTest {
             assertTrue(controller.usesSnapshot(emptyList()))
             assertNull(controller.explain("https://evil.example/x.js", "https://site.test/", com.purebrowser.core.ResourceType.SCRIPT).blocking)
         } finally {
+            controller.close()
+        }
+    }
+
+    @Test fun cosmeticBridgeUpdatesTopDocumentImmediatelyForCrossSiteIframes() = runBlocking {
+        org.junit.Assume.assumeTrue("host JNI library required", NativeFilter.isAvailable)
+        val context = RuntimeEnvironment.getApplication()
+        val controller = FilterController(context, rebuildDebounceMs = 0)
+        val sites = com.purebrowser.site.SiteSettingsRepository(context)
+        val view = android.webkit.WebView(context)
+        val runtime = CosmeticFilterRuntime(view, controller, sites)
+        try {
+            controller.setEnabled(true)
+            controller.replaceLists(listOf("##.ad-banner\n"), listOf("test"))!!.join()
+            sites.update("https://disabled.example/") { it.copy(filtering = false) }
+            sites.update("https://enabled.example/") { it.copy(filtering = true) }
+
+            val cap = runtime.bridge.capability
+            // Start on filtering-disabled top site A.
+            runtime.onDocumentChanged("https://disabled.example/")
+            assertEquals("", runtime.bridge.css(cap, "https://frame.example/ad", false))
+
+            // Cross-site navigation to enabled site B: top-frame bridge runs before onDocumentChanged(B).
+            assertTrue(runtime.bridge.css(cap, "https://enabled.example/", true).contains(".ad-banner"))
+            assertTrue("child iframe on B must see B's enabled switch immediately",
+                runtime.bridge.css(cap, "https://frame.example/ad", false).contains(".ad-banner"))
+
+            // Cross-site navigation back to disabled site A: top-frame bridge clears filtering before onDocumentChanged(A).
+            assertEquals("", runtime.bridge.css(cap, "https://disabled.example/", true))
+            assertEquals("child iframe on A must respect A's disabled switch immediately",
+                "", runtime.bridge.css(cap, "https://frame.example/ad", false))
+        } finally {
+            runtime.close()
+            view.destroy()
             controller.close()
         }
     }

@@ -79,6 +79,14 @@ def require_version(source: Path, info: dict) -> None:
                         % (info['versionName'], info['versionCode'], name, code))
 
 
+def download_previous_apks(repo: str, tag: str, workdir: Path) -> list[Path]:
+    existing = sorted(workdir.glob('*.apk'))
+    if existing:
+        return existing
+    gh('release', 'download', tag, '--repo', repo, '--pattern', '*.apk', '--dir', str(workdir), '--clobber')
+    return sorted(workdir.glob('*.apk'))
+
+
 def require_newer(repo: str, tag: str | None, info: dict, workdir: Path) -> None:
     if tag is None:
         print('gate: no published release yet, skipping the version and signer comparisons')
@@ -86,7 +94,8 @@ def require_newer(repo: str, tag: str | None, info: dict, workdir: Path) -> None
     # A bridge uses a distinct package name. Compare published ordinary APKs on their own track.
     suffix = 'migration' if tag == 'v0.27.0' else 'release'
     name = f'PureBrowser-{tag}-{suffix}.apk'
-    gh('release', 'download', tag, '--repo', repo, '--pattern', name, '--dir', str(workdir), '--clobber')
+    if not (workdir / name).is_file():
+        download_previous_apks(repo, tag, workdir)
     badging = run(android_tool('aapt2'), 'dump', 'badging', str(workdir / name))
     package = re.search(r"^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'", badging, re.M)
     if not package or tag != 'v' + package[3]:
@@ -103,8 +112,7 @@ def version_parts(name):
 def require_same_signer(repo: str, tag: str | None, info: dict, workdir: Path) -> None:
     if tag is None:
         return
-    gh('release', 'download', tag, '--repo', repo, '--pattern', '*.apk', '--dir', str(workdir), '--clobber')
-    published_apks = sorted(workdir.glob('*.apk'))
+    published_apks = download_previous_apks(repo, tag, workdir)
     if not published_apks:
         raise GateError('published release ' + tag + ' has no APK to compare signatures with')
     for apk in published_apks:
@@ -119,7 +127,6 @@ def require_same_signer(repo: str, tag: str | None, info: dict, workdir: Path) -
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--bridge', action='store_true')
     parser.add_argument('--repo', required=True)
     parser.add_argument('--commit', required=True)
     parser.add_argument('--apk', type=Path, required=True)
@@ -142,9 +149,6 @@ def main() -> None:
         print('gate: CI succeeded for ' + args.commit[:12])
         require_version(args.source, info)
         print('gate: APK %s (%d) matches the source' % (info['versionName'], info['versionCode']))
-        if args.bridge:
-            # bridge.py has verified these exact identities and the signed embedded bytes.
-            info = dict(info, versionCode=115, versionName='0.27.0')
         require_newer(args.repo, tag, info, workdir)
         require_same_signer(args.repo, tag, info, workdir)
         if tag is not None:

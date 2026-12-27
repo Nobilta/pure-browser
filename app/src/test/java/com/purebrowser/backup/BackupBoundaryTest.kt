@@ -18,12 +18,16 @@ import org.robolectric.annotation.Config
 class BackupBoundaryTest {
     @Test @Config(sdk = [29, 34]) fun encryptedBackupsReadExactBase64ChunksInBothFieldOrders() {
         val password = "boundary-test".toCharArray()
+        // Derive one real 600k-iteration key once per SDK run; this test verifies streaming
+        // Base64 chunking and field ordering across 12 sizes rather than PBKDF2 iteration cost.
+        val derivedKey = PasswordCrypto.derive(password, PasswordCrypto.salt())
+        val cachedKey = { _: CharArray, _: ByteArray -> derivedKey }
         val prefix = "https://example.test/"
         fun export(url: String): String {
             val json = """{"format":"${SettingsBackup.FORMAT_ID}","schemaVersion":1,"settings":{"home":{"fixedUrl":"$url"}}}"""
-            return EncryptedBackup.encode(SettingsBackupCodec.decode(json), password)
+            return EncryptedBackup.encodeForTest(SettingsBackupCodec.decode(json), password, cachedKey)
         }
-        fun restoredUrl(text: String) = EncryptedBackup.decode(text, password).settings.home?.fixedUrl
+        fun restoredUrl(text: String) = EncryptedBackup.decodeForTest(text, password, cachedKey).settings.home?.fixedUrl
 
         // The baseline includes the GCM tag. Each extra ASCII character adds one encrypted byte.
         val baseBytes = PasswordCrypto.decode(JSONObject(export("${prefix}end")).getString("data")).size

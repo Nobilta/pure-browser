@@ -83,13 +83,13 @@ class BrowserSessionExitTest {
                             name == "exit_cleanup" && controls.blockMarker -> {
                                 controls.blockMarker = false
                                 controls.markerStarted.countDown()
-                                controls.release.await(5, TimeUnit.SECONDS)
+                                controls.release.await(30, TimeUnit.SECONDS)
                                 edited
                             }
                             name == "exit_tabs" && controls.blockTab -> {
                                 controls.blockTab = false
                                 controls.tabStarted.countDown()
-                                controls.release.await(5, TimeUnit.SECONDS)
+                                controls.release.await(30, TimeUnit.SECONDS)
                                 edited
                             }
                             else -> edited
@@ -122,11 +122,13 @@ class BrowserSessionExitTest {
 
     private fun awaitResult(state: BrowserSessionState, expected: BrowserSessionState.ExitResult) {
         val deadline = System.nanoTime() + 5_000_000_000L
+        val mainLooper = shadowOf(Looper.getMainLooper())
         while (state.exitResults.value != expected && System.nanoTime() < deadline) {
-            shadowOf(Looper.getMainLooper()).idle()
+            // Advance paused looper time so withTimeoutOrNull(EXIT_SESSION_WAIT_MS) actually fires.
+            mainLooper.idleFor(Duration.ofMillis(50))
             Thread.sleep(10)
         }
-        shadowOf(Looper.getMainLooper()).idle()
+        mainLooper.idle()
         assertEquals(expected, state.exitResults.value)
     }
 

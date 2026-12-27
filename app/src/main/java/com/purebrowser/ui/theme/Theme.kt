@@ -108,11 +108,13 @@ fun PureBrowserTheme(
         ThemeMode.LIGHT -> false
         ThemeMode.DARK -> true
     }
+    val colorScheme = if (dark) DarkColors else LightColors
     CompositionLocalProvider(
         LocalExtendedColors provides if (dark) DarkExtendedColors else LightExtendedColors,
+        LocalFocusRingColor provides colorScheme.primary,
     ) {
         MaterialTheme(
-            colorScheme = if (dark) DarkColors else LightColors,
+            colorScheme = colorScheme,
             shapes = PureBrowserShapes,
             typography = PureBrowserTypography,
         ) {
@@ -203,3 +205,4 @@ object BrowserColors {
 }
 
 private val LocalExtendedColors = staticCompositionLocalOf { LightExtendedColors }
+internal val LocalFocusRingColor = staticCompositionLocalOf { LightColors.primary }

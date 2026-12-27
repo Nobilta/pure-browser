@@ -10,7 +10,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.purebrowser.R
 import com.purebrowser.core.UrlUtils
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -18,6 +21,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** Owns translation jobs, tab snapshots and UI state for one browser window. */
@@ -25,6 +30,7 @@ internal class TranslationController(
     private val context: Context,
     private val scope: CoroutineScope,
     private val host: Host,
+    private val settingsDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val translate: suspend (TranslationSettings, List<String>) -> List<String> = { settings, texts ->
         TranslationClient(settings).translateAll(texts, settings.targetLanguage)
     },
@@ -44,8 +50,15 @@ internal class TranslationController(
     }
 
     private val settingsRepository = TranslationSettingsRepository(context)
-    var settings by mutableStateOf(settingsRepository.load())
+    var settings by mutableStateOf(TranslationSettings())
         private set
+    var keyStorageError by mutableStateOf(false)
+        private set
+    var settingsReady by mutableStateOf(false)
+        private set
+    private val settingsMutex = Mutex()
+    private var settingsLoadJob: Job
+    private var settingsSaveJob: Job? = null
     private val pageTranslator = PageTranslator(context)
     var busy by mutableStateOf(false)
         private set
@@ -78,6 +91,8 @@ internal class TranslationController(
         private set
     private val appliedMode get() = appliedSettings?.pageMode
     val pageActive get() = sessionActive || pageTranslated || hasPending
+    val canResume: Boolean
+        get() = pageTranslated && !sessionActive && !complete && !busy && !closing && appliedSettings != null
     private var pending = linkedMapOf<Int, TranslationPageItem>()
     var hasPending by mutableStateOf(false)
         private set
@@ -89,6 +104,11 @@ internal class TranslationController(
     private var errorReported = false
     private var truncationReported = false
     private var replaceRescanNeeded = false
+
+    init {
+        settingsLoadJob = launchSettingsOperation(loading = true, settingsRepository::load)
+    }
+
     private data class TranslationTabSnapshot(
         val url: String,
         val settings: TranslationSettings,
@@ -100,6 +120,7 @@ internal class TranslationController(
         val doneChars: Int,
         val progress: Int,
         val truncationReported: Boolean,
+        val errorMessage: String? = null,
     )
     private val tabSnapshots = mutableMapOf<String, TranslationTabSnapshot>()
     private var selectionJob: Job? = null
@@ -120,6 +141,7 @@ internal class TranslationController(
             doneChars = doneChars,
             progress = progress,
             truncationReported = truncationReported,
+            errorMessage = errorMessage,
         )
     }
 
@@ -164,7 +186,7 @@ internal class TranslationController(
         hasPending = snapshot.pending.isNotEmpty() || !snapshot.complete
         appliedSettings = snapshot.settings
         closing = false
-        errorMessage = null
+        errorMessage = snapshot.errorMessage
         truncationReported = snapshot.truncationReported
         busy = false
         if (sessionActive) {
@@ -260,6 +282,7 @@ internal class TranslationController(
         selectionJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             val current = kotlinx.coroutines.currentCoroutineContext()[Job]
             try {
+                while (!settingsReady) settingsLoadJob.join()
                 val translated = translate(settings, listOf(text)).single()
                 if (selectionJob === current) selectionTranslated = translated
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
@@ -861,6 +884,90 @@ internal class TranslationController(
         }
     }
 
+    fun resumeTranslation(): Boolean {
+        if (!canResume) return false
+        val view = host.view ?: return false
+        val existing = appliedSettings ?: return false
+        if (!UrlUtils.isHttpUrl(host.url)) return false
+        // Refresh API credentials from current settings so updating a broken key takes effect.
+        val activeSettings = existing.copy(
+            azureKey = settings.azureKey,
+            azureRegion = settings.azureRegion,
+            deeplKey = settings.deeplKey,
+            libreEndpoint = settings.libreEndpoint,
+            libreKey = settings.libreKey,
+        )
+        appliedSettings = activeSettings
+        job?.cancel()
+        scrollJob?.cancel()
+        pollJob?.cancel()
+        generationId++
+        val generation = generationId
+        val pageGeneration = host.documentEpoch
+        errorMessage = null
+        errorReported = false
+        replaceBatchFailures = 0
+        retryAt = 0L
+        closing = false
+        sessionActive = true
+        complete = false
+        hasPending = true
+        busy = true
+        if (activeSettings.pageMode == TranslationPageMode.COMPARE) {
+            job = scope.launch {
+                try {
+                    runCatching { pageTranslator.resumeUnacknowledged(view) }
+                    runComparisonTranslationLoop(view, pageGeneration, generation)
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (host.view !== view || host.documentEpoch != pageGeneration || generationId != generation) return@launch
+                    busy = false
+                    sessionActive = false
+                    complete = false
+                    hasPending = false
+                    reportPageTranslationError(error)
+                } finally {
+                    if (generationId == generation) busy = false
+                }
+            }
+        } else {
+            replaceRescanNeeded = true
+            startReplacePolling(view, pageGeneration, generation)
+            job = scope.launch {
+                try {
+                    runCatching { pageTranslator.resumeUnacknowledged(view) }
+                    val updated = pageTranslator.collectNewReplace(view)
+                    if (host.view !== view || host.documentEpoch != pageGeneration || generationId != generation) return@launch
+                    replaceRescanNeeded = false
+                    reportTruncation(updated.truncated)
+                    updated.updatePending(pending)
+                    totalChars = updated.totalCharacters.coerceAtLeast(1)
+                    hasPending = pending.isNotEmpty()
+                    if (pending.isNotEmpty()) {
+                        translateVisiblePageItems(view, pageGeneration, generation, allowFallback = true, modeOverride = TranslationPageMode.REPLACE)
+                    } else {
+                        updateReplaceSessionComplete()
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    if (host.view !== view || host.documentEpoch != pageGeneration || generationId != generation) return@launch
+                    complete = false
+                    onReplaceBatchFailure()
+                    reportPageTranslationError(error)
+                } finally {
+                    if (generationId == generation) busy = false
+                    if (host.view === view && host.documentEpoch == pageGeneration && generationId == generation) {
+                        updateReplaceSessionComplete()
+                        queueVisibleTranslationAfterBatch()
+                    }
+                }
+            }
+        }
+        return true
+    }
+
     fun restore() {
         host.ownerTabId?.let { tabSnapshots.remove(it) }
         val view = host.view
@@ -885,9 +992,46 @@ internal class TranslationController(
         }
     }
 
+    // Serialize preference operations in UI order. Only a newer edit supersedes a pending save.
+    private fun launchSettingsOperation(loading: Boolean = false, operation: () -> TranslationSettings?) = scope.launch {
+        settingsMutex.withLock {
+            try {
+                val loaded = withContext(settingsDispatcher) { operation() }
+                if (loaded != null) settings = loaded
+                keyStorageError = settingsRepository.lastLoadKeyError
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                android.util.Log.w("TranslationController", "Translation settings storage failed", error)
+                keyStorageError = true
+            }
+            if (loading) settingsReady = true
+        }
+    }
+
     fun updateSettings(value: TranslationSettings) {
+        settingsLoadJob.cancel()
+        settingsReady = true
         settings = value
-        settingsRepository.save(value)
+        settingsSaveJob?.cancel()
+        settingsSaveJob = launchSettingsOperation {
+            settingsRepository.save(value)
+            null
+        }
+    }
+
+    fun reloadSettings(discardPendingSave: Boolean = false) {
+        settingsLoadJob.cancel()
+        if (discardPendingSave) settingsSaveJob?.cancel()
+        settingsReady = false
+        settingsLoadJob = launchSettingsOperation(loading = true, settingsRepository::load)
+    }
+
+    fun clearUnreadableKeys() {
+        launchSettingsOperation {
+            settingsRepository.clearUnreadableKeys()
+            null
+        }
     }
 
     fun clearError() { errorMessage = null }

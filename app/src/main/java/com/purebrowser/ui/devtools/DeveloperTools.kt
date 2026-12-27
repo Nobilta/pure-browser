@@ -57,7 +57,7 @@ import com.purebrowser.ui.shell.BrowserMotion
 import com.purebrowser.ui.shell.BrowserSheetHeader
 import com.purebrowser.ui.shell.BrowserIconAction
 import androidx.compose.foundation.text.selection.SelectionContainer
-import android.net.Uri
+import androidx.core.net.toUri
 import com.purebrowser.ui.shell.localizedResources
 import com.purebrowser.ui.theme.BrowserColors
 import kotlinx.coroutines.CancellationException
@@ -435,8 +435,10 @@ private fun ConsoleEntry(entry: ConsoleLogEntry) {
 @Composable
 internal fun NetworkRequestItem(request: NetworkRequestLog, onOpen: () -> Unit) {
     val resources = localizedResources()
-    val name = remember(request.url) { Uri.parse(request.url).lastPathSegment?.takeIf { it.isNotBlank() }
-        ?: Uri.parse(request.url).host ?: request.url }
+    val name = remember(request.url) {
+        val parsed = request.url.toUri()
+        parsed.lastPathSegment?.takeIf { it.isNotBlank() } ?: parsed.host ?: request.url
+    }
     val statusColor = when {
         request.blocked -> BrowserColors.warning
         request.statusCode != null && request.statusCode in 200..399 -> BrowserColors.secure

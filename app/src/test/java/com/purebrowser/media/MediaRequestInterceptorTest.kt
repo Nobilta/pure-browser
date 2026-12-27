@@ -392,25 +392,44 @@ class MediaRequestInterceptorTest {
     }
 
     @Test fun failedRangesAndTruncatedSubresourcesDoNotReportDocumentFailure() {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
-        server.createContext("/denied.mp4") { e -> e.sendResponseHeaders(403, -1); e.close() }
-        server.createContext("/short.mp4") { e ->
-            e.responseHeaders.add("Content-Type", "video/mp4")
-            e.sendResponseHeaders(200, 100)
-            runCatching { e.responseBody.use { it.write(byteArrayOf(1, 2)) } }
-            e.close()
-        }
-        server.start()
+        // Use a raw ServerSocket so `/short.mp4` closes the TCP stream immediately after 2 bytes
+        // instead of stalling JDK HttpServer's keep-alive connection for the full 15s read timeout.
+        val listener = java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"))
+        val worker = Thread {
+            while (!listener.isClosed) {
+                val client = runCatching { listener.accept() }.getOrNull() ?: break
+                try {
+                    client.soTimeout = 2_000
+                    val reader = client.getInputStream().bufferedReader()
+                    val requestLine = reader.readLine().orEmpty()
+                    while (reader.readLine().orEmpty().isNotEmpty()) { /* drain headers */ }
+                    val out = client.getOutputStream()
+                    if (requestLine.contains("/denied.mp4")) {
+                        out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                    } else {
+                        out.write("HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: 100\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write(byteArrayOf(1, 2))
+                    }
+                    out.flush()
+                } catch (_: Exception) {
+                } finally {
+                    runCatching { client.close() }
+                }
+            }
+        }.apply { isDaemon = true; start() }
         try {
             for (path in listOf("denied.mp4", "short.mp4")) for (main in listOf(false, true)) {
-                val url = "http://127.0.0.1:${server.address.port}/$path"
+                val url = "http://127.0.0.1:${listener.localPort}/$path"
                 val failures = mutableListOf<MediaRequestInterceptor.Failure>()
                 val response = MediaRequestInterceptor.intercept(request(url, main = main, headers = mapOf("Range" to "bytes=0-")),
                     MediaNavigation.create(url, url), null, onFailure = failures::add) { true }!!
                 runCatching { response.data.use { it.readBytes() } }
                 assertEquals("$path, main=$main", if (main) 1 else 0, failures.size)
             }
-        } finally { server.stop(0) }
+        } finally {
+            runCatching { listener.close() }
+            worker.join(2_000)
+        }
     }
 
     @Test fun sameOriginRedirectReadsTheUpdatedCookieInsteadOfReplayingTheOriginalHeader() {

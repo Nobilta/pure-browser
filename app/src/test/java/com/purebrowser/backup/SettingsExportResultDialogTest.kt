@@ -16,6 +16,8 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import com.purebrowser.R
+import com.purebrowser.ui.settings.backupCategories
+import com.purebrowser.ui.settings.backupGroupTitles
 import com.purebrowser.ui.theme.PureBrowserTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -59,13 +61,15 @@ class SettingsExportResultDialogTest {
         val viewed = mutableListOf<Uri>()
         val dismissals = mutableListOf<Int>()
 
-        fun render(notice: ExportNotice) {
+        fun render(notice: ExportNotice) = render {
+            SettingsExportResultDialog(notice, onViewFile = { viewed += notice.output }, onDismiss = { dismissals += 1 })
+        }
+
+        fun render(content: @androidx.compose.runtime.Composable () -> Unit) {
             scope.launch { recomposer.runRecomposeAndApplyChanges() }
             view.setParentCompositionContext(recomposer)
             view.setContent {
-                PureBrowserTheme {
-                    SettingsExportResultDialog(notice, onViewFile = { viewed += notice.output }, onDismiss = { dismissals += 1 })
-                }
+                PureBrowserTheme { content() }
             }
             activity.get().setContentView(view)
             frame()
@@ -128,6 +132,32 @@ class SettingsExportResultDialogTest {
         }
     }
 
+    @Test fun categoriesCoverEachStoredIdOnceAndPartialResultsNameOnlyActualMembers() {
+        assertEquals(SettingsBackup.ALL_GROUPS.sorted(), backupCategories.flatMap { it.ids }.sorted())
+        assertEquals(listOf(R.string.backup_home), backupGroupTitles(listOf("shortcuts", "home")))
+        assertEquals(listOf(R.string.migration_group_shortcuts, R.string.migration_group_language,
+            R.string.ui_download_settings, R.string.migration_group_download_records),
+            backupGroupTitles(listOf("language", "downloads", "shortcuts", "downloadRecords")))
+        assertEquals(listOf(R.string.settings_group_home, R.string.search_engine_web),
+            backupGroupTitles(listOf("home", "webSearch")))
+    }
+
+    @Test fun schemaTwoPreviewListsRestorableGroupsWithoutPromisingPasswords() = ui("legacy") { fixture ->
+        val migration = BrowserMigrationCodec.decode(org.json.JSONObject(), SettingsBackup.ALL_GROUPS.toSet())
+        val backup = SettingsBackup(SettingsBackup.FORMAT_ID, SettingsBackup.MIGRATION_VERSION,
+            "", "", BackupSettings(), migration)
+        val summary = ImportPreview("", "", emptyList(), null, null, null, null, null, emptyList(),
+            false, false, null, null)
+        fixture.render {
+            com.purebrowser.ui.settings.ImportPreviewDialog(backup, summary, {}, {})
+        }
+        assertTrue(fixture.hasText(R.string.backup_will_restore))
+        assertTrue(fixture.hasText(R.string.backup_tabs))
+        assertTrue(fixture.hasText(R.string.password_import_legacy))
+        assertFalse(fixture.hasText(R.string.package_migration_group_passwords))
+        assertFalse(fixture.hasText(R.string.migration_contents))
+    }
+
     @Test fun fullSuccessOffersViewFileDoneAndDetailsWithoutPartialLists() = ui("full") { fixture ->
         fixture.render(notice)
         assertTrue(fixture.hasText(R.string.settings_exported))
@@ -141,10 +171,15 @@ class SettingsExportResultDialogTest {
         fixture.click(R.string.backup_show_details)
         assertTrue(fixture.hasText(R.string.backup_details))
         assertTrue(fixture.hasText(R.string.backup_backed_up))
-        val expected = SettingsBackup.ALL_GROUPS.mapNotNull { id ->
-            com.purebrowser.ui.settings.settingsGroupTitle(id)?.let { fixture.string(it) }
-        }
-        expected.forEach { assertTrue(it, fixture.hasText(it)) }
+        val expected = listOf(
+            R.string.backup_library, R.string.backup_tabs, R.string.package_migration_group_passwords,
+            R.string.backup_home, R.string.package_migration_group_browser, R.string.ui_ad_filtering,
+            R.string.package_migration_group_scripts, R.string.backup_translation_reading,
+            R.string.migration_group_download_records,
+        ).map(fixture::string)
+        assertEquals(expected, fixture.texts().filter { it in expected })
+        assertFalse(fixture.hasText(R.string.search_engine_web))
+        assertFalse(fixture.hasText(R.string.settings_group_home))
     }
 
     @Test fun partialSuccessListsNotBackedUpBeforeBackedUpAndKeepsViewFileAndDone() = ui("partial") { fixture ->
@@ -156,7 +191,7 @@ class SettingsExportResultDialogTest {
         assertTrue("not backed up heading must come first: $texts", notBackedUp in 0 until backedUp)
         val imageName = fixture.string(com.purebrowser.ui.settings.settingsGroupTitle("imageSearch")!!)
         val webName = fixture.string(R.string.search_engine_web)
-        val passwordName = fixture.string(com.purebrowser.ui.settings.settingsGroupTitle("passwords")!!)
+        val passwordName = fixture.string(R.string.package_migration_group_passwords)
         assertTrue(passwordName in texts)
         assertTrue(webName in texts)
         assertTrue(imageName in texts)
@@ -185,9 +220,9 @@ class SettingsExportResultDialogTest {
         assertTrue(fixture.hasText(R.string.backup_backed_up))
         assertTrue(fixture.hasText(R.string.settings_group_browser))
         assertTrue(fixture.hasText(R.string.settings_group_home))
-        assertTrue(fixture.hasText(R.string.migration_group_library))
-        assertFalse(fixture.hasText(R.string.password_manager))
-        assertFalse(fixture.hasText(R.string.migration_group_scripts))
+        assertTrue(fixture.hasText(R.string.backup_library))
+        assertFalse(fixture.hasText(R.string.package_migration_group_passwords))
+        assertFalse(fixture.hasText(R.string.package_migration_group_scripts))
         assertTrue(fixture.hasText(R.string.backup_view_file))
         assertTrue(fixture.hasText(R.string.backup_done))
     }
@@ -203,7 +238,7 @@ class SettingsExportResultDialogTest {
         assertTrue(fixture.hasText(R.string.search_engine_web))
         assertTrue(fixture.hasText(R.string.settings_group_browser))
         assertTrue(fixture.hasText(R.string.settings_group_home))
-        assertFalse("unselected passwords must not appear", fixture.hasText(R.string.password_manager))
+        assertFalse("unselected passwords must not appear", fixture.hasText(R.string.package_migration_group_passwords))
         assertFalse("unselected imageSearch must not appear", fixture.hasText(R.string.context_search_image))
     }
 }

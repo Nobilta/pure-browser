@@ -5,16 +5,12 @@
 
 ## CI 与本地分工
 
-[CI](../.github/workflows/ci.yml) 在 `main` 推送、PR 和手动触发时执行快速检查、lint、clippy、
-未签名 Release 构建及 DEX / Rust JNI 库检查。
-三个宿主都执行快速检查。Windows 验证 ARM64 Debug 包，Linux 验证 x86_64 Debug 包和 ARM64 Release 包，macOS 当前只运行快速检查。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
+[CI](../.github/workflows/ci.yml) 在 `pull_request` 时先通过 `detect` 作业判断改动范围，纯文档 PR 仅执行 `docs-only` 快速校验；在 `main` 推送与手动触发时跳过范围检测，始终执行完整构建校验（避免文档提交绕过 `release/gate.py`），在 `ubuntu-24.04`、`macos-15`（Apple Silicon）和 `windows-latest` 上并行执行快速检查，并由 Linux 执行 x86_64 Debug 包、lint、clippy、未签名 Release 构建及 DEX / Rust JNI 库检查（Windows 验证 ARM64 Debug 包，macOS 仅运行快速检查并跳过 NDK 下载）。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
 
-Linux 对普通版、接收版和过渡版分别执行 `:app:assembleRelease` 和 `:app:lintRelease`。CI 将 `-Ppure.migrationReceiver=true` 构建的未签名接收版单独暂存为 `new-browser.apk`，通过 `-Ppure.migrationApk` 传给过渡版，再逐字节比对 `assets/new-browser.apk` 与接收版。
+0.27.0 过渡包与 0.99.0 接收包已完成发布并冻结于 `v0.27.0` 发行版，主分支不再构建过渡包或接收包。Linux CI 仅对当前正式版 `app-release-unsigned.apk` 执行 `verify_public_entry`、`require_source` 与 `verify_apk_libraries`，对照当前提交的构建输入摘要，检查包名版本、DEX、16 KiB ELF 对齐与 `lib/arm64-v8a/libbrowser_native.so`。`release/bridge.py` 仅保留 `--verify-frozen` 用于在普通正式版发布时核验从 `v0.27.0` 拉取的原样 `update.json`。
+`require_source` 同时核对最终 APK 的全部 `assets/` 条目：除来源资产外，公共生成例外只有 `build-source.json`、AGP 的 `dexopt/baseline.prof` 与 `dexopt/baseline.profm`。复制资产和计算工作区源码摘要时都需要有效的 Git 工作区。若 `git check-ignore` 返回 0（有匹配）或 1（无匹配）以外的状态，或 `app/src/main/assets` 下有被忽略的未跟踪文件，构建会中止。
 
-[verify_entry](../release/bridge.py) 核对三个包的包名、版本和清单。普通版版本取自 `app/build.gradle.kts` 的 `newVersionName` 和 `newVersionCode`，接收版固定为 0.99.0（115），过渡版固定为 0.27.0（115）。只有接收版和过渡版声明 `PackageMigrationActivity` 和 `com.purebrowser.permission.MIGRATE`。Linux CI 对正式版、接收版和过渡版逐一执行 `verify_entry`、`require_source` 与 `verify_apk_libraries`，对照当前提交的构建输入摘要，检查 DEX、16 KiB ELF 对齐及原生库，并逐字节比较三包的 `lib/arm64-v8a/libbrowser_native.so`。
-`require_source` 同时核对最终 APK 的全部 `assets/` 条目：除来源资产外，公共生成例外只有 `build-source.json`、AGP 的 `dexopt/baseline.prof` 与 `dexopt/baseline.profm`，仅过渡包另含 `new-browser.apk`。复制资产和计算工作区源码摘要时都需要有效的 Git 工作区。若 `git check-ignore` 返回 0（有匹配）或 1（无匹配）以外的状态，或 `app/src/main/assets` 下有被忽略的未跟踪文件，构建会中止。
-
-本地 `./build-and-test.sh --release` 运行普通版 `:app:lintDebug` 和 `:app:lintRelease`，`release/bridge.py` 对接收版和过渡版运行 `:app:lintRelease` 并核验三包签名。正式签名和设备回归在本地完成。CI 不持有签名密钥，也不自动发布正式版本。
+本地 `./build-and-test.sh --release` 运行 `:app:lintRelease` 与 `:app:optimizeReleaseApk`。`release/prepare.py --deliver-to` 在目标文件系统上校验临时副本的签名、对齐、源码、原生库、DEX、入口与版本，全部通过后原子替换交付 APK，并用这次结果生成本地附件。正式签名和设备回归在本地完成。CI 不持有签名密钥，也不自动发布正式版本。
 快速检查包含发布工具的 Python 单元测试；推送标签不会触发当前 CI，也不会自动生成 Release。
 本地维护分支为 `master`，远程发布分支和 CI 监听分支为 `main`。
 发布说明随发行流程维护：先在 Git 外准备公开变化正文，由 `release/prepare.py` 添加 APK 版本标题并生成附件，发布成功后归入[更新日志](changelog.md)。这样日志对应已经可下载的正式版本。
@@ -61,11 +57,11 @@ keyPassword=填写私钥密码
 普通版的公开正文放在 Git 忽略的 `outputs/release/changes.txt`，版本标题由 `release/prepare.py` 的 `compose_notes` 添加。`./build-and-test.sh --release` 最后调用 `prepare.py` 时没有传入正文，生成的 `release-notes.md` 只有标题。完成候选包构建后，用下列本地命令写入已核对的正文并检查附件。每次替换 APK 或修改正文后重新准备。
 
 ```bash
-python3 release/cnb.py prepare --apk PureBrowser-v1.0.0-release.apk --release-notes outputs/release/changes.txt
-python3 release/prepare.py --apk PureBrowser-v1.0.0-release.apk --verify-prepared
+python3 release/cnb.py prepare --apk PureBrowser-v<版本>-release.apk --release-notes outputs/release/changes.txt
+python3 release/prepare.py --apk PureBrowser-v<版本>-release.apk --verify-prepared
 ```
 
-`--verify-prepared` 校验正式包和配套元数据。另对照 `release-notes.md`、`cnb/latest.json` 和 `cnb/upload-plan.json` 的正文及附件信息。首次迁移的三包与冻结材料检查见[发布步骤](#发布步骤)。
+`--verify-prepared` 校验正式包和配套元数据。另对照 `release-notes.md`、`cnb/latest.json` 和 `cnb/upload-plan.json` 的正文及附件信息。历史迁移与冻结清单核验见[发布步骤](#发布步骤)。
 
 以下命令访问 CNB，仅查询发布条件。
 
@@ -113,37 +109,43 @@ python3 release/cnb.py verify-public
 
 ## 发布步骤
 
-**首发三包校验。** [verify_packages](../release/bridge.py) 只接受普通版 `com.purebrowser 1.0.0/116`、接收版 `com.purebrowser 0.99.0/115`、过渡版 `com.mybrowser 0.27.0/115`。三包的构建来源、签名和 ARM64 原生库须一致。后续单独更新普通版时，使用 `release/prepare.py` 校验当期版本，旧更新入口沿用 `release/bridge.py --verify-frozen` 校验冻结材料。
+### 常规普通版发布
 
-**首发构建。** 过渡版内置 `receiverVersionName` 0.99.0（`receiverVersionCode` 115），接收版不单独发布。独立 1.0.0 不含接收入口或启动探测。首发前按[包名迁移](testing.md#包名迁移)验证从接收版覆盖升级、先装正式版后手动恢复和全新安装。
+0.27.0 过渡版与 1.0.0 首发均已公开；后续日常发版只需构建与发布普通版，并复用 GitHub 上已公开的 `v0.27.0` 冻结过渡清单：
 
-1. 在 `app/build.gradle.kts` 更新 `newVersionName` 和 `newVersionCode`。普通版本使用二段或三段数字，两个版本值均须递增。首次分别为过渡版 0.27.0（115）、新版 1.0.0（116）。
-2. 运行 `./build-and-test.sh --release` 构建签名普通包并做相关设备回归。仅在准备首次过渡版时，继续运行 `python3 release/bridge.py --apk PureBrowser-v1.0.0-release.apk`。它比较签名和内置 APK 的全部字节，并在 `outputs/release/legacy/` 生成旧版清单和专用的迁移说明。按[配置 CNB 发行仓库](#配置-cnb-发行仓库)准备正式版正文与附件。首发时再运行 `python3 release/bridge.py --verify-frozen outputs/release/legacy --bridge PureBrowser-v0.27.0-migration.apk`，核验旧版清单与过渡版的摘要和长度。该命令不检查内嵌接收版与正式版的构建来源。
-3. 从本地 `master` 提交并推送到远程 `main`，等待该提交通过 CI。用 `gh auth login` 或环境变量 `GH_TOKEN` 完成 GitHub CLI 认证。草稿脚本需要读取提交、CI 记录和已发布附件，并能创建 Release。脚本要求工作区已提交、源码 HEAD 等于远程 main、最新 main CI 成功，并核对 APK 版本递增和签名一致。APK 内签名保护的 `build-source.json` 保存构建输入摘要，门禁会对比选定提交，防止同版本旧包借用新提交的 CI 结果。文档变化不影响摘要，应用源码、资源、依赖锁与构建脚本变化必须重新构建。
-4. 首次发布先创建 GitHub **过渡版草稿**。
-
-   ```bash
-   bash release/publish.sh --bridge PureBrowser-v1.0.0-release.apk
-   ```
-
-   核对附件和说明，在 GitHub 将 `v0.27.0` 发布为稳定版并永久保留。同步环境中的 `gh` 也需认证并能读取 GitHub Release 和附件。另设置具有 `projects` 权限的 `GITEE_TOKEN`，将这一版同步到原 Gitee 仓库，保持它为该仓库最新的稳定版。
+1. 在 `app/build.gradle.kts` 递增 `newVersionName`（二段或三段数字）和 `newVersionCode`。
+2. 运行 `./build-and-test.sh --release` 构建签名普通包并完成受影响设备回归，按[配置 CNB 发行仓库](#配置-cnb-发行仓库)写入 `outputs/release/changes.txt` 并执行 `release/cnb.py prepare` 与 `release/prepare.py --verify-prepared`。
+3. 从本地 `master` 提交并推送到远程 `main`，等待该提交通过 CI。用 `gh auth login` 或 `GH_TOKEN` 完成 GitHub CLI 认证；发布门禁要求工作区已提交、`HEAD` 等于远程 `main`、最新 `main` CI 成功，并核对 APK 内签名保护的 `build-source.json` 摘要、版本递增与签名一致（文档变化不影响摘要，应用源码、资源、依赖锁与构建脚本变化必须重新构建）。
+4. 创建 GitHub **普通版草稿**：
 
    ```bash
-   bash release/sync-gitee.sh --bridge
+   bash release/publish.sh PureBrowser-v<版本>-release.apk outputs/release/changes.txt
    ```
 
-   同步脚本要求 GitHub 的 `isDraft` 和 `isPrerelease` 均为 `false`，直接下载该标签的 `PureBrowser-v0.27.0-migration.apk`、`update.json` 和 `MIGRATION-SHA256SUMS`。`bridge.py --verify-frozen` 校验清单、校验文件和 APK 的实际长度与 SHA-256。新建 Gitee Release 时正文取自清单的 `releaseNotes`。已有 Release 会在任何附件上传前核对 `tag_name` 为 `v0.27.0` 且 `prerelease` 为 `false`，冲突即停止，不修改远端。重复同步时只补传缺失的附件，同名附件下载后逐字节比较，内容不同即停止。
+   脚本自动从 GitHub 已公开的 `v0.27.0` Release 下载冻结的 `update.json` 与 `MIGRATION-SHA256SUMS`，经 `release/bridge.py --verify-frozen` 核验后，在发布门禁通过后、创建草稿前再次核对远程 `main` 与本次提交。若分支已前进则停止，否则将当次 APK、`SHA256SUMS` 与原始过渡 `update.json` 一并加入草稿。核对目标提交、标签、正文和附件后，在 GitHub 点击 **Publish release** 并设为 **latest**。
+5. 按 `release/cnb.py prepare` 生成的上传计划，在 CNB 创建具体版本草稿并上传同一普通 APK、校验文件和说明；验证匿名下载成功后，更新固定 `update-channel/latest.json`。不向原 Gitee 仓库上传普通新版，保持其最新稳定版永久为 `v0.27.0`。
 
-5. 复核本地准备时使用的 `outputs/release/changes.txt`，然后创建 **普通版草稿**。首发正文说明迁移完成后还需将内置接收版 `0.99.0` 更新至正式版 `1.0.0`。首次将下面的版本号替换为 1.0.0，以后每次用当次版本。
+### 已完成的 0.27.0 / 1.0.0 首发迁移归档
 
-   ```bash
-   bash release/publish.sh PureBrowser-v版本号-release.apk outputs/release/changes.txt
-   ```
+首发三包（普通版 `1.0.0/116`、内嵌接收版 `0.99.0/115`、过渡版 `0.27.0/115`，首发时由历史版 `release/bridge.py` 校验构建来源、签名和 ARM64 原生库一致）已完成公开发布。若需复核或补同步已冻结的 `v0.27.0` 材料：
 
-   普通版草稿包含当次 APK、`SHA256SUMS` 和固定过渡版的原始 `update.json`。GitHub 的普通版正文来自当次公开变化。过渡版正文和旧客户端内的提示只说明迁移。核对目标提交、标签、正文和附件，然后在 GitHub 点击 **Publish release** 并设为 **latest**。
-6. 按 `release/cnb.py prepare` 生成的上传计划，在 CNB 创建具体版本草稿并上传同一普通 APK、校验文件和说明；公开版本、匿名附件验证成功后，最后更新固定版本清单。当前不要把普通新版上传原 Gitee，保持其最新稳定版为过渡版。
+先下载冻结清单和校验文件，在本地验证两者一致。
 
-发布脚本支持 `PYTHON` 和 `GH` 指定可执行文件。Gitee 只在首发迁移时使用 `sync-gitee.sh --bridge`；脚本拒绝普通版的 Gitee 同步。首发以后的普通发布复用 GitHub 上已经公开的过渡清单，无需构建过渡包。
+```bash
+gh release download v0.27.0 --repo Nobilta/pure-browser --dir outputs/release/legacy --pattern update.json --pattern MIGRATION-SHA256SUMS
+python3 release/bridge.py --verify-frozen outputs/release/legacy
+```
+
+如需额外核对历史 APK 的长度和摘要，使用同一发行版的原始文件。
+
+```bash
+gh release download v0.27.0 --repo Nobilta/pure-browser --dir outputs/release/legacy --pattern PureBrowser-v0.27.0-migration.apk
+python3 release/bridge.py --verify-frozen outputs/release/legacy --bridge outputs/release/legacy/PureBrowser-v0.27.0-migration.apk
+```
+
+- 过渡版同步原 Gitee 仓库（仅限已公开且非草稿/非预发布的 `v0.27.0` 标签，需设置具备 `projects` 权限的 `GITEE_TOKEN`）：`bash release/sync-gitee.sh --bridge`（脚本拒绝普通版的 Gitee 同步，重复同步仅补传缺失附件并对同名附件逐字节核对）。
+
+发布脚本支持 `PYTHON` 和 `GH` 指定可执行文件。
 
 ## 发布后
 
@@ -153,4 +155,4 @@ python3 release/cnb.py verify-public
 用同签名的较旧测试包检查真实下载、来源授权、覆盖安装和数据保留。
 验收覆盖实际安装完成和原有数据保留；仅观察到提示或安装器时，按实际完成环节报告范围。临时包仅用于本地验证。
 
-安装包、更新附件和原始日志留在 Git 外。本地只保留最新新版与过渡版交付 APK 和必要验证记录。
+安装包、更新附件和原始日志留在 Git 外。本地只保留当前签名正式版交付 APK 和必要验证记录。临时下载的历史过渡包在核验后移除。

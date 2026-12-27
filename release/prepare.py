@@ -5,9 +5,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 from source import require_source
 
@@ -203,7 +205,27 @@ def write_attachment(path, text):
         temporary.unlink(missing_ok=True)
 
 
-def prepare(apk, output, notes_file=None):
+def prepare(apk, output, notes_file=None, *, deliver_to=None):
+    if deliver_to is not None:
+        # Check the copy on the destination filesystem before atomically publishing it.
+        with tempfile.TemporaryDirectory(dir=deliver_to.parent) as staging:
+            candidate = Path(staging) / deliver_to.name
+            shutil.copyfile(apk, candidate)
+            details = inspect_delivery(candidate, notes_file)
+            candidate.replace(deliver_to)
+        apk = deliver_to
+    else:
+        details = inspect_delivery(apk, notes_file)
+    output.mkdir(parents=True, exist_ok=True)
+    notes_path = output / 'release-notes.md'
+    write_attachment(notes_path, details.pop('notes'))
+    write_attachment(output / 'SHA256SUMS', f"{details['sha256']}  {apk.name}\n")
+    details.update(apk=str(apk), releaseNotes=str(notes_path))
+    write_attachment(output / 'package-info.json', json.dumps(details, indent=2) + '\n')
+    return details
+
+
+def inspect_delivery(apk, notes_file):
     if not apk.is_file() or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,150}\.apk', apk.name):
         raise ValueError('Choose the signed delivery APK with a filename safe for release assets')
     size = apk.stat().st_size
@@ -228,16 +250,9 @@ def prepare(apk, output, notes_file=None):
         raise ValueError('Release notes exceed 12,000 characters')
     if apk.name != f'PureBrowser-v{version}-release.apk' or not re.fullmatch(r'(?:0|[1-9][0-9]{0,8})(?:\.(?:0|[1-9][0-9]{0,8})){1,2}', version):
         raise ValueError('Expected a numeric release tag and its matching APK filename')
-    output.mkdir(parents=True, exist_ok=True)
-    # Written for publish.sh to upload: this composed body is what the release page shows.
-    notes_path = output / 'release-notes.md'
-    write_attachment(notes_path, release_notes)
-    write_attachment(output / 'SHA256SUMS', f'{checksum}  {apk.name}\n')
-    details = {'buildIdentity': identity, 'apk': str(apk), 'sha256': checksum, 'signerSha256': signer, 'tag': 'v' + version,
-               'size': size, 'versionCode': code, 'versionName': version, 'minSdk': min_sdk, 'abi': 'arm64-v8a',
-               'releaseNotes': str(notes_path)}
-    write_attachment(output / 'package-info.json', json.dumps(details, indent=2) + '\n')
-    return details
+    return {'buildIdentity': identity, 'sha256': checksum, 'signerSha256': signer, 'tag': 'v' + version,
+            'size': size, 'versionCode': code, 'versionName': version, 'minSdk': min_sdk, 'abi': 'arm64-v8a',
+            'notes': release_notes}
 
 
 def verify_prepared(apk, output, *, require_notes_body=False):
@@ -302,6 +317,8 @@ def main():
     parser.add_argument('--output', type=Path, default=ROOT / 'outputs/release')
     parser.add_argument('--release-notes', type=Path,
                         help='public change list without a version heading; omit for a local test build')
+    parser.add_argument('--deliver-to', type=Path,
+                        help='verify a staged copy and replace the delivery APK on success')
     parser.add_argument('--verify-prepared', action='store_true',
                         help='verify existing mirror attachments against the signed APK')
     parser.add_argument('--require-notes-body', action='store_true',
@@ -318,7 +335,8 @@ def main():
             verify_prepared(args.apk, args.output, require_notes_body=args.require_notes_body)
             print('Prepared release attachments match the signed APK')
             return
-        details = prepare(args.apk.resolve(), args.output.resolve(), args.release_notes)
+        details = prepare(args.apk.resolve(), args.output.resolve(), args.release_notes,
+                          deliver_to=args.deliver_to.absolute() if args.deliver_to else None)
     except (ValueError, OSError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         parser.exit(1, 'Release preparation failed: ' + str(error) + '\n')
     print(json.dumps(details, ensure_ascii=False, indent=2))

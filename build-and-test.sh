@@ -20,9 +20,9 @@ case "$build_mode" in
     *) echo "Unknown build mode: $build_mode" >&2; exit 1 ;;
 esac
 [[ $# -le 1 ]] || { echo "Use one build mode" >&2; exit 1; }
-BUILD_TASKS=(:app:testBrowserAssets :app:testDebugUnitTest)
+BUILD_TASKS=(:app:testBrowserAssets :app:testDebugUnitTestFast)
 if [[ "$build_mode" == "--release" ]]; then
-    BUILD_TASKS+=(:app:lintDebug :app:lintRelease :app:optimizeReleaseApk)
+    BUILD_TASKS+=(:app:lintRelease :app:optimizeReleaseApk)
 elif [[ "${INSTALL:-0}" == "1" ]]; then
     echo "INSTALL=1 requires --release" >&2
     exit 1
@@ -60,17 +60,6 @@ fi
 export PYTHONUTF8=1
 export PYTHONIOENCODING=utf-8
 
-# Git Bash has no shasum, and minimal Linux images may lack it too; Python is already required.
-sha256_of() {
-    if command -v sha256sum >/dev/null 2>&1; then
-        sha256sum "$1" | awk '{print $1}'
-    elif command -v shasum >/dev/null 2>&1; then
-        shasum -a 256 "$1" | awk '{print $1}'
-    else
-        "$PYTHON" -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1"
-    fi
-}
-
 require_command java
 require_command cargo
 require_command rustup
@@ -80,39 +69,103 @@ require_command npm
 echo "检查中英文提示资源..."
 "$PYTHON" validation/check-localization.py
 
-echo "运行发布工具测试..."
-"$PYTHON" -m unittest discover -s release -p 'test_*.py'
-
-echo "运行主机工具脚本测试..."
-"$PYTHON" -m unittest discover -s scripts -p 'test_*.py'
-
-echo "运行设备验证工具的宿主测试..."
-"$PYTHON" -m unittest discover -s validation/tools -p 'test_*.py'
-
 java_version="$(java -version 2>&1 | sed -n '1s/.*version \"\([^\"]*\)\".*/\1/p' | tr -d '\r')"
 echo "Java: ${java_version:-unknown}"
 echo "Rust: $(rustc --version)"
 
-ndk_path="$(bash "$SCRIPT_DIR/rust/resolve-android-ndk.sh" "$SCRIPT_DIR" | tr -d '\r')"
-export ANDROID_NDK_HOME="$ndk_path"
-echo "NDK: $ANDROID_NDK_HOME"
-
-if [[ "${SKIP_RUST_TARGET_CHECK:-0}" != "1" ]] && ! rustup target list --installed | tr -d '\r' | grep -qx 'aarch64-linux-android'; then
-    rustup target add aarch64-linux-android
-fi
-
-echo "运行 Rust 格式/测试/clippy..."
-(
-    cd "$SCRIPT_DIR/rust"
-    cargo fmt --all -- --check
-)
-cargo test --locked --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --all
 if [[ "$build_mode" == "--release" ]]; then
-    cargo clippy --locked --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --workspace --all-targets -- -D warnings
+    ndk_path="$(bash "$SCRIPT_DIR/rust/resolve-android-ndk.sh" "$SCRIPT_DIR" | tr -d '\r')"
+    export ANDROID_NDK_HOME="$ndk_path"
+    echo "NDK: $ANDROID_NDK_HOME"
+
+    if [[ "${SKIP_RUST_TARGET_CHECK:-0}" != "1" ]] && ! rustup target list --installed | tr -d '\r' | grep -qx 'aarch64-linux-android'; then
+        rustup target add aarch64-linux-android
+    fi
 fi
+
+# Run independent Python host suites and Rust checks concurrently while keeping ordered logs.
+# `validation/tools` stays in the foreground because POSIX shells set SIGINT=SIG_IGN on
+# background jobs (`&`), which would break its stage-interrupt signal tests.
+tmp_logs="$(mktemp -d "${TMPDIR:-/tmp}/pure-check-XXXXXX")"
+pid_release=""
+pid_rust=""
+pid_tools_media=""
+kill_tree() {
+    local target="$1"
+    local child
+    for child in $(ps -o pid= -o ppid= 2>/dev/null | awk -v p="$target" '$2 == p { print $1 }'); do
+        kill_tree "$child"
+    done
+    if command -v taskkill >/dev/null 2>&1 && [[ -r "/proc/$target/winpid" ]]; then
+        local winpid
+        winpid="$(tr -d '\r\n' < "/proc/$target/winpid" 2>/dev/null || true)"
+        [[ -n "$winpid" ]] && taskkill //PID "$winpid" //T //F >/dev/null 2>&1 || true
+    fi
+    kill "$target" 2>/dev/null || true
+}
+cleanup_parallel() {
+    for pid in "$pid_release" "$pid_rust" "$pid_tools_media"; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill_tree "$pid"
+            wait "$pid" 2>/dev/null || true
+        fi
+    done
+    rm -rf "$tmp_logs" 2>/dev/null || true
+}
+trap cleanup_parallel EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+echo "并行运行 Python 宿主测试与 Rust 格式/测试/clippy..."
+("$PYTHON" -m unittest discover -s release -p 'test_*.py' >"$tmp_logs/release.log" 2>&1) & pid_release=$!
+(cd "$SCRIPT_DIR/validation/tools" && "$PYTHON" -m unittest test_settings_media_regressions.py >"$tmp_logs/tools-media.log" 2>&1) & pid_tools_media=$!
+(
+    (cd "$SCRIPT_DIR/rust" && cargo fmt --all -- --check) &&
+    cargo test --locked --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --all &&
+    if [[ "$build_mode" == "--release" ]]; then
+        cargo clippy --locked --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --workspace --all-targets -- -D warnings
+    fi
+) >"$tmp_logs/rust.log" 2>&1 & pid_rust=$!
+
+failed=0
+echo "--- scripts tests ---"
+"$PYTHON" -m unittest discover -s scripts -p 'test_*.py' || { failed=1; echo "FAIL: scripts tests" >&2; }
+echo "--- validation/tools tests ---"
+(
+    cd "$SCRIPT_DIR/validation/tools"
+    tools_tests=()
+    for f in test_*.py; do
+        [[ "$f" == "test_settings_media_regressions.py" ]] && continue
+        tools_tests+=("$f")
+    done
+    "$PYTHON" -m unittest "${tools_tests[@]}"
+) || { failed=1; echo "FAIL: validation/tools tests" >&2; }
+
+wait "$pid_tools_media" || { failed=1; echo "FAIL: validation/tools (settings/media)" >&2; }
+pid_tools_media=""
+wait "$pid_release" || { failed=1; echo "FAIL: release tests" >&2; }
+pid_release=""
+wait "$pid_rust" || { failed=1; echo "FAIL: rust checks" >&2; }
+pid_rust=""
+
+echo "--- validation/tools (settings/media) ---"
+cat "$tmp_logs/tools-media.log"
+echo "--- release tests ---"
+cat "$tmp_logs/release.log"
+echo "--- rust checks ---"
+cat "$tmp_logs/rust.log"
+[[ "$failed" -eq 0 ]] || exit 1
 
 echo "运行 Android 检查（${build_mode}）..."
-./gradlew "${BUILD_TASKS[@]}" --console=plain
+gradle_extra=()
+if [[ -n "${GRADLE_ARGS:-}" ]]; then
+    read -r -a gradle_extra <<< "$GRADLE_ARGS"
+fi
+if [[ "${#gradle_extra[@]}" -gt 0 ]]; then
+    ./gradlew "${gradle_extra[@]}" "${BUILD_TASKS[@]}" --console=plain
+else
+    ./gradlew "${BUILD_TASKS[@]}" --console=plain
+fi
 if [[ "$build_mode" == "--quick" ]]; then
     echo "快速检查完成。交付前运行 ./build-and-test.sh --release。"
     exit 0
@@ -126,19 +179,8 @@ fi
 
 version="$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8"))["elements"][0]["versionName"])' "$SCRIPT_DIR/app/build/outputs/apk/release/output-metadata.json" | tr -d '\r')"
 delivery="$SCRIPT_DIR/PureBrowser-v${version}-release.apk"
-signer="$("$PYTHON" "$SCRIPT_DIR/scripts/androidhost.py" apksigner | tr -d '\r')"
-"$signer" verify --verbose "$apk"
-"$PYTHON" "$SCRIPT_DIR/release/prepare.py" --apk "$apk" --verify-apk
-
-# Publish only after verification, so an unsigned or misaligned build cannot replace a usable delivery.
-cp "$apk" "$delivery.tmp"
-mv -f "$delivery.tmp" "$delivery"
-size="$(wc -c < "$delivery" | tr -d ' \r')"
-hash="$(sha256_of "$delivery")"
-echo "Release APK: $delivery"
-echo "大小: ${size} bytes"
-echo "SHA-256: $hash"
-"$PYTHON" release/prepare.py --apk "$delivery"
+# Verify the staged bytes once before replacing the last usable delivery.
+"$PYTHON" release/prepare.py --apk "$apk" --deliver-to "$delivery"
 
 if [[ "${INSTALL:-0}" == "1" ]]; then
     bash "$SCRIPT_DIR/scripts/install-apk.sh" "$delivery"

@@ -48,7 +48,7 @@ class App : Application() {
 
 
     /** Process-scoped so Activity recreation never cancels an in-flight download. */
-    val downloadHandler by lazy { DownloadHandler(applicationContext) }
+    val downloadHandler by lazy { DownloadHandler(applicationContext, loadAsync = true) }
     // Cleanup outlives both configuration changes and closing/reopening the window.
     val privacyMode by lazy { com.purebrowser.privacy.PrivacyMode(this) }
     lateinit var castController: com.purebrowser.dlna.CastController
@@ -202,7 +202,7 @@ class App : Application() {
         filterController = FilterController(applicationContext)
         // Parsing happens off the main thread; shouldBlock() is a no-op until it lands.
         filterSubscriptions = FilterSubscriptions(applicationContext, filterController)
-        if (!BuildConfig.MIGRATION_BRIDGE) appScope.launch {
+        appScope.launch {
             filterController.enabled.collectLatest { enabled ->
                 if (enabled) filterSubscriptions.updateMissing()
             }

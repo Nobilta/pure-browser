@@ -29,15 +29,28 @@ object EncryptedBackup {
         encode(SettingsBackupCodec.encodeRoot(backup, streamingLibrary = true), password, it)
     }.toString(Charsets.UTF_8.name())
 
+    internal fun encodeForTest(
+        backup: SettingsBackup,
+        password: CharArray,
+        deriveKey: (CharArray, ByteArray) -> javax.crypto.SecretKey,
+    ): String = ByteArrayOutputStream().also {
+        encode(SettingsBackupCodec.encodeRoot(backup, streamingLibrary = true), password, it, deriveKey)
+    }.toString(Charsets.UTF_8.name())
+
     /**
      * Writes the envelope straight to [out]: the document is streamed into the cipher and the
      * ciphertext is base64 encoded as it is produced, so neither is ever held whole. The header
      * precedes the payload so a reader can decrypt while it streams.
      */
-    private fun encode(root: JSONObject, password: CharArray, out: OutputStream) {
+    private fun encode(
+        root: JSONObject,
+        password: CharArray,
+        out: OutputStream,
+        deriveKey: (CharArray, ByteArray) -> javax.crypto.SecretKey = PasswordCrypto::derive,
+    ) {
         val salt = PasswordCrypto.salt()
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.ENCRYPT_MODE, PasswordCrypto.derive(password, salt))
+        cipher.init(Cipher.ENCRYPT_MODE, deriveKey(password, salt))
         cipher.updateAAD(PURPOSE.toByteArray(Charsets.UTF_8))
         out.write(
             """{"format":"$FORMAT","version":1,"salt":"${PasswordCrypto.encode(salt)}","iv":"${PasswordCrypto.encode(cipher.iv)}","data":""""
@@ -66,8 +79,21 @@ object EncryptedBackup {
     }
 
     /** Authenticate before parsing. A provider can change its bytes between opens, even at equal length. */
-    fun decode(open: () -> InputStream, password: CharArray): SettingsBackup {
-        val key = ImportKey(password)
+    fun decode(open: () -> InputStream, password: CharArray): SettingsBackup =
+        decodeInternal(open, password, PasswordCrypto::derive)
+
+    internal fun decodeForTest(
+        text: String,
+        password: CharArray,
+        deriveKey: (CharArray, ByteArray) -> javax.crypto.SecretKey,
+    ): SettingsBackup = decodeInternal({ text.byteInputStream() }, password, deriveKey)
+
+    private fun decodeInternal(
+        open: () -> InputStream,
+        password: CharArray,
+        deriveKey: (CharArray, ByteArray) -> javax.crypto.SecretKey,
+    ): SettingsBackup {
+        val key = ImportKey(password, deriveKey)
         val hashes = ArrayList<ByteArray>()
         // A data-first envelope needs one header-only scan before the two decryptions.
         fun authenticate(): Boolean = open().use { input ->
@@ -152,7 +178,10 @@ object EncryptedBackup {
         }
     }
 
-    private class ImportKey(private val password: CharArray) {
+    private class ImportKey(
+        private val password: CharArray,
+        private val deriveKey: (CharArray, ByteArray) -> javax.crypto.SecretKey = PasswordCrypto::derive,
+    ) {
         var header: Pair<String, String>? = null
             private set
         private lateinit var key: javax.crypto.SecretKey
@@ -160,7 +189,7 @@ object EncryptedBackup {
         fun forHeader(salt: String, iv: String): javax.crypto.SecretKey {
             val current = salt to iv
             if (header == null) {
-                key = PasswordCrypto.derive(password, PasswordCrypto.decode(salt))
+                key = deriveKey(password, PasswordCrypto.decode(salt))
                 header = current
             } else require(header == current) { "The backup file changed while it was read" }
             return key

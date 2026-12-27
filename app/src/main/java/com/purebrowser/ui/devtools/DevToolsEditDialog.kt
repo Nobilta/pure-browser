@@ -147,11 +147,13 @@ internal fun DevToolsEditDialog(
     onRemove: (suspend () -> PageResult<Unit>)? = null,
     onApplied: () -> Unit,
     onDismiss: () -> Unit,
+    largeEditThreshold: Int = DevToolsBudgets.LARGE_VALUE_EDIT_CHARS,
+    largePageSize: Int = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS,
 ) {
     var name by remember(initialName, initialValue) { mutableStateOf(initialName.orEmpty()) }
-    val pageSize = DevToolsBudgets.LARGE_VALUE_PAGE_CHARS
+    val pageSize = largePageSize
     var large by remember(initialName, initialValue) { mutableStateOf(
-        if (initialValue.length > DevToolsBudgets.LARGE_VALUE_EDIT_CHARS)
+        if (initialValue.length > largeEditThreshold)
             LargeTextEditSession(initialValue, pageSize) else null
     ) }
     var page by remember(initialName, initialValue) { mutableIntStateOf(0) }
@@ -221,7 +223,7 @@ internal fun DevToolsEditDialog(
             pageCount = count
             val globalStart = (fieldStart + updated.selection.start).coerceIn(0, session.length)
             val globalEnd = (fieldStart + updated.selection.end).coerceIn(0, session.length)
-            if (session.length <= DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) {
+            if (session.length <= largeEditThreshold) {
                 val full = session.toString()
                 large = null
                 page = 0
@@ -234,7 +236,7 @@ internal fun DevToolsEditDialog(
             loadPage(session, target, globalStart, globalEnd)
             return
         }
-        if (updated.text.length > DevToolsBudgets.LARGE_VALUE_EDIT_CHARS) {
+        if (updated.text.length > largeEditThreshold) {
             val created = LargeTextEditSession(updated.text, pageSize)
             large = created
             page = 0

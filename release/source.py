@@ -29,7 +29,7 @@ ROOT_FILES = {'build.gradle.kts', 'settings.gradle.kts', 'settings-gradle.lockfi
 def is_input(name):
     if name.startswith('app/src/main/jniLibs/'):
         return False
-    if name in ROOT_FILES or name.startswith(('gradle/', 'app/src/main/', 'app/src/regular/', 'app/src/migration/')):
+    if name in ROOT_FILES or name.startswith(('gradle/', 'app/src/main/')):
         return True
     if name.startswith('rust/'):
         parts = name.split('/', 2)
@@ -40,7 +40,7 @@ def is_input(name):
 
 def working_names(root):
     files = {name for name in ROOT_FILES if (root / name).is_file()}
-    for base in ('app/src/main', 'app/src/regular', 'app/src/migration', 'gradle', 'rust'):
+    for base in ('app/src/main', 'gradle', 'rust'):
         for directory, children, names in os.walk(root / base):
             children[:] = [name for name in children if name not in {'target', '.git'}]
             for name in names:
@@ -186,7 +186,10 @@ def main():
         parser.error('--output and --abi are required unless --list-browser-assets is used')
     args.output.mkdir(parents=True, exist_ok=True)
     identity = {'schema': 1, 'sourceSha256': fingerprint(), 'abi': args.abi}
-    (args.output / 'build-source.json').write_text(json.dumps(identity, sort_keys=True) + '\n', encoding='utf-8')
+    target = args.output / 'build-source.json'
+    payload = json.dumps(identity, sort_keys=True) + '\n'
+    if not target.is_file() or target.read_text(encoding='utf-8') != payload:
+        target.write_text(payload, encoding='utf-8')
 
 
 if __name__ == '__main__':

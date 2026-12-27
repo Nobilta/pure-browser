@@ -64,7 +64,7 @@ impl ResourceType {
 }
 
 /// Where a rule's pattern is allowed to sit inside the URL.
-#[derive(Copy, Clone, PartialEq, Eq, Debug)]
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
 pub enum Anchor {
     /// `||example.com/x` -- match at a domain boundary.
     Domain,
@@ -74,7 +74,58 @@ pub enum Anchor {
     None,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Safe built-in noop responses for `$redirect=` and `$redirect-rule=`.
+/// Ordinals 2..=14 match the JNI action codes returned by `nativeMatchAction`.
+#[derive(Copy, Clone, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum RedirectResource {
+    NoopJs = 2,
+    NoopText = 3,
+    NoopCss = 4,
+    NoopHtml = 5,
+    PixelGif = 6,
+    PixelPng2x2 = 7,
+    NoopJson = 8,
+    NoopVast3 = 9,
+    PixelPng3x2 = 10,
+    PixelPng32x32 = 11,
+    NoopVast2 = 12,
+    NoopVast4 = 13,
+    NoopVmap1 = 14,
+}
+
+impl RedirectResource {
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let base = raw.split(':').next().unwrap_or(raw).trim();
+        match base {
+            "noopjs" | "noop.js" => Some(Self::NoopJs),
+            "nooptext" | "noop.txt" | "empty" => Some(Self::NoopText),
+            "noopcss" | "noop.css" => Some(Self::NoopCss),
+            "noopframe" | "noop.html" | "subdocument" => Some(Self::NoopHtml),
+            "1x1.gif" | "1x1-transparent.gif" => Some(Self::PixelGif),
+            "2x2.png" | "2x2-transparent.png" => Some(Self::PixelPng2x2),
+            "3x2.png" => Some(Self::PixelPng3x2),
+            "32x32.png" => Some(Self::PixelPng32x32),
+            "noopjson" | "noop.json" => Some(Self::NoopJson),
+            "noopvast" | "noopvast-3.0" => Some(Self::NoopVast3),
+            "noopvast-2.0" => Some(Self::NoopVast2),
+            "noopvast-4.0" => Some(Self::NoopVast4),
+            "noopvmap-1.0" => Some(Self::NoopVmap1),
+            _ => None,
+        }
+    }
+}
+
+/// Safe literal query-parameter removal for `$removeparam`.
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+pub enum RemoveParam {
+    /// `$removeparam` with no argument strips the entire query string.
+    All,
+    /// `$removeparam=name` strips parameters whose decoded/raw key equals `name`.
+    Exact(String),
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct RuleOptions {
     /// Type bits this rule applies to. 0 means "any type".
     pub types: u16,
@@ -92,11 +143,19 @@ pub struct RuleOptions {
     pub document: bool,
     /// `$generichide` on an exception suppresses generic cosmetic rules on the page.
     pub generichide: bool,
-    /// `$elemhide` on an exception suppresses every cosmetic rule on the page.
+    /// `$elemhide` on an exception suppresses CSS and procedural element hiding on the page (scriptlets follow `$document`).
     pub elemhide: bool,
+    /// `$redirect=<resource>` or `$redirect-rule=<resource>`.
+    pub redirect: Option<RedirectResource>,
+    /// True for `$redirect-rule=`: only supplies a stub when another rule blocks the request.
+    pub redirect_rule_only: bool,
+    /// `$removeparam` or `$removeparam=<name>`.
+    pub removeparam: Option<RemoveParam>,
+    /// `$badfilter` -- disables an identical blocking or exception rule from any loaded list.
+    pub badfilter: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Rule {
     /// The pattern with anchors and options stripped, lowercased unless `match_case`.
     pub pattern: String,
@@ -132,12 +191,16 @@ impl Rule {
         if line.starts_with('!') || (line.starts_with('[') && line.ends_with(']')) {
             return Err(SkipReason::Comment);
         }
-        // Cosmetic rules: `##sel`, `example.com##sel`, `#@#sel`, `#?#sel`.
+        // Cosmetic rules: `##sel`, `example.com##sel`, `#@#sel`, `#?#sel`, `#@?#sel`.
         // Checked before option splitting because their selectors can contain `$`.
-        if line.contains("#%#") || line.contains("#@%#") || line.contains("#@?#") {
+        if line.contains("#%#") || line.contains("#@%#") {
             return Err(SkipReason::Unsupported);
         }
-        if line.contains("##") || line.contains("#@#") || line.contains("#?#") {
+        if line.contains("##")
+            || line.contains("#@#")
+            || line.contains("#?#")
+            || line.contains("#@?#")
+        {
             return Err(SkipReason::Cosmetic);
         }
 
@@ -178,7 +241,11 @@ impl Rule {
         }
 
         if body.is_empty() {
-            return Err(SkipReason::Unsupported);
+            if options.removeparam.is_some() && anchor == Anchor::None && !anchor_end {
+                body = "*";
+            } else {
+                return Err(SkipReason::Unsupported);
+            }
         }
 
         // A trailing dot on a plain domain pattern is a literal prefix (`||ads.google.` covers
@@ -218,6 +285,17 @@ impl Rule {
         }
 
         if !is_exception && (options.generichide || options.elemhide) {
+            return Err(SkipReason::Unsupported);
+        }
+        if is_exception && (options.redirect.is_some() || options.redirect_rule_only) {
+            return Err(SkipReason::Unsupported);
+        }
+        if options.removeparam.is_some()
+            && (options.redirect.is_some()
+                || options.document
+                || options.generichide
+                || options.elemhide)
+        {
             return Err(SkipReason::Unsupported);
         }
 
@@ -300,16 +378,18 @@ pub fn domain_matches(host: &str, domain: &str) -> bool {
 
 fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
     let mut out = RuleOptions::default();
-    for raw in spec.split(',') {
-        let normalized = raw.trim().to_ascii_lowercase();
-        let raw = normalized.as_str();
-        if raw.is_empty() {
+    for raw_part in spec.split(',') {
+        let trimmed = raw_part.trim();
+        if trimmed.is_empty() {
             continue;
         }
+        let normalized = trimmed.to_ascii_lowercase();
+        let raw = normalized.as_str();
         let (negated, name) = match raw.strip_prefix('~') {
             Some(rest) => (true, rest),
             None => (false, raw),
         };
+        let original_name = trimmed.strip_prefix('~').unwrap_or(trimmed);
 
         if name == "document" || name == "doc" {
             if negated {
@@ -332,6 +412,54 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
                 return Err(SkipReason::Unsupported);
             }
             out.elemhide = true;
+            continue;
+        }
+
+        if let Some(target) = name.strip_prefix("redirect=") {
+            if negated || out.redirect.is_some() {
+                return Err(SkipReason::Unsupported);
+            }
+            let resource = RedirectResource::from_name(target).ok_or(SkipReason::Unsupported)?;
+            out.redirect = Some(resource);
+            out.redirect_rule_only = false;
+            continue;
+        }
+        if let Some(target) = name.strip_prefix("redirect-rule=") {
+            if negated || out.redirect.is_some() {
+                return Err(SkipReason::Unsupported);
+            }
+            let resource = RedirectResource::from_name(target).ok_or(SkipReason::Unsupported)?;
+            out.redirect = Some(resource);
+            out.redirect_rule_only = true;
+            continue;
+        }
+        if name == "removeparam" {
+            if negated || out.removeparam.is_some() {
+                return Err(SkipReason::Unsupported);
+            }
+            out.removeparam = Some(RemoveParam::All);
+            continue;
+        }
+        if name.starts_with("removeparam=") {
+            if negated || out.removeparam.is_some() {
+                return Err(SkipReason::Unsupported);
+            }
+            let param = original_name
+                .split_once('=')
+                .map(|(_, value)| value.trim())
+                .unwrap_or("");
+            // Reject empty, regex (/.../), negated (~...), or control-character parameter specs.
+            if param.is_empty()
+                || param.len() > 128
+                || param.starts_with('/')
+                || param.starts_with('~')
+                || param.chars().any(|c| {
+                    c.is_control() || c.is_whitespace() || c == '&' || c == '=' || c == '#'
+                })
+            {
+                return Err(SkipReason::Unsupported);
+            }
+            out.removeparam = Some(RemoveParam::Exact(param.to_owned()));
             continue;
         }
 
@@ -372,6 +500,8 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
             "third-party" | "3p" => out.third_party = Some(!negated),
             "match-case" if !negated => out.match_case = true,
             "match-case" => return Err(SkipReason::Unsupported),
+            "badfilter" if !negated => out.badfilter = true,
+            "badfilter" => return Err(SkipReason::Unsupported),
             // Options that change *how* a response is rewritten rather than whether it is
             // blocked. Accepting them as plain blocks would be wrong, so skip the rule.
             "csp" | "redirect" | "redirect-rule" | "removeparam" | "replace" | "rewrite" => {
@@ -394,6 +524,11 @@ fn parse_options(spec: &str) -> Result<RuleOptions, SkipReason> {
             }
         }
     }
+    // Canonicalize domain lists so `$badfilter` matches rules regardless of `$domain=` order.
+    out.domains.sort_unstable();
+    out.domains.dedup();
+    out.excluded_domains.sort_unstable();
+    out.excluded_domains.dedup();
     Ok(out)
 }
 
@@ -489,14 +624,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adguard_extended_cosmetic_exception_is_unsupported_not_network_rule() {
+    fn adguard_extended_cosmetic_exception_is_cosmetic_not_network_rule() {
         assert_eq!(
             Rule::parse("example.com#@?#div:contains(ad)"),
-            Err(SkipReason::Unsupported)
+            Err(SkipReason::Cosmetic)
         );
         assert_eq!(
             Rule::parse("#@?#.banner:has-text(promo)"),
-            Err(SkipReason::Unsupported)
+            Err(SkipReason::Cosmetic)
+        );
+        assert_eq!(
+            Rule::parse("example.com#@?#div:has(.ad)"),
+            Err(SkipReason::Cosmetic)
         );
     }
 

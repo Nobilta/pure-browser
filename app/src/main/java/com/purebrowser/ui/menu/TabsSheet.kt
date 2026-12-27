@@ -1,6 +1,8 @@
 package com.purebrowser.ui.menu
 
+import android.graphics.Bitmap
 import com.purebrowser.ui.shell.userItemMotion
+import com.purebrowser.ui.components.browserCombinedClickable
 import com.purebrowser.ui.components.browserFocusRing
 import com.purebrowser.ui.components.BrowserTextButton
 import com.purebrowser.text.LocalHtmlDocument
@@ -45,15 +47,19 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -67,7 +73,8 @@ import com.purebrowser.ui.components.ThumbZoneLibrarySheet
 import com.purebrowser.ui.theme.BrowserColors
 
 /**
- * The active card carries a 1dp ring and a selected semantic. Swipe either way to close a tab.
+ * The active card has a 2dp onSurface outline and selected semantics. Swipe either way to close
+ * an unpinned tab; long-press any card to pin or unpin it.
  */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -80,16 +87,21 @@ fun TabsSheet(
     onNewTab: () -> Unit,
     onCloseAll: () -> Unit,
     onDismiss: () -> Unit,
-    // Observed so in-place TabState mutations (URL, title) recompose this sheet.
+    // Observed so in-place TabState mutations (URL, title, favicon, pinned) recompose this sheet.
     revision: Int = 0,
+    onTogglePin: (String) -> Unit = {},
+    onCloseFiltered: (Set<String>) -> Unit = {},
+    incognitoFallback: Boolean = false,
 ) {
     var query by rememberSaveable { mutableStateOf("") }
-    // Capture the displayed text when the model revision changes. Reusing only the
-    // mutable TabState reference lets Compose skip a parked page's title update.
+    // Capture the header content when the model revision changes. Reusing only the
+    // mutable TabState reference lets Compose skip title, favicon and pin updates.
     val filtered = remember(tabs, revision, query) {
+        val trimmed = query.trim()
         tabs.mapNotNull { tab ->
-            if (query.isEmpty() || tab.title.contains(query, true) || tab.url.contains(query, true)) {
-                TabCardContent(tab, tab.title, tab.url)
+            if (trimmed.isEmpty() || tab.title.contains(trimmed, true) || tab.url.contains(trimmed, true)) {
+                TabCardContent(tab, tab.title, tab.url, tab.favicon, tab.pinned,
+                    isLocalFile = tab.localDocumentUri != null || LocalHtmlDocument.isLocalUrl(tab.url))
             } else null
         }
     }
@@ -132,10 +144,32 @@ fun TabsSheet(
                         color = MaterialTheme.colorScheme.onSurface,
                     )
                 }
+                if (incognitoFallback) {
+                    Text(
+                        text = stringResource(R.string.incognito_fallback_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
         headerActions = {
-            BrowserTextButton(onClick = onCloseAll, destructive = true) { Text(stringResource(R.string.ui_clear)) }
+            val canClear = filtered.any { !it.pinned }
+            BrowserTextButton(
+                onClick = {
+                    if (query.isBlank()) {
+                        onCloseAll()
+                    } else {
+                        val ids = filtered.filterNot { it.pinned }.mapTo(linkedSetOf()) { it.tab.id }
+                        if (ids.isNotEmpty()) {
+                            onCloseFiltered(ids)
+                            query = ""
+                        }
+                    }
+                },
+                enabled = canClear,
+                destructive = true,
+            ) { Text(stringResource(R.string.ui_clear)) }
         },
     ) {
         // Large text gets a wider card without changing the tab actions.
@@ -161,13 +195,21 @@ fun TabsSheet(
                     isSelected = tab.id == currentId,
                     onSelect = { onSelectTab(tab.id) },
                     onClose = { onCloseTab(tab.id) },
+                    onTogglePin = { onTogglePin(tab.id) },
                 )
             }
         }
     }
 }
 
-private data class TabCardContent(val tab: TabState, val title: String, val url: String)
+private data class TabCardContent(
+    val tab: TabState,
+    val title: String,
+    val url: String,
+    val favicon: Bitmap?,
+    val pinned: Boolean,
+    val isLocalFile: Boolean,
+)
 
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -177,18 +219,22 @@ private fun TabGridCard(
     isSelected: Boolean,
     onSelect: () -> Unit,
     onClose: () -> Unit,
+    onTogglePin: () -> Unit,
 ) {
-    val tab = content.tab
     val textResources = com.purebrowser.ui.shell.localizedResources()
+    val haptics = LocalHapticFeedback.current
     val close by rememberUpdatedState(onClose)
+    val pinned by rememberUpdatedState(content.pinned)
     val dismissState = rememberSwipeToDismissBoxState()
     LaunchedEffect(dismissState.currentValue) {
         if (dismissState.currentValue != SwipeToDismissBoxValue.Settled) {
-            close()
-            // Wait one frame before snapping back: a closed tab leaves composition on the next
-            // frame without flashing back (closing the last tab creates a fresh tab with a new
-            // ID in TabManager, so that card leaves too). Snap back only if still retained.
-            androidx.compose.runtime.withFrameNanos { }
+            if (!pinned) {
+                close()
+                // Wait one frame before snapping back: a closed tab leaves composition on the next
+                // frame without flashing back (closing the last tab creates a fresh tab with a new
+                // ID in TabManager, so that card leaves too). Snap back only if still retained.
+                androidx.compose.runtime.withFrameNanos { }
+            }
             dismissState.snapTo(SwipeToDismissBoxValue.Settled)
         }
     }
@@ -197,6 +243,8 @@ private fun TabGridCard(
     SwipeToDismissBox(
         state = dismissState,
         modifier = modifier,
+        enableDismissFromStartToEnd = !content.pinned,
+        enableDismissFromEndToStart = !content.pinned,
         backgroundContent = {
             Box(
                 Modifier
@@ -216,10 +264,14 @@ private fun TabGridCard(
     ) {
         Box {
             val cardBorder = if (isSelected) {
-                BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
+                BorderStroke(2.dp, MaterialTheme.colorScheme.onSurface)
             } else {
                 BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             }
+            val togglePinLabel = textResources.getString(
+                if (content.pinned) R.string.cd_unpin_tab else R.string.cd_pin_tab,
+            )
+            val pinnedState = if (content.pinned) textResources.getString(R.string.tab_pinned_state) else null
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -227,8 +279,19 @@ private fun TabGridCard(
                     .clip(shape)
                     .background(MaterialTheme.colorScheme.surfaceContainerLow, shape)
                     .border(cardBorder, shape)
-                    .clickable(role = Role.Tab, onClick = onSelect)
-                    .semantics { selected = isSelected },
+                    .browserCombinedClickable(
+                        role = Role.Tab,
+                        onClick = onSelect,
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onTogglePin()
+                        },
+                        onLongClickLabel = togglePinLabel,
+                    )
+                    .semantics {
+                        selected = isSelected
+                        if (pinnedState != null) stateDescription = pinnedState
+                    },
             ) {
                 Column(Modifier.fillMaxWidth().padding(4.dp)) {
                     Row(
@@ -238,8 +301,7 @@ private fun TabGridCard(
                             .padding(start = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        if (isSelected) Icon(painterResource(R.drawable.ic_ui_check), null, Modifier.size(18.dp))
-                        else Favicon(tab, content.url)
+                        Favicon(content.favicon, content.url, content.isLocalFile)
                         Spacer(Modifier.width(6.dp))
                         Text(
                             text = content.title.ifBlank { stringResource(R.string.tab_untitled) },
@@ -253,14 +315,20 @@ private fun TabGridCard(
                         )
                         // 48dp hit target around a 28dp visual disc: the close action is common
                         // enough to sit inside the card, but must not be a thumb-width accident.
+                        // Pinned cards swap close for unpin so closing takes two deliberate taps.
                         Box(
                             modifier = Modifier
                                 .size(48.dp)
                                 .browserFocusRing(CircleShape, inset = true)
                                 .clip(CircleShape)
-                                .clickable(role = Role.Button, onClick = onClose)
+                                .clickable(
+                                    role = Role.Button,
+                                    onClick = if (content.pinned) onTogglePin else onClose,
+                                )
                                 .semantics {
-                                    contentDescription = textResources.getString(R.string.cd_close_tab)
+                                    contentDescription = textResources.getString(
+                                        if (content.pinned) R.string.cd_unpin_tab else R.string.cd_close_tab,
+                                    )
                                 },
                             contentAlignment = Alignment.Center,
                         ) {
@@ -272,10 +340,16 @@ private fun TabGridCard(
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Icon(
-                                    painter = painterResource(R.drawable.ic_ui_close),
+                                    painter = painterResource(
+                                        if (content.pinned) R.drawable.ic_ui_pin else R.drawable.ic_ui_close,
+                                    ),
                                     contentDescription = null,
                                     modifier = Modifier.size(14.dp),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    tint = if (content.pinned) {
+                                        MaterialTheme.colorScheme.onSurface
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 )
                             }
                         }
@@ -294,7 +368,7 @@ private fun TabGridCard(
                             ),
                         contentAlignment = Alignment.Center,
                     ) {
-                        Thumbnail(tab, content.url)
+                        Thumbnail(content)
                     }
                 }
             }
@@ -303,14 +377,13 @@ private fun TabGridCard(
 }
 
 @Composable
-private fun Favicon(tab: TabState, url: String) {
-    val icon = tab.favicon
-    if (LocalHtmlDocument.isLocalUrl(url)) {
+private fun Favicon(icon: Bitmap?, url: String, isLocalFile: Boolean) {
+    if (isLocalFile) {
         Icon(painterResource(R.drawable.ic_ui_file), null, modifier = Modifier.size(16.dp),
             tint = MaterialTheme.colorScheme.onSurfaceVariant)
     } else if (icon != null && !icon.isRecycled) {
         Image(
-            bitmap = icon.asImageBitmap(),
+            bitmap = remember(icon) { icon.asImageBitmap() },
             contentDescription = null,
             modifier = Modifier.size(16.dp).clip(MaterialTheme.shapes.extraSmall),
             contentScale = ContentScale.Crop,
@@ -328,18 +401,20 @@ private fun Favicon(tab: TabState, url: String) {
                 text = if (host.isEmpty()) "·" else host.substring(0, host.offsetByCodePoints(0, 1)).uppercase(),
                 style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
                 color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.clearAndSetSemantics {},
             )
         }
     }
 }
 
 @Composable
-private fun Thumbnail(tab: TabState, url: String) {
-    val thumbnail = tab.thumbnail
-    val local = LocalHtmlDocument.isLocalUrl(url)
+private fun Thumbnail(content: TabCardContent) {
+    val thumbnail = content.tab.thumbnail
+    val url = content.url
+    val local = content.isLocalFile
     if (thumbnail != null && !thumbnail.isRecycled) {
         Image(
-            bitmap = thumbnail.asImageBitmap(),
+            bitmap = remember(thumbnail) { thumbnail.asImageBitmap() },
             contentDescription = null,
             modifier = Modifier.fillMaxSize(),
             contentScale = ContentScale.Crop,
@@ -359,7 +434,7 @@ private fun Thumbnail(tab: TabState, url: String) {
                 tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.38f),
             )
             Text(
-                text = if (local) LocalHtmlDocument.displayName(url) else UrlUtils.hostOf(url) ?: url,
+                text = if (local) LocalHtmlDocument.displayName(url).ifBlank { content.title } else UrlUtils.hostOf(url) ?: url,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,

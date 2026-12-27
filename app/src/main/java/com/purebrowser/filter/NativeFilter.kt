@@ -34,8 +34,14 @@ class NativeFilter private constructor(private var handle: Long) : Closeable {
     val refusedRuleCount: Int
         get() = if (handle == 0L) 0 else nativeRefusedCount(handle)
 
-    fun cosmeticCss(url: String): String = if (handle == 0L) "" else
-        nativeCosmeticCss(handle, url).orEmpty()
+    fun cosmeticCss(url: String, topUrl: String = ""): String = if (handle == 0L) "" else
+        nativeCosmeticCss(handle, url, topUrl).orEmpty()
+
+    fun cosmeticScriptlets(url: String, topUrl: String = ""): String = if (handle == 0L) "" else
+        nativeCosmeticScriptlets(handle, url, topUrl).orEmpty()
+
+    fun cosmeticProcedural(url: String, topUrl: String = ""): String = if (handle == 0L) "" else
+        nativeCosmeticProcedural(handle, url, topUrl).orEmpty()
 
     /**
      * Parses [text] as an EasyList-syntax filter list and adds its network rules.
@@ -59,6 +65,18 @@ class NativeFilter private constructor(private var handle: Long) : Closeable {
         // The library is checked at creation and the handle is checked above. Native errors
         // must not be silently reported as an ordinary "allow" decision.
         return nativeShouldBlock(handle, requestUrl, documentUrl, type.ordinal)
+    }
+
+    /** Returns 0=allow, 1=block, or [FilterController.FilterAction.code] (2..=14) for built-in redirect stubs. */
+    fun matchAction(requestUrl: String, documentUrl: String, type: ResourceType): Int {
+        if (handle == 0L || requestUrl.length > 8192 || documentUrl.length > 8192) return 0
+        return nativeMatchAction(handle, requestUrl, documentUrl, type.ordinal)
+    }
+
+    /** Strips tracking query parameters matched by `$removeparam`; null if unchanged. */
+    fun cleanUrl(requestUrl: String, documentUrl: String, type: ResourceType): String? {
+        if (handle == 0L || requestUrl.length > 8192 || documentUrl.length > 8192) return null
+        return nativeCleanUrl(handle, requestUrl, documentUrl, type.ordinal)
     }
 
     /** Frees the native engine. Subsequent calls are no-ops that allow every request. */
@@ -117,10 +135,24 @@ class NativeFilter private constructor(private var handle: Long) : Closeable {
             documentUrl: String,
             resourceType: Int,
         ): Boolean
+        @JvmStatic private external fun nativeMatchAction(
+            handle: Long,
+            requestUrl: String,
+            documentUrl: String,
+            resourceType: Int,
+        ): Int
+        @JvmStatic private external fun nativeCleanUrl(
+            handle: Long,
+            requestUrl: String,
+            documentUrl: String,
+            resourceType: Int,
+        ): String?
         @JvmStatic private external fun nativeRuleCount(handle: Long): Int
         @JvmStatic private external fun nativeUnsupportedCount(handle: Long): Int
         @JvmStatic private external fun nativeRefusedCount(handle: Long): Int
         @JvmStatic private external fun nativeExplainList(text: String, url: String, document: String, type: Int): String?
-        @JvmStatic private external fun nativeCosmeticCss(handle: Long, url: String): String?
+        @JvmStatic private external fun nativeCosmeticCss(handle: Long, url: String, topUrl: String): String?
+        @JvmStatic private external fun nativeCosmeticScriptlets(handle: Long, url: String, topUrl: String): String?
+        @JvmStatic private external fun nativeCosmeticProcedural(handle: Long, url: String, topUrl: String): String?
     }
 }

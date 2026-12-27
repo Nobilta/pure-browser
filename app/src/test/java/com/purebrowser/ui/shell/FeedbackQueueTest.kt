@@ -104,6 +104,16 @@ class FeedbackQueueTest {
         assertTrue(queue.isEmpty())
     }
 
+    @Test fun droppedOrdinaryMessagesInvokeOnDoneFalse() {
+        val outcomes = mutableListOf<Pair<String, Boolean>>()
+        val queue = FeedbackQueue(maxOrdinary = 1)
+        queue.add(FeedbackMessage("First", onDone = { outcomes += "First" to it }), null, null)
+        queue.add(FeedbackMessage("Second", onDone = { outcomes += "Second" to it }), null, null)
+        assertEquals(listOf("First" to false), outcomes)
+        queue.add(FeedbackMessage("Third", onDone = { outcomes += "Third" to it }), "Undo msg", "Undo")
+        assertEquals(listOf("First" to false, "Second" to false), outcomes)
+    }
+
     private fun drain(queue: FeedbackQueue): List<String> {
         val messages = mutableListOf<String>()
         while (true) {

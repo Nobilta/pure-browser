@@ -55,9 +55,18 @@ object FilterListFormat {
                 // an anchor, or a cosmetic marker is a rule. What it deliberately does not do is
                 // demand one of those characters from the *anchored* text — `||ads^` is a host
                 // pattern, and a test for a separator on the stripped body misses it.
-                // `#?#` is not understood by either native cosmetic loader; counting it
-                // would let an unsupported subscription replace a working snapshot.
-                if (line.contains("#?#")) return@forEach
+                // Extended cosmetic `#?#` / `#@?#` rules are accepted only when domain-scoped and
+                // using `:has(`, `:style(`, or `:has-text(` (matching native `CosmeticMatcher`).
+                val extIdx = line.indexOf("#@?#").takeIf { it >= 0 } ?: line.indexOf("#?#")
+                if (extIdx >= 0) {
+                    val lower = line.lowercase()
+                    if (extIdx > 0 && !lower.contains(":-abp-") &&
+                        (lower.contains(":has(") || lower.contains(":style(") || lower.contains(":has-text("))
+                    ) {
+                        count++
+                    }
+                    return@forEach
+                }
                 if (line.contains("##") || line.contains("#@#")) {
                     count++
                     return@forEach

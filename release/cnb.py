@@ -14,7 +14,6 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from prepare import ROOT, prepare, verify_prepared
-from source import require_source
 
 REPO = 'pure-browser/pure-browser-release'
 WEB = 'https://cnb.cool/' + REPO
@@ -69,7 +68,6 @@ def manifest(info, notes):
 
 
 def prepare_cnb(apk, output, notes_file=None):
-    require_source(apk)
     info = prepare(apk, output, notes_file)
     notes = Path(info['releaseNotes']).read_text(encoding='utf-8')
     data = manifest(info, notes)

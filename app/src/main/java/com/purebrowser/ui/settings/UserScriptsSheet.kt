@@ -364,7 +364,7 @@ internal fun UserScriptsSheet(
                             res.getString(R.string.script_excluded_sites, (metadata.excludes + metadata.excludeMatches).joinToString("\n")))
                         Text(res.getString(R.string.script_grants, metadata.grants.joinToString(", ")), Modifier.padding(top = 8.dp))
                         Text(res.getString(R.string.script_timing, metadata.runAt))
-                        if (metadata.grants("GM_xmlhttpRequest")) Text(res.getString(R.string.script_connects,
+                        if (metadata.grants("GM_xmlhttpRequest") || metadata.grants("GM_download")) Text(res.getString(R.string.script_connects,
                             metadata.connects.joinToString(", ").ifEmpty { res.getString(R.string.script_connect_self) }), Modifier.padding(top = 8.dp))
                         if (metadata.requires.isNotEmpty()) Text(res.getString(R.string.script_requires, metadata.requires.joinToString("\n")))
                         if (metadata.resources.isNotEmpty()) Text(res.getString(R.string.script_resources,

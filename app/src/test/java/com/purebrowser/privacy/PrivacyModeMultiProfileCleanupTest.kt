@@ -5,13 +5,11 @@ import android.os.Looper
 import androidx.webkit.WebViewFeature
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
-import org.chromium.support_lib_boundary.ProfileBoundaryInterface
 import org.chromium.support_lib_boundary.ProfileStoreBoundaryInterface
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test

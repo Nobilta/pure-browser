@@ -1,6 +1,7 @@
 package com.purebrowser.download
 
 import android.webkit.WebView
+import androidx.core.net.toUri
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
 import com.purebrowser.R
@@ -25,7 +26,7 @@ internal class PageArchiveSaver(
         if (saving) return
         saving = true
         val url = view.url.orEmpty()
-        val name = FilenameParser.sanitize(title.ifBlank { android.net.Uri.parse(url).host.orEmpty() }.ifBlank { "page" } + ".mht")
+        val name = FilenameParser.sanitize(title.ifBlank { url.toUri().host.orEmpty() }.ifBlank { "page" } + ".mht")
         message(activity.getString(R.string.page_archive_preparing))
         activity.lifecycleScope.launch {
             var file: File? = null

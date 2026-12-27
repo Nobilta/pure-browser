@@ -12,17 +12,23 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.triStateToggleable
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TriStateCheckbox
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.state.ToggleableState
@@ -31,11 +37,14 @@ import androidx.lifecycle.lifecycleScope
 import com.purebrowser.App
 import com.purebrowser.R
 import com.purebrowser.ui.components.BrowserGroupDivider
+import com.purebrowser.ui.components.BrowserIconButton
 import com.purebrowser.ui.components.BrowserTextButton
 import com.purebrowser.ui.components.browserFocusRing
 import com.purebrowser.ui.components.browserRowToggleable
 import com.purebrowser.ui.settings.BackupGroupNames
 import com.purebrowser.ui.settings.ImportPreviewDialog
+import com.purebrowser.ui.settings.backupCategories
+import com.purebrowser.ui.settings.backupItemTitle
 import com.purebrowser.ui.settings.settingsGroupTitle
 import com.purebrowser.ui.shell.BrowserAlertDialog
 import kotlinx.coroutines.*
@@ -472,9 +481,11 @@ private fun BackupGroupSelectionDialog(
     onConfirm: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val total = SettingsBackup.ALL_GROUPS.size
+    val total = backupCategories.size
+    val full = backupCategories.count { selected.containsAll(it.ids) }
+    val partial = backupCategories.count { category -> category.ids.any { it in selected } } - full
     val selectAllState = when {
-        selected.size >= total -> ToggleableState.On
+        full == total -> ToggleableState.On
         selected.isEmpty() -> ToggleableState.Off
         else -> ToggleableState.Indeterminate
     }
@@ -503,33 +514,69 @@ private fun BackupGroupSelectionDialog(
                     TriStateCheckbox(state = selectAllState, onClick = null)
                     Spacer(Modifier.width(8.dp))
                     Text(
-                        stringResource(R.string.backup_select_all, selected.size, total),
+                        if (partial == 0) stringResource(R.string.backup_select_all, full, total)
+                        else stringResource(R.string.backup_select_partial, full, partial),
                         style = MaterialTheme.typography.titleSmall,
                     )
                 }
                 BrowserGroupDivider(inset = 0.dp)
                 Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                    SettingsBackup.ALL_GROUPS.forEach { groupId ->
-                        val checked = groupId in selected
-                        val titleRes = settingsGroupTitle(groupId)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .browserRowToggleable(
-                                    value = checked,
-                                    role = Role.Checkbox,
-                                    minHeight = 48.dp,
-                                ) { next ->
-                                    onSelectedChange(if (next) selected + groupId else selected - groupId)
-                                },
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Checkbox(checked = checked, onCheckedChange = null)
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = titleRes?.let { stringResource(it) } ?: groupId,
-                                style = MaterialTheme.typography.bodyMedium,
-                            )
+                    backupCategories.forEach { category ->
+                        val title = stringResource(category.title)
+                        val count = category.ids.count { it in selected }
+                        val state = when (count) {
+                            0 -> ToggleableState.Off
+                            category.ids.size -> ToggleableState.On
+                            else -> ToggleableState.Indeterminate
+                        }
+                        var expanded by rememberSaveable { mutableStateOf(false) }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier.weight(1f).heightIn(min = 48.dp)
+                                    .browserFocusRing(MaterialTheme.shapes.small, inset = true)
+                                    .triStateToggleable(state, role = Role.Checkbox) {
+                                        onSelectedChange(
+                                            if (state == ToggleableState.On) selected - category.ids
+                                            else selected + category.ids,
+                                        )
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TriStateCheckbox(state, onClick = null)
+                                Spacer(Modifier.width(8.dp))
+                                Column(Modifier.padding(vertical = 4.dp)) {
+                                    Text(title, style = MaterialTheme.typography.bodyMedium)
+                                    val note = if (state == ToggleableState.Indeterminate) {
+                                        stringResource(R.string.backup_items_selected, count, category.ids.size)
+                                    } else category.note?.let { stringResource(it) }
+                                    if (note != null) Text(note, style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                }
+                            }
+                            if (category.ids.size > 1) {
+                                BrowserIconButton(onClick = { expanded = !expanded }, modifier = Modifier.size(48.dp)) {
+                                    Icon(
+                                        painterResource(R.drawable.ic_ui_chevron),
+                                        stringResource(if (expanded) R.string.dev_dom_collapse else R.string.dev_dom_expand, title),
+                                        Modifier.size(24.dp).rotate(if (expanded) -90f else 90f),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                            }
+                        }
+                        if (expanded) category.ids.forEach { id ->
+                            val checked = id in selected
+                            Row(
+                                Modifier.fillMaxWidth().padding(start = 28.dp)
+                                    .browserRowToggleable(checked, role = Role.Checkbox, minHeight = 48.dp) { next ->
+                                        onSelectedChange(if (next) selected + id else selected - id)
+                                    },
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Checkbox(checked, onCheckedChange = null)
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(backupItemTitle(id)), style = MaterialTheme.typography.bodyMedium)
+                            }
                         }
                     }
                 }

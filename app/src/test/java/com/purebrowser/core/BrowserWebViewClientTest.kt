@@ -71,7 +71,7 @@ class BrowserWebViewClientTest {
         }
         override fun onPageStarted(url: String) {}
         override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-        override fun onPageError(url: String, code: Int, description: String) {}
+        override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {}
         override fun onExternalUrl(url: String) = false
         override fun onSslError(handler: android.webkit.SslErrorHandler, error: android.net.http.SslError, url: String?) {}
         override fun onHttpAuthRequest(handler: android.webkit.HttpAuthHandler, host: String, realm: String) {}
@@ -114,7 +114,7 @@ class BrowserWebViewClientTest {
             override fun isCurrentWebView(view: WebView) = current
             override fun onPageStarted(url: String) {}
             override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-            override fun onPageError(url: String, code: Int, description: String) {}
+            override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {}
             override fun onExternalUrl(url: String) = false
             override fun onSslError(handler: android.webkit.SslErrorHandler, error: android.net.http.SslError, url: String?) {}
             override fun onHttpAuthRequest(handler: android.webkit.HttpAuthHandler, host: String, realm: String) {}
@@ -135,13 +135,51 @@ class BrowserWebViewClientTest {
         } finally { view.destroy() }
     }
 
-    private fun request(url: String, mainFrame: Boolean): android.webkit.WebResourceRequest =
+    @Test fun mainFrameErrorForwardsPostMethodFlag() {
+        val seen = mutableListOf<Pair<String, Boolean>>()
+        val listener = object : BrowserWebViewClient.Listener {
+            override fun isCurrentWebView(view: WebView) = true
+            override fun onPageStarted(url: String) {}
+            override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
+            override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {
+                seen += url to isPost
+            }
+            override fun onExternalUrl(url: String) = false
+            override fun onSslError(handler: android.webkit.SslErrorHandler, error: android.net.http.SslError, url: String?) {}
+            override fun onHttpAuthRequest(handler: android.webkit.HttpAuthHandler, host: String, realm: String) {}
+            override fun onSafeBrowsingHit(view: WebView, request: android.webkit.WebResourceRequest, threatType: Int, callback: android.webkit.SafeBrowsingResponse) {}
+            override fun onRenderProcessGone(webView: WebView, crashed: Boolean) {}
+            override fun onInterceptRequest(view: WebView, request: android.webkit.WebResourceRequest): android.webkit.WebResourceResponse? = null
+        }
+        val client = BrowserWebViewClient(listener)
+        val view = WebView(RuntimeEnvironment.getApplication())
+        try {
+            client.handleResourceError(
+                view,
+                request("https://submit.invalid/post", true, "POST"),
+                android.webkit.WebViewClient.ERROR_CONNECT,
+                "net::ERR_CONNECTION_REFUSED",
+            )
+            client.handleResourceError(
+                view,
+                request("https://get.invalid/page", true, "GET"),
+                android.webkit.WebViewClient.ERROR_CONNECT,
+                "net::ERR_CONNECTION_REFUSED",
+            )
+            assertEquals(
+                listOf("https://submit.invalid/post" to true, "https://get.invalid/page" to false),
+                seen,
+            )
+        } finally { view.destroy() }
+    }
+
+    private fun request(url: String, mainFrame: Boolean, method: String = "GET"): android.webkit.WebResourceRequest =
         object : android.webkit.WebResourceRequest {
             override fun getUrl() = android.net.Uri.parse(url)
             override fun isForMainFrame() = mainFrame
             override fun isRedirect() = false
             override fun hasGesture() = false
-            override fun getMethod() = "GET"
+            override fun getMethod() = method
             override fun getRequestHeaders() = emptyMap<String, String>()
         }
 }

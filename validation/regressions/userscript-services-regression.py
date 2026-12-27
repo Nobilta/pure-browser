@@ -20,6 +20,7 @@ spec.loader.exec_module(features)
 ux = features.ux
 
 SCRIPT_NAME = 'Pure services fixture'
+SCRIPT_TITLE = ux._translations[0]['script_title']
 
 
 def cleanup_run(ux, package, output, r, cookie_server, worker, cookie_port,
@@ -30,7 +31,7 @@ def cleanup_run(ux, package, output, r, cookie_server, worker, cookie_port,
     def delete_script():
         ux.adb('shell', 'am', 'force-stop', package)
         r.page()
-        ux.open_settings('油猴脚本')
+        ux.open_settings(SCRIPT_TITLE)
         r.delete_script(SCRIPT_NAME)
 
     steps = [
@@ -119,12 +120,14 @@ def main():
         main_reverse_created = ux.acquire_reverse(8875)
         cookie_reverse_created = ux.acquire_reverse(cookie_port)
         page(observer_url)
-        ux.open_settings('油猴脚本')
+        ux.open_settings(ux._translations[0]['script_title'])
         ux.tap(ux._translations[0]['script_paste'])
         r.enter_source((ROOT / 'fixtures/feature-services.user.js').read_text(encoding='utf-8'))
         r.back(); ux.tap(ux._translations[0]['script_preview'])
         root, _ = ux.nodes()
-        ux.tap('替换脚本' if ux.match(root, '替换脚本') is not None else '安装脚本')
+        replace_label = ux._translations[0]['script_replace']
+        install_label = ux._translations[0]['script_install']
+        ux.tap(replace_label if ux.match(root, replace_label) is not None else install_label)
         installed = True
         ux.tap(ux._translations[0]['script_paste'])
         fields = [node for node in ux.nodes()[0].iter('node') if node.get('class') == 'android.widget.EditText']
@@ -156,7 +159,7 @@ def main():
         ux.tap('Request external host')
         ux.expect(ux._translations[0]['script_connection_title'])
         r.snapshot('services-deny-host')
-        ux.tap('取消')
+        ux.tap(ux._translations[0]['action_cancel'])
         wait(lambda state: state.get('denied') == 'yes')
         ux.tap('Request external host')
         ux.expect(ux._translations[0]['script_connection_title'])
@@ -166,7 +169,7 @@ def main():
         ux.tap('Abort request')
         wait(lambda state: state.get('aborted') == 'abort')
         r.record('Promise request exposes working cancellation')
-        ux.open_settings('油猴脚本'); ux.tap('Copy services result')
+        ux.open_settings(ux._translations[0]['script_title']); ux.tap('Copy services result')
         wait(lambda state: state.get('clipboard') == 'yes')
         fields = [node for node in ux.nodes()[0].iter('node') if node.get('class') == 'android.widget.EditText' and ux.visible(node)]
         assert len(fields) == 1, 'Fixture clipboard editor missing or ambiguous'
@@ -176,7 +179,7 @@ def main():
         r.record('Native script menu invokes the script and clipboard text pastes through the real editor')
         r.snapshot('services-result')
         ux.tap('Leave fixture')
-        ux.open_settings('油猴脚本')
+        ux.open_settings(ux._translations[0]['script_title'])
         assert ux.match(ux.nodes()[0], 'Copy services result') is None, 'Old document retained its menu command'
         r.record('Navigating the document clears its script menu')
         r.delete_script(SCRIPT_NAME); installed = False

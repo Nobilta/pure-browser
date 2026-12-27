@@ -50,7 +50,7 @@
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@mipmap/ic_launcher"
-        android:label="${appLabel}"
+        android:label="@string/app_name"
         android:localeConfig="@xml/locales_config"
         android:roundIcon="@mipmap/ic_launcher"
         android:supportsRtl="true"
@@ -64,13 +64,14 @@
           one app class where it is correct rather than a smell. Per-connection security
           is the page's business, surfaced to the user via the URL bar scheme indicator.
 
-          largeHeap: multiple WebView instances plus tab thumbnails. The pool bounds the
-          real usage; this raises the ceiling so a heavy page doesn't OOM.
+          largeHeap: multiple resident WebView instances plus tab thumbnails. System
+          memory-trim callbacks release background pages under pressure; this raises the
+          ceiling so a heavy page doesn't OOM.
         -->
 
         <activity
             android:name=".MainActivity"
-            android:enabled="${browserEntry}"
+            android:enabled="true"
             android:exported="true"
             android:launchMode="singleTask"
             android:supportsPictureInPicture="true"
@@ -141,7 +142,7 @@
             </intent-filter>
         </activity>
 
-        <activity android:name=".text.PageArchiveActivity" android:enabled="${browserEntry}" android:exported="true" android:label="@string/page_archive_title">
+        <activity android:name=".text.PageArchiveActivity" android:enabled="true" android:exported="true" android:label="@string/page_archive_title">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -154,7 +155,7 @@
         <!-- Local text files are read here, not in the WebView: file/content access stays off. -->
         <activity
             android:name=".text.PlainTextActivity"
-            android:enabled="${browserEntry}"
+            android:enabled="true"
             android:exported="true"
             android:label="@string/plain_text_viewer">
             <intent-filter>
@@ -193,13 +194,13 @@
 
         <activity-alias
             android:name=".text.InternalTextViewer"
-            android:enabled="${browserEntry}"
+            android:enabled="true"
             android:targetActivity=".text.PlainTextActivity"
             android:exported="false" />
 
         <service
             android:name=".filter.FilterUpdateJob"
-            android:enabled="${browserEntry}"
+            android:enabled="true"
             android:permission="android.permission.BIND_JOB_SERVICE"
             android:exported="true" />
         <provider

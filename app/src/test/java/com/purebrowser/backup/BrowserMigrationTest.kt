@@ -639,4 +639,32 @@ class BrowserMigrationTest {
         assertEquals(listOf("browser"), withBrowser.failedGroups)
     }
 
+    @Test fun pinnedTabsSurviveBackupAndInvalidPinnedTypeIsRejected(): Unit = runBlocking {
+        val tabs = TabManager()
+        try {
+            tabs.currentTab!!.url = "https://one.example"
+            val pinnedId = tabs.createTab("https://pinned.example")
+            assertTrue(tabs.setPinned(1, true))
+            val export = app.settingsTransfer.collectMigration(
+                "test", tabs.snapshotMetadata(), partial = true, selectedGroups = setOf("tabs"),
+            )
+            val decoded = SettingsBackupCodec.decode(SettingsBackupCodec.encode(export.backup))
+            val restored = TabManager()
+            try {
+                assertTrue(restored.restoreMetadata(decoded.migration!!.tabSnapshot()))
+                assertEquals(pinnedId, restored.tabs.first().id)
+                assertTrue(restored.tabs.first().pinned)
+                assertFalse(restored.tabs.last().pinned)
+            } finally { restored.cleanup() }
+
+            // Non-boolean pinned field in a backup payload must fail validation.
+            val corrupted = JSONObject(SettingsBackupCodec.encode(export.backup))
+            corrupted.getJSONObject("migration").getJSONObject("tabs")
+                .getJSONArray("tabs").getJSONObject(0).put("pinned", "yes")
+            assertThrows(SettingsBackupException::class.java) {
+                SettingsBackupCodec.decode(corrupted.toString())
+            }
+        } finally { tabs.cleanup() }
+    }
+
 }

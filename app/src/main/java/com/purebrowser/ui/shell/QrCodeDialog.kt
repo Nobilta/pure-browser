@@ -83,7 +83,7 @@ internal fun QrCodeContent(url: String, code: android.graphics.Bitmap?, loading:
                     border = BorderStroke(1.dp, BrowserColors.cardBorder),
                 ) {
                     Image(
-                        bitmap = code.asImageBitmap(),
+                        bitmap = remember(code) { code.asImageBitmap() },
                         contentDescription = stringResource(R.string.qr_encode_title),
                         modifier = Modifier.padding(8.dp).fillMaxWidth().aspectRatio(1f),
                     )

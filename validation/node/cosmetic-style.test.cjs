@@ -74,3 +74,99 @@ test('refresh replaces rules and disabling restores content without an observer 
         assert.notEqual(w.getComputedStyle(w.document.querySelector('.sponsor')).display, 'none');
     } finally { w.close(); }
 });
+
+test('built-in scriptlets apply set-constant, abort traps, timer filters and json-prune safely', () => {
+    const dom = new JSDOM('<html><body></body></html>', {
+        url: 'https://example.com/', runScripts: 'outside-only',
+    });
+    const w = dom.window;
+    const scheduled = [];
+    w.setTimeout = function (cb, delay) { scheduled.push([cb, delay]); return scheduled.length; };
+    const apply = w.eval(source);
+    try {
+        const specs = JSON.stringify([
+            { name: 'set-constant', args: ['ads.enabled', 'false'] },
+            { name: 'set-constant', args: ['ads.check', 'trueFunc'] },
+            { name: 'abort-on-property-read', args: ['antiAdblock.detect'] },
+            { name: 'abort-on-property-write', args: ['antiAdblock.flag'] },
+            { name: 'no-setTimeout-if', args: ['showAdWall', '500'] },
+            { name: 'no-setTimeout-if', args: ['zeroDelayAd', '0'] },
+            { name: 'json-prune', args: ['adSlots meta.sponsor'] },
+        ]);
+        apply(w, '', specs, '');
+        w.ads = {};
+        assert.equal(w.ads.enabled, false);
+        assert.equal(w.ads.check(), true);
+        w.antiAdblock = {};
+        assert.throws(() => w.antiAdblock.detect, /__pureAbort_/);
+        assert.throws(() => { w.antiAdblock.flag = 1; }, /__pureAbort_/);
+        assert.equal(w.setTimeout(function showAdWall() {}, 500), 0);
+        assert.equal(w.setTimeout(function zeroDelayAd() {}), 0);
+        assert.equal(scheduled.length, 0);
+        assert.equal(w.setTimeout(function normalWork() {}, 500), 1);
+        assert.equal(scheduled.length, 1);
+        const pruned = w.JSON.parse('{"adSlots":[1],"meta":{"sponsor":"x","keep":2},"ok":true}');
+        assert.equal('adSlots' in pruned, false);
+        assert.equal('sponsor' in pruned.meta, false);
+        assert.equal(pruned.meta.keep, 2);
+        assert.equal(pruned.ok, true);
+    } finally { w.close(); }
+});
+
+test('procedural :has-text hides matching nodes and restores them when disabled', async () => {
+    const dom = new JSDOM(
+        '<html><body><div class="card">Sponsored Deal</div><div class="card">Organic Post</div></body></html>',
+        { url: 'https://example.com/', runScripts: 'outside-only' },
+    );
+    const w = dom.window;
+    const apply = w.eval(source);
+    try {
+        const proc = JSON.stringify([{ selector: '.card', text: 'Sponsored' }]);
+        apply(w, '', '', proc);
+        const cards = w.document.querySelectorAll('.card');
+        assert.equal(w.getComputedStyle(cards[0]).display, 'none');
+        assert.notEqual(w.getComputedStyle(cards[1]).display, 'none');
+        // Disabling filtering restores inline display state cleanly.
+        apply(w, '', '', '');
+        assert.notEqual(w.getComputedStyle(cards[0]).display, 'none');
+        assert.equal(cards[0].getAttribute('data-pure-hidden'), null);
+    } finally { w.close(); }
+});
+
+test('procedural hiding restores detached nodes before dropping its references', async () => {
+    const dom = new JSDOM(
+        '<html><body><div class="card" style="display:inline-block!important">Sponsored Deal</div></body></html>',
+        { url: 'https://example.com/', runScripts: 'outside-only' },
+    );
+    const w = dom.window, apply = w.eval(source);
+    try {
+        apply(w, '', '', JSON.stringify([{ selector: '.card', text: 'Sponsored' }]));
+        const card = w.document.querySelector('.card');
+        card.remove();
+        await tick();
+        assert.equal(card.getAttribute('data-pure-hidden'), null);
+        assert.equal(card.style.getPropertyValue('display'), 'inline-block');
+        assert.equal(card.style.getPropertyPriority('display'), 'important');
+        w.document.body.appendChild(card);
+        await new Promise(resolve => w.setTimeout(resolve, 180));
+        assert.equal(card.getAttribute('data-pure-hidden'), '1');
+        apply(w, '', '', '');
+        assert.equal(card.style.getPropertyValue('display'), 'inline-block');
+        assert.equal(card.style.getPropertyPriority('display'), 'important');
+    } finally { w.close(); }
+});
+
+test('json-prune scriptlet does not break procedural rule parsing', () => {
+    const dom = new JSDOM(
+        '<html><body><div class="card">Sponsored</div></body></html>',
+        { url: 'https://example.com/', runScripts: 'outside-only' },
+    );
+    const w = dom.window;
+    const apply = w.eval(source);
+    try {
+        const specs = JSON.stringify([{ name: 'json-prune', args: ['selector text'] }]);
+        const proc = JSON.stringify([{ selector: '.card', text: 'Sponsored' }]);
+        apply(w, '', specs, proc);
+        assert.equal(w.getComputedStyle(w.document.querySelector('.card')).display, 'none');
+    } finally { w.close(); }
+});

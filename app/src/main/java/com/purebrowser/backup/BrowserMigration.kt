@@ -92,8 +92,13 @@ internal object BrowserMigrationCodec {
             Preferences(ReaderStyle(), TranslationSettings(), hintKeys.associateWith { false }, null),
         ) {
             val hints = context.getSharedPreferences("onboarding", Context.MODE_PRIVATE)
+            val translationRepo = TranslationSettingsRepository(context)
+            val translation = translationRepo.load()
+            if (translationRepo.lastLoadKeyError) {
+                throw java.io.IOException("Translation API keys could not be decrypted")
+            }
             Preferences(
-                ReaderStyle.load(context), TranslationSettingsRepository(context).load(),
+                ReaderStyle.load(context), translation,
                 hintKeys.associateWith { hints.getBoolean(it, false) },
                 context.getSharedPreferences("reader_speech", Context.MODE_PRIVATE).getFloat("rate", 1f)
                     .takeIf { it.isFinite() }?.coerceIn(.5f, 2f) ?: 1f,
@@ -313,6 +318,7 @@ internal object BrowserMigrationCodec {
             require(url.isEmpty() || url == "about:blank" || com.purebrowser.core.UrlUtils.isHttpUrl(url))
             string(row, "title", TabManager.MAX_TAB_TITLE_LENGTH)
             string(row, "group", TabManager.MAX_TAB_GROUP_LENGTH)
+            if (row.has("pinned")) boolean(row, "pinned")
         }
     }
 
@@ -359,8 +365,10 @@ internal object BrowserMigrationCodec {
         return TabManager.storedTabs(snapshot, generation)
     }
 
-    fun restoreLanguage(context: Context, data: BrowserMigration) {
-        if (Build.VERSION.SDK_INT >= 33) context.getSystemService(LocaleManager::class.java)
+    fun restoreLanguage(context: Context, data: BrowserMigration): Boolean {
+        if (Build.VERSION.SDK_INT < 33) return false
+        context.getSystemService(LocaleManager::class.java)
             .applicationLocales = LocaleList.forLanguageTags(data.language)
+        return true
     }
 }

@@ -212,7 +212,7 @@ class HomeRepository(context: Context) {
                 val shared = SiteIcons.read(appContext, record.url)
                 val legacy = if (shared == null) decodeIcon(record.iconFile) else null
                 val saved = shared != null || (legacy != null && SiteIcons.write(appContext, record.url, legacy))
-                shared?.recycle(); legacy?.recycle()
+                legacy?.recycle()
                 if (saved) record.copy(iconFile = null) else record
             }
         }
@@ -237,11 +237,9 @@ class HomeRepository(context: Context) {
                             put("image", android.util.Base64.encodeToString(file.readBytes(), android.util.Base64.NO_WRAP))
                         }
                         if (!record.customIcon && !has("image")) SiteIcons.read(appContext, record.url)?.let { icon ->
-                            try {
-                                val bytes = java.io.ByteArrayOutputStream()
-                                check(icon.compress(Bitmap.CompressFormat.PNG, 100, bytes))
-                                put("image", android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP))
-                            } finally { icon.recycle() }
+                            val bytes = java.io.ByteArrayOutputStream()
+                            check(!icon.isRecycled && icon.compress(Bitmap.CompressFormat.PNG, 100, bytes))
+                            put("image", android.util.Base64.encodeToString(bytes.toByteArray(), android.util.Base64.NO_WRAP))
                         }
                     })
             }

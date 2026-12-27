@@ -23,10 +23,12 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
@@ -53,23 +55,97 @@ import kotlinx.coroutines.Job
  */
 val LocalSnackbarHostState = staticCompositionLocalOf<SnackbarHostState?> { null }
 
-/** Mounted windows own feedback until their exit finishes; only the top one renders it. */
-internal class SnackbarWindows {
+/** Sentinel owner for an exiting or hidden overlay so it stops claiming snackbars immediately. */
+internal val InactiveSnackbarOwner = Any()
+
+/**
+ * Coordinates snackbar visibility across the Activity window and modal Dialog windows
+ * (sheets and dialogs) sharing one [SnackbarHostState].
+ *
+ * - Ordinary transient snackbars (`actionLabel == null && !important`) are dismissed when a
+ *   new overlay covers their window or when the overlay that presented them closes, preventing
+ *   stale status text from jumping onto overlays or reappearing underneath.
+ * - Action-bearing (e.g. Undo) and `important` snackbars always render on the topmost active
+ *   window so they are never occluded behind sheets or dialogs, while [SnackbarAutoDismiss]
+ *   at the Activity root preserves their remaining display timeout across window handoffs.
+ */
+internal class SnackbarWindows(val managedTimeout: Boolean = false) {
     private val owners = androidx.compose.runtime.mutableStateListOf<Any>()
-    fun attach(owner: Any) { owners.add(owner) }
-    fun detach(owner: Any) { owners.remove(owner) }
-    fun isTop(owner: Any?) = owners.lastOrNull() === owner
+    private var presentedData: SnackbarData? = null
+    private var presentedOwner: Any? = null
+    private var hasPresented: Boolean = false
+
+    fun attach(owner: Any, hostState: SnackbarHostState? = null) {
+        if (owner !in owners) owners.add(owner)
+        val current = hostState?.currentSnackbarData ?: return
+        if (isOrdinary(current) && hasPresented && presentedData === current && presentedOwner !== owner) {
+            clearPresented(current)
+            current.dismiss()
+        }
+    }
+
+    fun detach(owner: Any, hostState: SnackbarHostState? = null) {
+        owners.remove(owner)
+        val current = hostState?.currentSnackbarData
+        if (hasPresented && presentedOwner === owner) {
+            if (current != null && presentedData === current && isOrdinary(current)) {
+                clearPresented(current)
+                current.dismiss()
+            } else {
+                presentedData = null
+                presentedOwner = null
+                hasPresented = false
+            }
+        }
+    }
+
+    fun markPresented(data: SnackbarData, owner: Any?) {
+        if (!hasPresented || presentedData !== data || presentedOwner !== owner) {
+            presentedData = data
+            presentedOwner = owner
+            hasPresented = true
+        }
+    }
+
+    fun clearIfGone(current: SnackbarData?) {
+        if (hasPresented && presentedData !== current) {
+            presentedData = null
+            presentedOwner = null
+            hasPresented = false
+        }
+    }
+
+    fun isTop(owner: Any?) = owner !== InactiveSnackbarOwner && owners.lastOrNull() === owner
+
+    fun shouldRender(owner: Any?, current: SnackbarData?): Boolean = isTop(owner)
+
+    private fun clearPresented(data: SnackbarData) {
+        if (presentedData === data) {
+            presentedData = null
+            presentedOwner = null
+            hasPresented = false
+        }
+    }
+
+    private fun isOrdinary(data: SnackbarData): Boolean =
+        data.visuals.actionLabel == null && (data.visuals as? FeedbackMessage)?.important != true
 }
 internal val LocalSnackbarWindows = staticCompositionLocalOf<SnackbarWindows?> { null }
 internal val LocalSnackbarWindowOwner = staticCompositionLocalOf<Any?> { null }
 
 @Composable
-internal fun rememberSnackbarWindow(visible: Boolean = true): Any {
+internal fun rememberSnackbarWindow(
+    visible: Boolean = true,
+    hostState: SnackbarHostState? = LocalSnackbarHostState.current,
+): Any {
     val windows = LocalSnackbarWindows.current
     val owner = remember { Any() }
+    val currentHost by rememberUpdatedState(hostState)
     androidx.compose.runtime.DisposableEffect(windows, owner, visible) {
-        if (visible) windows?.attach(owner)
-        onDispose { windows?.detach(owner) }
+        if (visible) windows?.attach(owner, currentHost)
+        onDispose {
+            if (visible) windows?.detach(owner, currentHost)
+        }
     }
     return owner
 }
@@ -84,12 +160,16 @@ internal data class FeedbackMessage(
     val important: Boolean = false,
     /** Optional tab owner for feedback produced by a page that may be replaced before display. */
     val ownerTabId: String? = null,
+    /** Optional completion callback invoked with whether the action was clicked. */
+    val onDone: ((Boolean) -> Unit)? = null,
 ) : SnackbarVisuals {
+    /** True while an interrupted important message was re-queued and has not finally finished. */
+    var requeued: Boolean = false
     override val withDismissAction: Boolean get() = false
     override val duration: SnackbarDuration
-        // Ordinary messages use a 2 s base in SwipeDismissSnackbarHost, extended for accessibility;
-        // action-bearing messages keep the full 10 s window.
-        get() = if (actionLabel != null) SnackbarDuration.Long else SnackbarDuration.Short
+        // Handled once by SnackbarAutoDismiss so switching between Activity and Dialog hosts
+        // never restarts Material 3's internal short/long dismissal coroutine from zero.
+        get() = SnackbarDuration.Indefinite
 }
 
 /**
@@ -124,22 +204,29 @@ internal class FeedbackQueue(private val maxOrdinary: Int = 3) {
         if (message.actionLabel == null) {
             if (visibleMessage == message.message) return false
             if (items.any { it.actionLabel == null && it.message == message.message }) return false
-            if (visibleAction != null) items.removeAll { it.actionLabel == null && !it.important }
+            if (visibleAction != null) {
+                val dropped = items.filter { it.actionLabel == null && !it.important }
+                items.removeAll(dropped)
+                dropped.forEach { it.onDone?.invoke(false) }
+            }
         }
         items.addLast(message)
         while (items.count { it.actionLabel == null && !it.important } > maxOrdinary) {
             val dropped = items.firstOrNull { it.actionLabel == null && !it.important } ?: break
             items.remove(dropped)
+            dropped.onDone?.invoke(false)
         }
         return true
     }
 
     /** Put an interrupted result back before other results; pending actions still go first. */
-    fun restoreInterrupted(message: FeedbackMessage) {
+    fun restoreInterrupted(message: FeedbackMessage): Boolean {
         if (message.important && message.actionLabel == null &&
             items.none { it.actionLabel == null && it.message == message.message }) {
             items.addFirst(message)
+            return true
         }
+        return false
     }
 
     fun removeFirst(): FeedbackMessage? {
@@ -153,6 +240,40 @@ internal class FeedbackQueue(private val maxOrdinary: Int = 3) {
 }
 
 /**
+ * Single auto-dismiss timer for [hostState]. Mounted once at the Activity root when
+ * [SnackbarWindows.managedTimeout] is true so opening or closing a sheet/dialog never resets
+ * the remaining display time of an active snackbar.
+ */
+@Composable
+internal fun SnackbarAutoDismiss(hostState: SnackbarHostState) {
+    val windows = LocalSnackbarWindows.current
+    val current = hostState.currentSnackbarData
+    val accessibilityManager = LocalAccessibilityManager.current
+    LaunchedEffect(current, accessibilityManager) {
+        if (current == null) {
+            windows?.clearIfGone(null)
+            return@LaunchedEffect
+        }
+        val visuals = current.visuals
+        val hasAction = visuals.actionLabel != null
+        val baseMillis = when {
+            visuals is FeedbackMessage -> if (hasAction) FEEDBACK_LONG_MS else FEEDBACK_SHORT_MS
+            visuals.duration == SnackbarDuration.Indefinite -> return@LaunchedEffect
+            hasAction -> if (visuals.duration == SnackbarDuration.Short) 4_000L else FEEDBACK_LONG_MS
+            else -> FEEDBACK_SHORT_MS
+        }
+        val timeout = accessibilityManager?.calculateRecommendedTimeoutMillis(
+            originalTimeoutMillis = baseMillis,
+            containsIcons = false,
+            containsText = true,
+            containsControls = hasAction,
+        ) ?: baseMillis
+        delay(timeout)
+        if (hostState.currentSnackbarData === current) current.dismiss()
+    }
+}
+
+/**
  * SnackbarHost with the swipe-to-dismiss the Material spec describes but the component leaves
  * to the caller. A horizontal drag moves the bar; releasing past 80dp dismisses the current
  * snackbar. Taps still reach the action because the detector waits for horizontal slop.
@@ -162,23 +283,15 @@ fun SwipeDismissSnackbarHost(
     hostState: SnackbarHostState,
     modifier: Modifier = Modifier,
 ) {
-    if (LocalSnackbarWindows.current?.isTop(LocalSnackbarWindowOwner.current) == false) return
+    val windows = LocalSnackbarWindows.current
+    val owner = LocalSnackbarWindowOwner.current
     val current = hostState.currentSnackbarData
-    val accessibilityManager = LocalAccessibilityManager.current
-    LaunchedEffect(current, accessibilityManager) {
-        val data = current ?: return@LaunchedEffect
-        // Material 3 only offers 4 s (Short) and 10 s (Long). Ordinary feedback is kept to
-        // a 2 s base here; both timers respect the system's recommended reading time.
-        if (data.visuals.actionLabel == null) {
-            val timeout = accessibilityManager?.calculateRecommendedTimeoutMillis(
-                originalTimeoutMillis = FEEDBACK_SHORT_MS,
-                containsIcons = false,
-                containsText = true,
-                containsControls = false,
-            ) ?: FEEDBACK_SHORT_MS
-            delay(timeout)
-            if (hostState.currentSnackbarData === data) data.dismiss()
-        }
+    if (windows != null && !windows.shouldRender(owner, current)) return
+    if (windows != null && current != null) {
+        SideEffect { windows.markPresented(current, owner) }
+    }
+    if (windows == null || !windows.managedTimeout) {
+        SnackbarAutoDismiss(hostState)
     }
     SnackbarHost(hostState = hostState, modifier = modifier) { data ->
         // Material keeps the outgoing item alive; its drag must belong to that item too.
@@ -276,3 +389,4 @@ private fun BrowserSnackbar(data: SnackbarData, modifier: Modifier = Modifier) {
 }
 
 private const val FEEDBACK_SHORT_MS = 2_000L
+private const val FEEDBACK_LONG_MS = 10_000L

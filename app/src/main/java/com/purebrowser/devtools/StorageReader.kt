@@ -2,6 +2,7 @@ package com.purebrowser.devtools
 
 import android.annotation.SuppressLint
 import android.webkit.CookieManager
+import androidx.core.net.toUri
 import androidx.webkit.CookieManagerCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
@@ -266,7 +267,7 @@ internal class StorageReader(private val session: DevToolsSession) {
     companion object {
         /** Preserve cookie identity and flags; never guess a path hidden by an older provider. */
         internal fun cookieHeader(snapshot: CookieResult, name: String, value: String?, cookie: CookieRow? = null): String? {
-            val url = android.net.Uri.parse(snapshot.url)
+            val url = snapshot.url.toUri()
             val host = url.host ?: return null
             if (url.scheme !in listOf("http", "https") || name.isEmpty() ||
                 name.any { it <= ' ' || it >= '\u007f' || it in "()<>@,;:\\\"/[]?={}" } ||

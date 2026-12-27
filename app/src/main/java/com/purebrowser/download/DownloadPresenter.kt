@@ -57,10 +57,6 @@ class DownloadPresenter(
         }
     }
 
-    fun clearCompleted(deleteFiles: Boolean) {
-        handler.clearCompleted(deleteFiles) { result -> notifyCleared(result, deleteFiles) }
-    }
-
     private fun notifyCleared(result: DownloadDeleteResult, deleteFiles: Boolean) {
         when {
             result.failedFileCount > 0 -> notify(

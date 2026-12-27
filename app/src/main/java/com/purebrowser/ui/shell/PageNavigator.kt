@@ -48,11 +48,21 @@ internal class PageNavigator(
         loadReady(url, isRedirect)
     }
 
-    private fun loadReady(url: String, isRedirect: Boolean = false) {
+    /** Continue one rewritten link with Chromium's observed Referer and navigation setup. */
+    fun loadObserved(url: String, referer: String?) {
+        if (!UrlUtils.isHttpUrl(url)) return
+        if (readiness.awaitPrivacy { loadObserved(url, referer) }) return
+        if (awaitPageScripts(allowTabRestore = true) { loadObserved(url, referer) }) return
+        prepareNavigation(url)
+        loadReady(url, referer = referer)
+    }
+
+    private fun loadReady(url: String, isRedirect: Boolean = false, referer: String? = null) {
         val tab = tabs().currentTab
         tab?.mediaNavigation = tab?.mediaNavigation?.follow(url, isRedirect = false)
             ?.let { if (isRedirect) it else it.forLoad() }
-        val headers = tab?.mediaNavigation?.headersFor(url).orEmpty()
+        val headers = if (referer != null && UrlUtils.isHttpUrl(referer)) mapOf("Referer" to referer)
+            else tab?.mediaNavigation?.headersFor(url).orEmpty()
         onRequestContextChanged(url)
         state.onNavigationRequested(url)
         if (headers.isEmpty()) webView().loadUrl(url) else webView().loadUrl(url, headers)
@@ -134,7 +144,16 @@ internal class PageNavigator(
                     onFinished?.invoke()
                     return
                 }
-                tabs().currentTab?.discardSnapshotsForNavigation(target.url)
+                tabs().currentTab?.apply {
+                    suppressHomeDashboard = false
+                    // A late provider response must not replace the user's new destination.
+                    if (localDocumentUri != null) {
+                        localDocumentUri = null
+                        localSubpagePath = null
+                        title = ""
+                    }
+                    discardSnapshotsForNavigation(target.url)
+                }
                 prepareNavigation(target.url)
                 if (clearHistory) clearHistoryAfterNavigation()
                 loadReady(target.url)
@@ -212,7 +231,8 @@ internal class PageNavigator(
                 // decide whether this is a fresh tab.
                 val current = if (isHomeDocument(state.currentUrl)) manager.currentTab?.url.orEmpty()
                 else state.currentUrl
-                if (isHomeDocument(current) || current.isBlank()) {
+                // A pinned local document can still be waiting for its provider at cold start.
+                if (manager.currentTab?.localDocumentUri == null && (isHomeDocument(current) || current.isBlank())) {
                     navigate(target.url, clearHistory = false, onFinished = onFinished)
                 } else {
                     openNewTab(target.url)

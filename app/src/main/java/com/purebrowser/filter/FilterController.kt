@@ -119,30 +119,109 @@ class FilterController(
     /** Re-evaluate with the current loaded lists. Called only when a user asks for details. */
     fun explain(url: String, document: String, type: ResourceType): Explanation {
         val sources = lock.read { activeSources }
-        var blocking: Pair<String, String>? = null
-        var exception: Pair<String, String>? = null
-        for ((name, text) in sources) {
-            val (hit, allow) = NativeFilter.explainList(text, url, document, type)
-            if (blocking == null && hit != null) blocking = name to hit
-            if (exception == null && allow != null) exception = name to allow
+        if (sources.isEmpty()) return Explanation(null, null)
+        // The explicit diagnostic parser sees all loaded sources together so a $badfilter
+        // from one subscription disables its equivalent rule from another.
+        val combined = sources.joinToString("\n") { it.second }
+        val (blockingRule, exceptionRule) = NativeFilter.explainList(combined, url, document, type)
+        fun sourceFor(rule: String?): Pair<String, String>? {
+            if (rule == null) return null
+            val source = sources.firstOrNull { (_, text) -> text.lineSequence().any { it.trim() == rule } } ?: return null
+            return source.first to rule
         }
-        return Explanation(blocking, exception)
+        return Explanation(sourceFor(blockingRule), sourceFor(exceptionRule))
     }
 
-    fun cosmeticCss(url: String, siteEnabled: Boolean = true): String =
-        if (_enabled.value && siteEnabled) lock.read { filter?.cosmeticCss(url).orEmpty() } else ""
+    fun cosmeticCss(url: String, siteEnabled: Boolean = true, topUrl: String = ""): String =
+        if (_enabled.value && siteEnabled) lock.read { filter?.cosmeticCss(url, topUrl).orEmpty() } else ""
+
+    fun cosmeticScriptlets(url: String, siteEnabled: Boolean = true, topUrl: String = ""): String =
+        if (_enabled.value && siteEnabled) lock.read { filter?.cosmeticScriptlets(url, topUrl).orEmpty() } else ""
+
+    fun cosmeticProcedural(url: String, siteEnabled: Boolean = true, topUrl: String = ""): String =
+        if (_enabled.value && siteEnabled) lock.read { filter?.cosmeticProcedural(url, topUrl).orEmpty() } else ""
+
+    fun cleanUrl(
+        requestUrl: String,
+        documentUrl: String,
+        siteEnabled: Boolean = true,
+        type: ResourceType = ResourceType.DOCUMENT,
+    ): String? {
+        if (!_enabled.value || !siteEnabled) return null
+        if (requestUrl.length > MAX_URL_LENGTH || documentUrl.length > MAX_URL_LENGTH) return null
+        return lock.read { filter?.cleanUrl(requestUrl, documentUrl, type) }
+    }
+
+    enum class FilterAction(val code: Int) {
+        ALLOW(0),
+        BLOCK(1),
+        NOOP_JS(2),
+        NOOP_TEXT(3),
+        NOOP_CSS(4),
+        NOOP_HTML(5),
+        PIXEL_GIF(6),
+        PIXEL_PNG_2X2(7),
+        NOOP_JSON(8),
+        NOOP_VAST_3(9),
+        PIXEL_PNG_3X2(10),
+        PIXEL_PNG_32X32(11),
+        NOOP_VAST_2(12),
+        NOOP_VAST_4(13),
+        NOOP_VMAP_1(14);
+
+        companion object {
+            fun fromCode(code: Int): FilterAction = entries.firstOrNull { it.code == code } ?: ALLOW
+        }
+    }
+
+    fun evaluate(
+        request: WebResourceRequest,
+        documentUrl: String,
+        siteEnabled: Boolean = true,
+        type: ResourceType = classifyResourceType(request),
+        countForPage: Boolean = true,
+    ): FilterAction {
+        if (!_enabled.value || !siteEnabled || request.isForMainFrame) return FilterAction.ALLOW
+        val requestUrl = request.url.toString()
+        if (requestUrl.length > MAX_URL_LENGTH || documentUrl.length > MAX_URL_LENGTH) return FilterAction.ALLOW
+        val code = lock.read { filter?.matchAction(requestUrl, documentUrl, type) ?: 0 }
+        val action = FilterAction.fromCode(code)
+        if (action != FilterAction.ALLOW && countForPage) _blockedCount.update { it + 1 }
+        return action
+    }
+
+    fun stubResponse(action: FilterAction): android.webkit.WebResourceResponse? {
+        val headers = mapOf(
+            "Cache-Control" to "no-store",
+            "Access-Control-Allow-Origin" to "*",
+        )
+        fun text(mime: String, body: String) = android.webkit.WebResourceResponse(
+            mime, "UTF-8", 200, "OK", headers, java.io.ByteArrayInputStream(body.toByteArray(Charsets.UTF_8)),
+        )
+        fun binary(mime: String, bytes: ByteArray) = android.webkit.WebResourceResponse(
+            mime, null, 200, "OK", headers, java.io.ByteArrayInputStream(bytes),
+        )
+        return when (action) {
+            FilterAction.ALLOW, FilterAction.BLOCK -> null
+            FilterAction.NOOP_JS -> text("application/javascript", "(()=>{})();")
+            FilterAction.NOOP_TEXT -> text("text/plain", "")
+            FilterAction.NOOP_CSS -> text("text/css", "")
+            FilterAction.NOOP_HTML -> text("text/html", "<!doctype html><html><body></body></html>")
+            FilterAction.PIXEL_GIF -> binary("image/gif", TRANSPARENT_GIF_1X1)
+            FilterAction.PIXEL_PNG_2X2 -> binary("image/png", TRANSPARENT_PNG_2X2)
+            FilterAction.PIXEL_PNG_3X2 -> binary("image/png", TRANSPARENT_PNG_3X2)
+            FilterAction.PIXEL_PNG_32X32 -> binary("image/png", TRANSPARENT_PNG_32X32)
+            FilterAction.NOOP_JSON -> text("application/json", "{}")
+            FilterAction.NOOP_VAST_2 -> text("text/xml", "<VAST version=\"2.0\"/>")
+            FilterAction.NOOP_VAST_3 -> text("text/xml", "<VAST version=\"3.0\"/>")
+            FilterAction.NOOP_VAST_4 -> text("text/xml", "<VAST version=\"4.0\"/>")
+            FilterAction.NOOP_VMAP_1 -> text("text/xml", """<vmap:VMAP xmlns:vmap="http://www.iab.net/videosuite/vmap" version="1.0"/>""")
+        }
+    }
 
     fun shouldBlock(request: WebResourceRequest, documentUrl: String, siteEnabled: Boolean = true,
-        type: ResourceType = classifyResourceType(request), countForPage: Boolean = true): Boolean {
-        if (!_enabled.value || !siteEnabled || request.isForMainFrame) return false
-        val requestUrl = request.url.toString()
-        if (requestUrl.length > MAX_URL_LENGTH || documentUrl.length > MAX_URL_LENGTH) return false
-        val hit = lock.read {
-            filter?.shouldBlock(requestUrl, documentUrl, type) ?: false
-        }
-        if (hit && countForPage) _blockedCount.update { it + 1 }
-        return hit
-    }
+        type: ResourceType = classifyResourceType(request), countForPage: Boolean = true): Boolean =
+        evaluate(request, documentUrl, siteEnabled, type, countForPage) != FilterAction.ALLOW
 
     fun close() {
         if (!closed.compareAndSet(false, true)) return
@@ -250,6 +329,22 @@ class FilterController(
 
     companion object {
         const val MAX_URL_LENGTH = 8_192
+        private val TRANSPARENT_GIF_1X1 = byteArrayOf(
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x01, 0x00, 0x01, 0x00, 0x80.toByte(), 0x00, 0x00,
+            0xFF.toByte(), 0xFF.toByte(), 0xFF.toByte(), 0x00, 0x00, 0x00, 0x21, 0xF9.toByte(), 0x04,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00,
+            0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+        )
+        // Transparent RGBA PNGs. Decode once, then serve the same bytes for each request.
+        private val TRANSPARENT_PNG_2X2 = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAC0lEQVR42mNgQAcAABIAAeRVjecAAAAASUVORK5CYII=",
+        )
+        private val TRANSPARENT_PNG_3X2 = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAC0lEQVR42mNgwAUAABoAAS+Yl6YAAAAASUVORK5CYII=",
+        )
+        private val TRANSPARENT_PNG_32X32 = java.util.Base64.getDecoder().decode(
+            "iVBORw0KGgoAAAANSUhEUgAAACAAAAAgCAYAAABzenr0AAAAGklEQVR42u3BAQEAAACCIP+vbkhAAQAAAO8GECAAAcm1w7EAAAAASUVORK5CYII=",
+        )
 
         /** UTF-8 size without copying the text; the list caps are byte budgets, not character counts. */
         fun utf8Bytes(text: String): Long {

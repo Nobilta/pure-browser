@@ -17,6 +17,17 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], application = Application::class)
 class UrlUtilsTest {
+    @Test fun httpsUpgradePreservesExplicitNonDefaultPortsAndHandlesPort80() {
+        assertTrue(UrlUtils.isHttpsUpgrade("https://example.com:8080/path?q=1", "http://example.com:8080/path?q=1"))
+        assertTrue(UrlUtils.isHttpsUpgrade("https://example.com/path", "http://example.com:80/path"))
+        for ((actual, expected) in listOf(
+            "https://example.com:80/path" to "http://example.com:80/path",
+            "https://example.com:8443/path" to "http://example.com:8080/path",
+            "https://other.example.com:8080/path" to "http://example.com:8080/path",
+            "https://example.com:8080/other" to "http://example.com:8080/path",
+        )) assertFalse(UrlUtils.isHttpsUpgrade(actual, expected))
+    }
+
     @Test fun authorityAndNumericAddressUseUnambiguousDelimiters() {
         assertFalse(UrlUtils.isHttpUrl("https://one.example\\@two.example/"))
         assertFalse(UrlUtils.isHttpUrl("https://[::１]/"))

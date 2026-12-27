@@ -2,6 +2,7 @@ package com.purebrowser.ui.shell
 
 import com.purebrowser.ui.components.browserFocusRing
 import com.purebrowser.ui.components.BrowserSecondaryButton
+import com.purebrowser.ui.components.BrowserPrimaryButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableIntStateOf
 import android.view.ViewGroup
@@ -26,13 +27,12 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
@@ -40,6 +40,8 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -104,6 +106,7 @@ fun BrowserScreen(
     onMenu: () -> Unit,
     onTabs: () -> Unit,
     tabCount: Int,
+    isCurrentTabPinned: Boolean = false,
     isVideoFullscreen: Boolean = false,
     translationVisible: Boolean = false,
     translationTranslating: Boolean = false,
@@ -112,6 +115,9 @@ fun BrowserScreen(
     mediaCount: Int = 0,
     onCast: () -> Unit = {},
     showHomeDashboard: Boolean = false,
+    localHtmlRestoring: Boolean = false,
+    localHtmlNeedsReselection: Boolean = false,
+    onReselectLocalHtml: () -> Unit = {},
     homeShortcuts: List<HomeShortcut> = emptyList(),
     onOpenHomeShortcut: (HomeShortcut) -> Unit = {},
     onSaveHomeShortcut: suspend (String, String, String, ShortcutIconChange) -> ShortcutSaveResult = { _, _, _, _ -> ShortcutSaveResult.FAILED },
@@ -141,7 +147,7 @@ fun BrowserScreen(
     isBrowserFullscreen: Boolean = false,
     onContinueFullscreen: () -> Unit = {},
     onExitBrowserFullscreen: () -> Unit = {},
-    onSwitchTab: (Int) -> Unit = {},
+    onSwitchTab: (Int) -> Boolean = { false },
     onRetryPage: () -> Unit = onReloadOrStop,
     onSecurityClick: () -> Unit = {},
     onOpenSiteSettings: (() -> Unit)? = null,
@@ -158,6 +164,7 @@ fun BrowserScreen(
     /** The open sheet renders the snackbar itself; the page behind it must not draw a second one. */
     suppressSnackbar: Boolean = false,
     speechControls: (@Composable () -> Unit)? = null,
+    webViewAttachmentRevision: Int = 0,
 ) {
     val focusManager = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -247,13 +254,13 @@ fun BrowserScreen(
 
     val combinedBar: @Composable () -> Unit = {
         CombinedBrowserToolbar(
-            canGoBack = state.canGoBack || tabCount > 1, canGoForward = state.canGoForward,
+            canGoBack = state.canGoBack || (tabCount > 1 && !isCurrentTabPinned), canGoForward = state.canGoForward,
             onBack = { if (state.isOmnibarFocused) finishEditing() else onBack() },
             onBackLongPress = { finishEditing(); onBackLongPress() },
             onForward = { finishEditing(); onForward() }, onHome = { finishEditing(); onHome() },
             onTabs = { finishEditing(); onTabs() }, onNewTab = { finishEditing(); onNewTab() },
             onMenu = { finishEditing(); onMenu() }, tabCount = tabCount,
-            swipeTabs = swipeTabs, onSwitchTab = { finishEditing(); onSwitchTab(it) },
+            swipeTabs = swipeTabs, onSwitchTab = { onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
             isEditing = state.isOmnibarFocused,
             isIncognito = isIncognito,
             progress = {
@@ -387,6 +394,7 @@ fun BrowserScreen(
                         refresh.isEnabled = pullEnabled
                     }
                     val holder = refresh.content
+                    holder.tag = webViewAttachmentRevision
                     if (holder.getChildAt(0) !== webView) {
                         refresh.cancelPull()
                         holder.removeAllViews()
@@ -418,6 +426,9 @@ fun BrowserScreen(
                         if (state.isOmnibarFocused && !bottomAddressBar) hideFromAccessibility()
                     },
                 )
+            }
+            PageOverlay(visible = localHtmlRestoring || localHtmlNeedsReselection) {
+                LocalHtmlRestoreCard(localHtmlRestoring, onReselectLocalHtml)
             }
             // PageOverlay keeps these five inside the page box: a plain AnimatedVisibility here
             // resolves to the ColumnScope overload of the outer layout instead.
@@ -693,7 +704,7 @@ fun BrowserScreen(
             // A page field or the find bar owns the bottom while its keyboard is up, so the
             // independent navigation row gives that space back and returns with the keyboard.
             if (!bottomAddressBar && !state.isOmnibarFocused && !imeVisible) BrowserToolbar(
-                canGoBack = state.canGoBack || tabCount > 1,
+                canGoBack = state.canGoBack || (tabCount > 1 && !isCurrentTabPinned),
                 canGoForward = state.canGoForward,
                 onBack = onBack,
                 onBackLongPress = { finishEditing(); onBackLongPress() },
@@ -702,7 +713,7 @@ fun BrowserScreen(
                 onTabs = { finishEditing(); onTabs() },
                 onNewTab = { finishEditing(); onNewTab() },
                 swipeTabs = swipeTabs,
-                onSwitchTab = { finishEditing(); onSwitchTab(it) },
+                onSwitchTab = { onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
                 tabCount = tabCount,
                 isIncognito = isIncognito,
                 onMenu = { finishEditing(); onMenu() },
@@ -771,6 +782,30 @@ private fun Modifier.reportsCollapsibleHeight(state: BrowserState): Modifier {
     val density = LocalDensity.current.density
     return onSizeChanged { size ->
         if (size.height > 0) state.onCollapsibleChromeHeightChanged(size.height, density)
+    }
+}
+
+@Composable
+private fun LocalHtmlRestoreCard(restoring: Boolean, onReselect: () -> Unit) {
+    Box(
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface).padding(24.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                stringResource(if (restoring) R.string.local_html_restore_waiting else R.string.local_html_restore_unavailable),
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+            if (!restoring) BrowserPrimaryButton(onClick = onReselect, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+                Text(stringResource(R.string.local_html_reselect_action))
+            }
+        }
     }
 }
 

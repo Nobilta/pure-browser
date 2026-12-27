@@ -22,6 +22,6 @@ internal fun BookmarkIcon(url: String) {
     val bitmap = produceState<android.graphics.Bitmap?>(null, url) {
         value = withContext(Dispatchers.IO) { SiteIcons.read(context, url) }
     }.value
-    if (bitmap != null) Image(androidx.compose.runtime.remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.size(24.dp))
+    if (bitmap != null && !bitmap.isRecycled) Image(androidx.compose.runtime.remember(bitmap) { bitmap.asImageBitmap() }, null, Modifier.size(24.dp))
     else Icon(painterResource(R.drawable.ic_ui_globe), null, Modifier.size(24.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
 }

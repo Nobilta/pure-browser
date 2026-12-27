@@ -137,6 +137,8 @@ class BrowserSessionState(application: Application) : AndroidViewModel(applicati
     }
 
     var pendingLocalHtmlDirectory by mutableStateOf<LocalHtmlDocument?>(null)
+    internal var openingLocalHtmlTabs by mutableStateOf(emptySet<String>())
+        private set
     val fullscreenPreference = com.purebrowser.data.FullscreenPreferenceState()
 
     private var startupUpdateStarted = false
@@ -246,7 +248,13 @@ class BrowserSessionState(application: Application) : AndroidViewModel(applicati
         exitResult.value = null
     }
 
-    internal data class LocalHtmlOpenResult(val owner: TabManager?, val document: LocalHtmlDocument?) {
+    internal data class LocalHtmlOpenResult(
+        val owner: TabManager?,
+        val document: LocalHtmlDocument?,
+        val targetTabId: String? = null,
+        val userInitiated: Boolean = true,
+        val subpagePath: String? = null,
+    ) {
         companion object {
             // A cancellation carries no file name, URI or private-session reference.
             val CANCELLED = LocalHtmlOpenResult(null, null)
@@ -256,13 +264,25 @@ class BrowserSessionState(application: Application) : AndroidViewModel(applicati
     internal val localHtmlOpenResults = htmlOpenResults.asStateFlow()
 
     /** Keep slow provider reads and their results across Activity recreation. */
-    internal fun openLocalHtml(uri: Uri) {
+    internal fun openLocalHtml(
+        uri: Uri,
+        targetTabId: String? = null,
+        userInitiated: Boolean = true,
+        subpagePath: String? = null,
+    ) {
         val isPrivate = privacy.isIncognito
+        if (targetTabId != null) {
+            if (isPrivate || targetTabId in openingLocalHtmlTabs) return
+            openingLocalHtmlTabs += targetTabId
+        }
         val epoch = privacy.sessionEpoch
         val owner = if (isPrivate) privateTabs else normalTabs
         viewModelScope.launch {
             val document = try {
-                withContext(Dispatchers.IO) { LocalHtmlDocument.open(app, uri) }
+                withContext(Dispatchers.IO) {
+                    val opened = LocalHtmlDocument.open(app, uri)
+                    if (subpagePath != null && !opened.canOpenSubpage(app, subpagePath)) null else opened
+                }
             } catch (_: IOException) { null }
             catch (_: SecurityException) { null }
             catch (_: IllegalArgumentException) { null }
@@ -272,16 +292,25 @@ class BrowserSessionState(application: Application) : AndroidViewModel(applicati
             catch (_: NullPointerException) { null }
             catch (_: android.database.sqlite.SQLiteException) { null }
             htmlOpenResults.value += if (privacy.isIncognito == isPrivate && privacy.sessionEpoch == epoch) {
-                LocalHtmlOpenResult(owner, document)
-            } else LocalHtmlOpenResult.CANCELLED
+                LocalHtmlOpenResult(owner, document, targetTabId, userInitiated, subpagePath)
+            } else {
+                if (targetTabId != null) openingLocalHtmlTabs -= targetTabId
+                if (!userInitiated) return@launch
+                LocalHtmlOpenResult.CANCELLED
+            }
         }
     }
 
     internal fun consumeLocalHtmlOpenResults(): List<LocalHtmlOpenResult> =
-        htmlOpenResults.value.also { htmlOpenResults.value = emptyList() }
+        htmlOpenResults.value.also { results ->
+            results.forEach { it.targetTabId?.let { id -> openingLocalHtmlTabs -= id } }
+            htmlOpenResults.value = emptyList()
+        }
 
     private fun cancelQueuedHtmlOpens() {
-        if (htmlOpenResults.value.isNotEmpty()) htmlOpenResults.value = listOf(LocalHtmlOpenResult.CANCELLED)
+        if (consumeLocalHtmlOpenResults().any { it.userInitiated }) {
+            htmlOpenResults.value = listOf(LocalHtmlOpenResult.CANCELLED)
+        }
     }
 
     internal data class LocalHtmlDirectoryResult(

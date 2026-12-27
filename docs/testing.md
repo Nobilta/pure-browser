@@ -6,12 +6,11 @@
 
 开发以保持产品行为、减少维护成本和提供可核实结果为目标。先沿调用链确认问题，再选择能解决它的最小改动。
 
-- **实现依据。** UI 遵循[设计规范](design-system.md)，会话与存储遵循[无痕契约](incognito-policy.md)。重构和优化保持已有能力、兼容性、正常行为及失败反馈；产品取舍由用户明确决定后更新契约与测试。
+- **实现依据。** UI 与界面文案遵循[设计规范](design-system.md)，会话与存储遵循[无痕契约](incognito-policy.md)。重构和优化保持已有能力、兼容性、正常行为及失败反馈；产品取舍由用户明确决定后更新契约与测试。
 - **复用与边界。** 优先复用现有模块、协程和状态所有者，新增抽象应有具体复用需求。错误处理针对可复现问题和真实的系统、网络、文件边界；取消保持取消语义。假设性兜底、重复校验或重试、状态副本与默认成功会增加维护成本，不作为通用加固手段。
-- **核实与验证。** 审查意见先与代码和实际场景核对，再决定修复。实现偏离契约时修正实现，已有测试继续保护原有行为；测试假设有误时说明依据并修正，不能放宽业务断言掩盖回归。性能、内存和包体积优化以相同条件的前后对照为依据。
+- **核实与验证。** 审查意见先与代码和实际场景核对，再决定修复；涉及不确定的外部组件或平台 API 行为时，查阅官方文档并结合源码或依赖签名核实，不凭记忆猜测。实现偏离契约时修正实现，已有测试继续保护原有行为；测试假设有误时说明依据并修正，不能放宽业务断言掩盖回归。性能、内存和包体积优化以相同条件的前后对照为依据。
 - **工作区与交付。** 修改前检查 Git 状态，保留无关工作。提交、推送和发布遵循用户指令；向远程 `main` 提交 PR 时说明问题、结果及实际验证。一次改动同步对应文档，归属见[文档中心](README.md)。
 - **维护一致性。** 界面文字同步英文、简体和繁体并运行资源检查；Kotlin/Rust JNI 契约同步维护，Rust fmt/clippy 保持通过。脚本优先使用标准库，截图配色检查使用具备 Pillow 的 Python 环境。签名密钥、本机路径配置、生成产物和测试日志留在 Git 外。
-- **面向用户写界面。** 菜单和设置先用清楚的名称表达操作，能省去的小字不保留。只有名称仍不足以表达操作或容易误解的后果时，才加简短说明；不因涉及隐私、覆盖或费用就重复铺陈。动态数量和状态优先紧凑地显示在行尾。实现细节、开发要求和验收规则写进工程文档，具体样式遵循[设计规范](design-system.md)。
 
 ## 按改动选择检查
 
@@ -56,6 +55,8 @@ python3 -m unittest discover -s release -p 'test_*.py'
 python3 -m unittest discover -s validation/tools -p 'test_*.py'
 # 定向 JVM 示例：
 ./gradlew :app:testDebugUnitTest --tests 'com.purebrowser.download.*' --console=plain
+# 全量 JVM 并行加速入口（build-and-test.sh 默认使用；保持单一 plain Robolectric 沙箱并行、其余用例串行）：
+./gradlew :app:testDebugUnitTestFast --console=plain
 ```
 
 Windows Git Bash 中 Python 命令用 `python`，构建入口可设置 `PYTHON=python`。
@@ -64,14 +65,14 @@ Node 测试默认读取源码。运行 `./gradlew :app:testBrowserAssets` 可验
 需要验证最终 APK 中实际交付的脚本时，先把 APK 解包到不入 Git 的结果目录，再把其中的 `assets` 显式传给同一测试入口；不要只验证构建目录就宣称覆盖了最终包：
 
 ```bash
-final_apk="PureBrowser-v1.0.0-release.apk"
+final_apk="PureBrowser-v<版本>-release.apk"
 unpacked="validation/results/final-apk-unpacked"
 python3 -m zipfile -e "$final_apk" "$unpacked"
 PURE_TEST_ASSETS="$unpacked/assets" node --test validation/node/*.test.cjs
 ```
 
 具体任务由 [build-and-test.sh](../build-and-test.sh) 维护，不在其他文档重复测试数量。
-过滤列表统计可用 `cargo run --release --manifest-path rust/Cargo.toml -p adblock --example benchmark -- 15 stats` 测量五份基础订阅夹具的校验时间和计数；省略 `stats` 继续测量网络规则加载与匹配。性能比较须使用相同规则与轮次，宿主结果不代表真机耗时。 后缀查询对照使用 `cargo run --release --manifest-path rust/Cargo.toml -p site_identity --example benchmark`，包含原固定版本实现与紧凑表的交替测量。
+过滤列表统计可用 `cargo run --release --manifest-path rust/Cargo.toml -p adblock --example benchmark -- 15 stats` 测量五份基础订阅夹具的校验时间和计数；省略 `stats` 继续测量网络规则加载与匹配。性能比较须使用相同规则与轮次，宿主结果不代表真机耗时。 后缀查询对照使用 `cargo run --release --manifest-path rust/Cargo.toml -p site_identity --example site_identity_benchmark`，包含原固定版本实现与紧凑表的交替测量。
 维护已精简的历史规则夹具时，可用 `cargo run --release --manifest-path rust/Cargo.toml -p adblock --example compact_list -- 原始文件 输出文件` 移除当前网络解析器明确不支持的行。工具复用实际解析器，保留隐藏规则和放行例外，并核对加载计数；同步来源声明中的原始与夹具摘要。应用在线下载保留完整上游内容，不经过该工具；新解析能力应使用包含对应语法的夹具验证。
 
 ## 脚本归属与维护
@@ -137,7 +138,7 @@ Windows 保留原有阶段超时终止方式，不保证执行阶段清理；中
 | `--profile fast` | 地址栏、标签驻留、设置导航与搜索／主题持久化；不连带真实限速下载或设置布局矩阵 |
 | `--profile smoke` | 基础浏览与网页对话框等快速设备检查 |
 | `--profile tabs` | 标签、普通/无痕媒体生命周期、锁屏和弹窗 |
-| `--profile full` | 当前 API 支持的全部已注册阶段，不含下方单独入口 |
+| `--profile full` | 当前 API 支持的全部已注册阶段，包括 `site-filter`、`userscript-services`、`address-chrome`、`cosmetic-flash` 和 `bookmark-drag`，不含仅提供独立脚本的专项 |
 | `--stages 名称…` | 选择实际受影响阶段，覆盖 profile |
 | `--keep-going` | 保留所有阶段失败，继续其他独立阶段 |
 | `--resume` | 仅复用已通过的阶段。APK、AVD、Android API 与系统版本、WebView 包名和版本、测试源码、所选阶段和相应循环次数均须相同，上次运行结束时须成功核对安装包摘要。报告用当前设备序列号更新 `serial`，将上次的序列号和环境保存在 `previousEnvironments` |
@@ -169,13 +170,17 @@ Windows 保留原有阶段超时终止方式，不保证执行阶段清理；中
 
 ### UI 与导航
 
-入口：`compact-ui`、`site`、`settings-back`、`motion-gesture`、`motion-interruption`。地址栏位置、滚动稳定性、加载进度与尺寸组合另用 `python3 validation/regressions/address-chrome-regression.py --serial emulator-5554 --package com.purebrowser --output validation/results/address-chrome`；该入口自带本地加载夹具。
+入口：`compact-ui`、`site`、`settings-back`、`motion-gesture`、`motion-interruption`。`address-chrome` 覆盖地址栏位置、滚动稳定性、加载进度与尺寸组合，可通过总控 `--stages address-chrome` 单跑。
 
 覆盖：操作可达、表单不误关、返回正确、动画中断后不残留遮挡。
 `site` 在 `SiteSettingsSheet` 表单上下边缘反复滑动，比对标题、底栏和连续帧。过滤验证与 `developer-tools-network` 共用 `validation/tools/filter_fixture.py` 的 `local_filter_list`，启用测试应用过滤并添加 QA 服务的 `/__filter-list`，按 `127.0.0.1` 的两个端口核对站点作用域，退出时删除本次订阅并恢复全局开关。
-设置检查还包括 DoH、脚本与过滤订阅开关保存时的文字稳定性，密码/脚本/过滤子页逐级返回，增强播放关闭后的手势选项，以及固定顶栏与地址栏进度位置。标签预览在高密度屏、横屏和大字号下检查比例及清晰度；`TabPreviewTest` 保护裁切与采样几何，`BrowserPreferencesTest` 和备份编解码用例保护固定顶栏的保存与恢复。
+设置检查还包括 DoH、脚本与过滤订阅开关保存时的文字稳定性，密码/脚本/过滤子页逐级返回，增强播放关闭后的手势选项，以及固定顶栏与地址栏进度位置。标签预览在高密度屏、横屏和大字号下检查比例及清晰度；`TabPreviewTest` 保护裁切与采样几何，`BrowserPreferencesTest` 和备份编解码用例保护固定顶栏的保存与恢复。`TabManagerTest.pinnedStateRoundTripsAndLocalFileReferenceStaysOutOfBackupAndMigration` 核对固定顺序、普通会话本机文件引用及其备份／迁移边界；`IncognitoSwitchTest.privatePinsSurviveRecreationButNeverEnterNormalStorageOrExport` 核对无痕固定状态经 Activity 重建后仍隔离。
 
 `settings-regression.py --section navigation` 还验证下拉刷新：设置搜索可达、开启或关闭时不重载当前页、关闭后顶部下拉不再刷新、重启保持，以及 `validation/fixtures/pull-refresh-fixture.html` 上的主文档加载计数（默认关闭由 `BrowserPreferencesTest` 覆盖；脚本开头会先把开关置为 off）。夹具把 `load`、`innerTop`、`frameTop`、`railLeft`、`scrollY` 和 `historyLength` 写到 QA 服务的 `/__state?case=`；`loads` 以 `localStorage` 的 `pure-pull-refresh:<case>` 累计，`?delay=N` 让主文档延迟 N 秒响应。脚本覆盖短拉、拉过阈值再拉回、`input motionevent CANCEL` 取消、先下拖再转横向后取消、页面中部滑到顶后重新按下、顶部有效下拉一次且不新增历史条目、慢响应期间再次下拉、横向滚动，以及主页面到顶时 `overflow:auto` 内层列表与 `?frame=1` 可滚动 iframe 优先消费拖动；另验暗色 + 底栏地址栏。拖动、取消与横向转折后的指示器截图在 `validation/results/api<sdk>-settings-pull-*.png`，其中 `sdk` 取自设备 API 级别。脚本还在新 case 上执行「有效下拉后不等待、紧接横滑」的连续手势与随后两次有效下拉，核对刷新目标不被替换、控件不卡死且每次有效下拉只加 1；在 `?delay=4` 页面点停止后再次下拉；在失败覆盖页下拖不刷新；在视频全屏（左半屏下拖不退出全屏、同一视频元素）与浏览器全屏下验证下拉；退出视频全屏后若模拟器把 `user_rotation` 留在横屏，脚本写回竖屏并等待显示尺寸恢复后再继续。长按选字、双指缩放（`visualViewport.scale != 1` 时并入"留给网页"分支，未单测）、Sheet 下拉关闭与底栏滑动切换不由该脚本自动化，按既有手势／媒体入口或人工复核。
+
+`CompactUiTest.toolbarSwipeGivesFeedbackOnlyAfterASuccessfulSwitch` 对独立底栏、单排及双排地址栏发送横拖事件，检查短滑、取消、首尾边界和双向切换的回调顺序；`CompactUiTest.editingDockDisablesToolbarSwipe` 验证编辑态禁用横滑；`AccessibleUiTest.largeTextTwoRowDockDisablesActionsDuringEditTransition` 验证大字号双排底栏在编辑过渡态屏蔽动作语义并平滑恢复。测试替换了 `LocalHapticFeedback`，覆盖应用发出的振动请求，实际触感取决于设备与系统设置。`TabManagerTest`、`BrowserMigrationTest.pinnedTabsSurviveBackupAndInvalidPinnedTypeIsRejected`、`CompactUiTest.pinnedTabCardSwapsCloseForUnpinAndClearsFallbackMonogramSemantics` 与 `AccessibleUiTest.openTabsSheetRendersDelayedFaviconOnSelectedCardWithoutMonogramSemantics` 覆盖固定标签页排序、关闭保护、跳过清空、会话与加密备份恢复、卡片长按切换、首字母语义清除，以及打开面板后延迟到达的选中卡片图标刷新。
+
+`IncognitoSwitchTest` 覆盖无痕固定标签重建、退出及普通会话导出，并在同一个 Compose 帧内切走再清空未固定标签，核对原 WebView 的重新挂载和下载确认归属。`LocalHtmlResourcesTest` 覆盖文件读取期间重建窗口，`PageNavigatorTest` 覆盖恢复期间收到外链或主动导航。设备上再用启用「恢复上次会话」的普通模式固定本地文件，分别核对冷启动读取成功、授权失效时在原标签重选，以及取消固定后不再恢复文件。
 
 弹层中断与提示条拖动连续性使用生产组件夹具：安装 Debug 应用和 instrumentation 后运行
 `adb -s emulator-5554 shell am instrument -w -e suite motion -e animation-scale 1 com.purebrowser.debug.test/com.purebrowser.validation.NativeFilterInstrumentation`。
@@ -185,7 +190,7 @@ Windows 保留原有阶段超时终止方式，不保证执行阶段清理；中
 `MotionInstrumentation` 的地址栏位移上限按 `elapsed / 16_666_667f` 换算，左右边界分别以 20dp 和 35dp 为一帧基准；两帧共用同一时间戳时没有可约束的行程，直接跳过。面板反向位移依据实测 `sheetHeight`、采样间隔与反向前实测速度计算，方向也参与判定（`withinLimit`）：与继承动量同向的位移上限是「|继承速度| × 间隔 + `sheetHeight` 单帧份额」，逆向位移只有该份额。内置失败对照覆盖静止瞬移、保留动量的瞬移、逆动量位移与提前脱离，同时要求记录到的正常反向仍然通过。位移检查使用动画帧时间，不使用可能延迟到达的回调执行时间；超过 34ms 的采样间隔记为 `samplingGaps` 并记录到 `undersampledStages`，不能据此宣称区间内连续或跳变。`follow` 从反向前最后一对有效位置与时间继续检查首帧位移，并在 `阶段-reverse` 与 `阶段-first-frame` 样本中记录前后时间、px 与 dp 坐标、`sheetHeight`、`open`、密度、继承速度、窗口是否重建与当前目的地；`top()` 消失时除预期结束外，还要求面板已到达隐藏锚点（`closeEndpointReached`，失败对照由实际阈值生成，不依赖屏幕高度），并记录脱离前最后一个样本到脱离的间隔；`clear()` 会同步清空路由，因此路由状态不能当作完成信号。停在端点且位置不再变化的等待单独累计到 `endpointWaitNanos`，不计入运动缺口；底栏编辑器阶段的缺口写入 `undersampledStages` 的 `dock-editor`。逐帧样本先写入扁平缓冲、采样结束后再构造 JSON；`samplingCost` 记录每个阶段的帧数、墙钟耗时与 `endpointWaitNanos`——耗时包含等待与动画本身，不能单独说明采样开销是否造成丢帧。`until` 与 `follow` 的超时按 `animation-scale` 倍率缩放，超时时记录位置、附着状态、静止帧数与目的地。`passed` 表示已执行的行为断言通过，`fullySampled` 还要求没有此类缺口。
 `BrowserSheetNavigationTest` 覆盖三层返回方向，并保护“返回提交后落在推出该子页的那个父页 presentation 上”这一身份约定（比较 `route.key`），以及旧页面释放后不能再移除新回调。子页返回是 `BrowserSheetNavigation` 里的 `BackHandler` 提交动作，没有手势预览，单测不涉及手势进度。Sheet 自身的入场、退场、拖动与回弹现在属于 Material 3 `ModalBottomSheet`，没有可由帧时钟单测的 app 侧实现，只能由上面的 instrumentation 与设备轨迹验收。参数测试不替代设备轨迹验收。
 全屏预测性返回使用 `python3 validation/regressions/predictive-back-regression.py --serial emulator-5554 --package com.purebrowser.debug --output validation/results/predictive-back`。先启动 QA 服务、部署 UI 探针，并使用开启手势导航的 API 34+ 专用模拟器。脚本注入真实左右边缘手势，在手指停留时记录位移与画面，检查取消、阅读退出、设置分类与三级管理页返回、书签文件夹与多选、输入法优先级和关闭动画；这不代表逐帧流畅度或厂商系统兼容已验证。OPPO、vivo、小米和荣耀需记录具体机型、系统版本及回调表现，在同条件复现后再判断是否需要兼容补丁。
-`AccessibleUiTest` 驱动生产提示条和下载面板，覆盖普通／重要结果的系统推荐时长、短窗口大字号下空请求日志的状态标签排版（`NetworkLogTab(emptyList())`：最多两行、不省略、位于禁用的清除动作之上），以及通知定位到指定下载条目（12 条已完成任务中的 `file-10.bin`）。拦截请求列表的滚动可达性不在这些单测内（已知例外）。密码设备回归同时区分空库与搜索无匹配，并验证清空搜索后记录恢复显示。
+`AccessibleUiTest` 驱动生产提示条和下载面板，覆盖普通／重要结果的系统推荐时长、短窗口大字号下空请求日志的状态标签排版（`NetworkLogTab(emptyList())`：最多两行、不省略、位于禁用的清除动作之上），以及通知定位到指定下载条目（12 条已完成任务中的 `file-10.bin`）。**已知例外**：拦截请求列表的滚动可达性不在这些单测内，由设备回归覆盖。密码设备回归同时区分空库与搜索无匹配，并验证清空搜索后记录恢复显示。
 `motion-interruption-regression.py` 与 `gesture-dismiss-regression.py` 支持 `--package com.purebrowser.debug` 单独验证测试包；前者检查完整关闭后的重复打开、独立面板各关闭入口保留退出动画及关闭系统动画的情况，不将助手函数等待结束后的重开算作动画中断。完整视觉验收项见[设计规范 §6.4](design-system.md#64-验收清单)。
 
 高频菜单用最终签名包、动画倍率 1 测量，分别保留冷启动与预热后的记录；采样期间不并行构建或录屏。操作前执行 `adb -s emulator-5554 shell dumpsys gfxinfo com.purebrowser reset`，操作后用 `adb -s emulator-5554 shell dumpsys gfxinfo com.purebrowser framestats` 保存系统统计与帧明细。窗口尚未关闭时另取一次明细，避免只保留底层 Activity 的环形缓冲区。记录场景、次数、设备、APK 摘要、P50/P95 与系统报告的慢帧比例；不能把渲染耗时直接称为点击延迟。字段含义见 [Android dumpsys 文档](https://developer.android.com/tools/dumpsys#gfxinfo)。
@@ -203,7 +208,7 @@ python3 validation/regressions/organization-regression.py --serial emulator-5554
 在普通模式下运行，需 QA 服务与 UI probe。检查分为三组：
 
 - 输入与导航：顶部／底部地址输入、清空后真实键盘、顶部地址与底部操作分离，以及阅读退出。`page_input_check` 另在两种地址栏位置各点一次网页输入框（`resident-fixture.html` 的 `#draft`），核对键盘弹出时导航行收起、输入框不被键盘遮挡、键盘收起后导航恢复。常规手机底部单行验证三个导航按钮、地址同行且不显示前进与主页；独立阅读验证地址栏和浏览器导航隐藏；宽屏、双排和顶部模式验证后退回首页再前进。
-  地址栏布局与站点浮层用 `python3 validation/regressions/address-chrome-regression.py --serial emulator-5554 --package com.purebrowser.debug --output validation/results/address-chrome`；使用英文应用语言，脚本自带本地 HTTP 夹具。覆盖 360／390／412dp 的三按钮单行、窄屏与大字号双排、600dp 宽屏边界、编辑框 18dp 留白、全宽建议面板、填入与提交、网页地址的搜索替代项、关键词及非网页输入不重复搜索、历史建议不展示访问次数，以及无协议回环访问、上下入口的网站设置、100%／110% 菜单摘要与窄屏大字号。
+  地址栏布局与站点浮层也可独立运行 `python3 validation/regressions/address-chrome-regression.py --serial emulator-5554 --package com.purebrowser --output validation/results/address-chrome`。Debug 使用 `--package com.purebrowser.debug`。使用英文应用语言，脚本自带本地 HTTP 夹具。覆盖 360／390／412dp 的三按钮单行、窄屏与大字号双排、600dp 宽屏边界、编辑框 18dp 留白、全宽建议面板、填入与提交、网页地址的搜索替代项、关键词及非网页输入不重复搜索、历史建议不展示访问次数，以及无协议回环访问、上下入口的网站设置、100%／110% 菜单摘要与窄屏大字号。
   网站设置使用 `python3 validation/regressions/site-settings-regression.py --serial emulator-5554 --package com.purebrowser.debug --output validation/results/site-settings`；脚本自带 HTTP 夹具，从英文应用语言开始，自动切到顶部地址栏验证独立站点入口，并在成功或失败后恢复原地址栏位置。覆盖五种 UA 的请求头与网页标识、默认／自定义切换、字号、权限持久化，以及三语和 320dp／200% 字号的横向控件布局。清除本站数据后，从地址栏打开的设置回到网页，从菜单打开的设置回到菜单。
   菜单摘要专项使用 `python3 validation/regressions/menu-summary-regression.py --serial emulator-5554 --output validation/results/menu-summary`，Debug 加 `--package com.purebrowser.debug`；自带 HTTP 夹具，需要 UI probe。对照长短 host 与长短标题，覆盖 320／360／390／412dp、100%／110%／200% 字号及深色，检查标题与 host 各自单行省略、操作同排且热区完整。`AccessibleUiTest` 另检查实际文本行数、热区、翻译开启/恢复的底色和字重、按钮语义及投屏样式不变。
 地址栏专项用 `python3 validation/regressions/omnibar-regression.py --serial emulator-5554 --output validation/results/omnibar`，需本地 QA 服务与英文 QWERTY 输入法；Debug 加 `--package com.purebrowser.debug`。包含首页搜索入口、上下地址栏键盘输入、建议补全和旋转保持。加 `--section home-qr` 只检查两种地址栏位置的首页，验证搜索和扫码点击区分开、扫码按钮使用独立读屏名称，一次点击即可进入，返回恢复首页。扫码入口用例按需临时授予相机权限，完成后恢复原授权状态。
@@ -338,7 +343,7 @@ python3 validation/regressions/privacy-settings-regression.py --serial emulator-
 
 入口：[migration-regression.py](../validation/regressions/migration-regression.py) `--serial emulator-5554`。
 
-该回归使用专用测试包、QA 服务及 Python `cryptography`。`--section all` 和 `--section onboarding` 会清空测试包数据。`--section all` 在全屏视频退出后先恢复进入时的 `user_rotation`，以免横屏输入法遮住系统文件选择器的保存按钮。`migration-regression.py` 和 `package-migration-regression.py` 填完 `SecretDialog` 的密码直接点 `ui_ok`，避免收键盘时按钮移动。
+该回归使用专用测试包、QA 服务及 Python `cryptography`。`--section all` 和 `--section onboarding` 会清空测试包数据。`--section all` 在全屏视频退出后先恢复进入时的 `user_rotation`，以免横屏输入法遮住系统文件选择器的保存按钮。`migration-regression.py` 填完 `SecretDialog` 的密码直接点 `ui_ok`，避免收键盘时按钮移动。
 
 | 场景 | 覆盖 |
 |---|---|
@@ -346,7 +351,7 @@ python3 validation/regressions/privacy-settings-regression.py --serial emulator-
 | 文件迁移 | 真实 SAF 导出、恢复与再导出，非法目录拒绝、Unicode 书签导入、脚本与普通数据一致性 |
 | 下载归属 | 恢复为不可续传记录；清理被替换任务并保留完成文件 |
 | 取消与失败 | 取消主密码解锁或备份密码输入后删除空导出文件；目标不可写时关闭失效对话框并报告失败。`created_resource_cleanup` 在移除临时目录失败后核对父目录可访问且目标已不存在，其余错误写入 `cleanupErrors` |
-| 部分备份 | `validation/regressions/partial-backup-regression.py`（仅 Debug，命令见下文）当前自动化覆盖：全选成功的 schema 3 对照（无 `missingGroups`）；所选 `webSearch` 损坏后的预检名称、取消并删除空文件；再取消勾选 `passwords` 后确认部分导出，结果只把 `webSearch` 列为失败，未选组不算失败，schema 4 的 `missingGroups` 同时包含两者；恢复预览的不会恢复／将恢复及取消；目标不可写时的备份失败。`migration-regression.py` 未包含该流程；全部不可读的 UI 与关闭失败仍待补自动化 |
+| 部分备份 | `validation/regressions/partial-backup-regression.py`（仅 Debug，命令见下文）当前自动化覆盖：全选成功的 schema 3 对照（无 `missingGroups`）；所选 `webSearch` 损坏后的预检名称、取消并删除空文件；再取消勾选 `passwords` 后确认部分导出，结果只把 `webSearch` 列为失败，未选组不算失败，schema 4 的 `missingGroups` 同时包含两者；恢复预览的不会恢复／将恢复及取消；目标不可写时的备份失败。`migration-regression.py` 未包含该流程；**已知例外**：全部不可读的 UI 与关闭失败尚未自动化，需手动或单测补核 |
 
 部分备份专项独立于正式包总控。准备当前源码构建的 Debug APK、Android SDK 的 `aapt2`、Python `cryptography`、UI 探针和英文专用模拟器。脚本先验证包名、Debug 标记与 APK 内 `assets/build-source.json` 的源码摘要，执行覆盖安装后再核对版本、安装包 SHA-256 和 `run-as`。通过后会清空 `com.purebrowser.debug` 数据，截图与 `result.json` 写入同一输出目录。
 
@@ -727,35 +732,14 @@ python3 validation/benchmarks/cosmetic-benchmark.py
 标签基准使用 QA 服务与默认主页启动偏好，测量切换后两帧可见回报和 1／5／10 标签的应用、渲染进程 PSS，核对文档没有重载。回报延迟包含 ADB 与本地遥测，不作为真机帧率；性能比较使用同一设备、相同测试包类型和负载。
 启动基准在主机负载高时可能收到 `am start -W` 的 `Status: timeout`；此时脚本从 `ActivityTaskManager` 的 `Displayed … +NsNms` 读取同一次启动的首次显示耗时，并在结果中记 `displaySource` 与 `amStartTimeouts`。`displayed_from_log` 兼容短/完整组件名及 `+450ms`、`+1s210ms` 等写法，只匹配所选包名的 `MainActivity`；无匹配样本记为 `displaySource: "missing"` 与 `displayMs: null` 并计入 `missingDisplaySamples`，不当作 0 参与中位数。记录样本数、中位数、最小／最大值和采样方式，不能把该回退与 `TotalTime` 混为同一分布。
 
-### 包名迁移
+### 备份与迁移回归
 
-在专用模拟器中安装并准备带测试数据的旧正式版（当前为 0.25.0），然后使用签名过渡包验证：
+0.27.0 过渡包已冻结发布，主分支已移除 `package-migration-regression.py`；当前备份导出/恢复、部分分组备份与旧版格式 1 兼容由 `validation/regressions/partial-backup-regression.py` 以及 JVM 单测（`SettingsBackupCodecTest`、`SettingsTransferTest`、`PartialBackupTest`、`BackupBoundaryTest`）和 `PlatformContractsInstrumentation` 覆盖。
 
-```bash
-python3 validation/regressions/package-migration-regression.py --serial emulator-5554 \
-  --bridge PureBrowser-v0.27.0-migration.apk
-```
+`BackupBoundaryTest.encryptedBackupsReadExactBase64ChunksInBothFieldOrders` 在 Robolectric API 29、34 下覆盖两种字段顺序、Base64 分块边界及带填充的密文长度（`padded` 中的 16,385、40,961 字节及相邻长度）。旧系统解码器另由 `PlatformContractsInstrumentation`（`androidTest/.../validation/PlatformContractsInstrumentation.kt`）在 Android 设备上检查 16,385 字节密文的两种字段顺序。
 
-先准备书签、文件夹、历史、标签和设置等非空数据。该入口以 ADB 覆盖安装过渡版，第二次安装走系统安装器。默认路径检查取消后继续、同签名接口访问限制、损坏交接文件时的操作与风险提示、修复文件后手动重试、自动导入、数据一致性和取消卸载。比较完成后会确认卸载旧包，核对自动进入浏览器和正常重启。
-
-各路径重新准备旧版夹具，并指定独立的 `--output`。脚本只执行用例中的安装和卸载。运行者负责清理本次创建的测试应用、夹具及端口转发，并关闭自己启动的模拟器。
-
-| 参数 | 验收范围 |
-|---|---|
-| `--direct-open` | 直接启动内置接收版，离线发现已准备的交接文件 |
-| `--upgrade-target PureBrowser-v1.0.0-release.apk` | 从已迁移的 0.99.0 覆盖升级，检查普通启动、接收入口已移除和偏好保留 |
-| `--manual-target PureBrowser-v1.0.0-release.apk` | 先装正式版，在过渡版选择「手动导出备份」，于分组对话框保持默认全选（若曾改动则先点「全选」），点「下一步」后保存加密文件并输入两次备份密码；再在正式版「设置 → 备份与恢复」只选「恢复浏览器备份」，选择文件、输入密码、核对预览并确认。开启 `restore_last_session` 时比对持久化标签，关闭时核对当前窗口的标签数和选中网址 |
-
-**旧版倍速与横屏迁移验收。** 旧版关闭「记住播放速度」后仍保存选过的倍速，但不再对视频生效；迁移与旧格式导入把这种状态恢复为 1×。夹具准备两种旧版状态：已关闭记忆且 `video_speed` 仍为 1.5×，以及开启记忆的对照。前者放进 `--upgrade-target` 与 `--manual-target` 两轮，旧版设置文件（格式 1）直接导入单独验证，后者作为对照保留。恢复后读取页面实际 `video.playbackRate`：第一段视频、同一元素更换来源后的新视频、另一段正常速度视频均为 1×，开启记忆的对照保持 1.5×；再在新版手动设定默认速度，确认其照常生效。同一轮另验证旧版关闭自动横屏的升级场景：按 `FullscreenVideoView.update` 核对横向视频进入全屏自动横屏、竖向视频沿用设备方向。每轮在同一个 `--output` 目录留存源偏好、标签与数据库，并记录旧包与目标包摘要。
-
-JVM 侧覆盖旧偏好读取（`BrowserPreferencesTest.aMigrationReadMapsAnExplicitlyDisabledRememberSwitchToNormalSpeed`）、格式 1 文件映射（`SettingsBackupCodecTest.aVersionOneFileThatTurnedRememberSpeedOffImportsNormalSpeed` 等）和导入结果（`SettingsTransferTest.importingAnOldFileThatTurnedRememberSpeedOffRestoresNormalSpeed`）。Debug 默认不是过渡版，`BuildConfig.MIGRATION_BRIDGE` 下的读取仍需在签名过渡包上验证。`check_migrated_preferences` 只在源 `video_remember_speed` 为 `false` 时把已有 `video_speed` 的预期值换成 `1.0`，缺失速度、主题改变和开启时速度错误仍判失败。
-
-`PackageMigrationTest` 在 Debug 单测中覆盖接收结果和标签标记。`BackupBoundaryTest.encryptedBackupsReadExactBase64ChunksInBothFieldOrders` 在 Robolectric API 29、34 下覆盖两种字段顺序、Base64 分块边界及带填充的密文长度（`padded` 中的 16,385、40,961 字节及相邻长度）。旧系统解码器另由 `PlatformContractsInstrumentation.paddedBackup` 在 Android 设备上检查 16,385 字节密文的两种字段顺序。
-
-**迁移失败验收。** 过渡版准备失败时分别验证手动重试和直接安装。新版读取文件或预检失败时每次手动重试只执行一次。开始写入后即使首组未完成、`ApplyResult.applied` 为空，或无法确定写入状态，也不显示重试。检查部分成功、全部写入后交接未确认和完整成功。各路径均不自动重试。失败时核对未迁移列表与已写入组，分别选择保留和卸载，检查没有额外快照或重复迁移提示。关闭「恢复上次会话」后令标签成功、其他组失败，核对首次进入的标签。仅完整成功且交接确认后自动弹出系统卸载确认。
-
-**大文件验收。** 手动备份和自动迁移各用有效数据生成明文超过 64 MiB 的完整备份，记录导出、导入的内存峰值，对照源库、解密内容、恢复后及重启后的数据。64 MiB 是回归样本的历史边界。旧格式导入另用符合各组业务限制的样本验证。
+**大文件验收。** 手动备份用有效数据生成明文超过 64 MiB 的完整备份，记录导出、导入的内存峰值，对照源库、解密内容、恢复后及重启后的数据。64 MiB 是回归样本的历史边界。旧格式导入另用符合各组业务限制的样本验证。
 
 大库备份的计时与 PSS/RSS 采样由 `app/src/androidTest/java/com/purebrowser/validation/LargeBackupInstrumentation.kt` 提供：`adb -s emulator-5554 shell am instrument -w -e suite backup-large com.purebrowser.debug.test/com.purebrowser.validation.NativeFilterInstrumentation`。它在 app 进程内写入 20,000 书签（含嵌套目录）与 100,000 历史以及标签夹具（不经过 5,000/20,000 的 schema-1 上限），调用真实的 `collectMigration` / `EncryptedBackup.encode` / `decode` / `preview` / `apply`，校验恢复后计数、摘要及标签一致，每 50 ms 采样 app PSS 与 VmRSS 并写 JSON 结果；单次测量结果存放于仓库外或 `validation/results/backup-large/`。`LibrarySnapshotTest` 与 `SnapshotWriterTest` 覆盖流式快照校验、UTF-8 跨块转义和加密流式导出，`BackupInterruptionTest` 覆盖导出流中断后源数据保持完整。
 
-`HistorySearchInstrumentation`（suite `history-search`）只可在允许清空全部浏览历史的专用测试环境运行。`seed` 先清空 `history` 表，再写入 100,000 条历史，记录中文／英文标题、URL 中段、无结果查询、联想 `suggestions()` 和快速改词的耗时，并校验非空性、最新匹配 ID 和零结果。分页另检查两页各 10 条、按访问时间降序且 ID 不重叠，大请求另核对返回条数等于 `SqlLike.MAX_RESULTS`。分页与上限检查不计时。联想夹具用 35 条主机前缀命中验证首轮 30 条已满时直接走快路径、不再做包含扫描，另用 2 条前缀加 3 条仅包含匹配的样本验证回退去重及顺序。无论成功或失败，`finally` 都会调用 `app.history.clearAll()` 清空全部历史，原有记录不会恢复。清理失败写入 `cleanupErrors` 并使 suite 失败，保留原功能异常。核心 JVM 单测入口另包括 `PackageMigrationPrepareTest`、`PackageMigrationProviderTest`、`PrivacyCleanupRecoveryTest`、`PrivacyModeRetryTest`、`PrivacyModeMultiProfileCleanupTest`、`WebsitePermissionsTest`、`MediaPlaybackTrackerTest`、`LargeTextEditFieldTest`、`DevToolsT9RegressionTest` 与 `SecureDnsSummaryTest`。
+`HistorySearchInstrumentation`（suite `history-search`）只可在允许清空全部浏览历史的专用测试环境运行。`seed` 先清空 `history` 表，再写入 100,000 条历史，记录中文／英文标题、URL 中段、无结果查询、联想 `suggestions()` 和快速改词的耗时，并校验非空性、最新匹配 ID 和零结果。分页另检查两页各 10 条、按访问时间降序且 ID 不重叠，大请求另核对返回条数等于 `SqlLike.MAX_RESULTS`。分页与上限检查不计时。联想夹具用 35 条主机前缀命中验证首轮 30 条已满时直接走快路径、不再做包含扫描，另用 2 条前缀加 3 条仅包含匹配的样本验证回退去重及顺序。无论成功或失败，`finally` 都会调用 `app.history.clearAll()` 清空全部历史，原有记录不会恢复。清理失败写入 `cleanupErrors` 并使 suite 失败，保留原功能异常。核心 JVM 单测入口另包括 `P1ImprovementsTest`、`PrivacyCleanupRecoveryTest`、`PrivacyModeRetryTest`、`PrivacyModeMultiProfileCleanupTest`、`WebsitePermissionsTest`、`MediaPlaybackTrackerTest`、`LargeTextEditFieldTest`、`DevToolsT9RegressionTest` 与 `SecureDnsSummaryTest`。

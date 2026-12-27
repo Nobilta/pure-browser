@@ -56,6 +56,43 @@ INVALID_ELF_4K = build_elf64([
 
 
 class ReleaseGateTest(unittest.TestCase):
+    def test_draft_rechecks_remote_main_after_gate(self):
+        # Simulate a push during the gate without contacting GitHub.
+        script = """
+git() { if [[ $1 == rev-parse ]]; then echo candidate; fi; }
+fake_python() {
+    case "$1" in
+        -c) echo v1.1.0 ;;
+        release/gate.py) touch gated ;;
+    esac
+}
+fake_gh() {
+    case "$1 $2" in
+        "api repos/Nobilta/pure-browser/commits/main")
+            if [[ -f gated ]]; then echo "$AFTER_GATE"; else echo candidate; fi ;;
+        "release view") echo false ;;
+        "release download") ;;
+        "release create") touch drafted ;;
+        *) return 1 ;;
+    esac
+}
+GH=fake_gh PYTHON=fake_python
+source release/publish.sh candidate.apk notes.txt
+"""
+        for remote in ('candidate', 'newer'):
+            with self.subTest(remote=remote), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / 'release').mkdir()
+                shutil.copy(Path(__file__).with_name('publish.sh'), root / 'release')
+                result = subprocess.run([os.environ.get('PURE_BASH', 'bash'), '-c', script],
+                                        cwd=root, env=dict(os.environ, AFTER_GATE=remote),
+                                        capture_output=True, text=True)
+                self.assertTrue((root / 'gated').exists(), result.stderr)
+                self.assertEqual(result.returncode, 0 if remote == 'candidate' else 1, result.stderr)
+                self.assertEqual((root / 'drafted').exists(), remote == 'candidate')
+                if remote != 'candidate':
+                    self.assertIn('remote main', result.stderr)
+
     def ci_run(self, identifier, conclusion='success', status='completed', **extra):
         return dict(databaseId=identifier, headBranch='main', event='push',
                     conclusion=conclusion, status=status, **extra)
@@ -257,6 +294,26 @@ class ReleasePreparationTest(unittest.TestCase):
             self.assertEqual(raw, f'{expected_checksum}  {apk.name}\n'.encode('utf-8'))
             self.assertNotIn(b'\r', raw)
 
+    def test_delivery_replaces_previous_apk_only_after_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            apk = root / 'app-release.apk'
+            delivery = root / 'PureBrowser-v1.1.0-release.apk'
+            output = root / 'output'
+            apk.write_bytes(b'new')
+            delivery.write_bytes(b'previous')
+            with patch.object(prepare, 'require_source', side_effect=ValueError('wrong source')):
+                with self.assertRaisesRegex(ValueError, 'wrong source'):
+                    prepare.prepare(apk, output, deliver_to=delivery)
+            self.assertEqual(delivery.read_bytes(), b'previous')
+            self.assertFalse(output.exists())
+            with patch.object(prepare, 'inspect_delivery', return_value={'notes': 'notes', 'sha256': 'digest'}) as check:
+                details = prepare.prepare(apk, output, deliver_to=delivery)
+            check.assert_called_once()
+            self.assertEqual(details['apk'], str(delivery))
+            self.assertEqual(delivery.read_bytes(), apk.read_bytes())
+            self.assertEqual((output / 'SHA256SUMS').read_text(), f'digest  {delivery.name}\n')
+
     def test_public_manifest_cannot_include_a_migration_activity(self):
         with self.assertRaisesRegex(ValueError, 'Wrong migration entry'):
             prepare.verify_manifest(Path('browser.apk'), 'com.purebrowser', False,
@@ -329,7 +386,7 @@ class SourceIdentityTest(unittest.TestCase):
         for name in ('site_identity/build.rs', 'site_identity/data/rules.txt', 'adblock/src/matcher.rs',
                      'browser_native/Cargo.toml', 'Cargo.lock', 'build-abis.sh', 'build.sh', 'resolve-android-ndk.sh'):
             self.assertTrue(source.is_input('rust/' + name), name)
-        for name in ('site_identity/examples/benchmark.rs', 'adblock/tests/engine_test.rs', 'build-host-tests.sh',
+        for name in ('site_identity/examples/site_identity_benchmark.rs', 'adblock/tests/engine_test.rs', 'build-host-tests.sh',
                      'target/debug/generated.rs', 'target/src/dependency.rs', 'site_identity/data/NOTICE'):
             self.assertFalse(source.is_input('rust/' + name), name)
 
@@ -620,59 +677,21 @@ class CnbPreparationTest(unittest.TestCase):
     def test_resource_optimizer_is_part_of_build_identity(self):
         self.assertTrue(source.is_input('release/optimize.py'))
 
-    def test_publish_bridge_verifies_prepared_without_rewriting_ordinary_notes(self):
+    def test_gate_downloads_previous_release_apk_only_once(self):
         with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / 'release').mkdir()
-            shutil.copy2(source.ROOT / 'release/publish.sh', root / 'release/publish.sh')
-            (root / 'outputs/release/legacy').mkdir(parents=True)
-            notes = root / 'outputs/release/release-notes.md'
-            notes.write_text('Pure Browser 1.0.0\n\nPublic release notes.\n', encoding='utf-8')
-            sums = root / 'outputs/release/SHA256SUMS'
-            sums.write_text('abc  PureBrowser-v1.0.0-release.apk\n', encoding='utf-8')
-            (root / 'outputs/release/legacy/release-notes.md').write_text('Legacy bridge.\n', encoding='utf-8')
-            log = root / 'commands.log'
-            fake_py = root / 'fake_python.py'
-            fake_py.write_text(
-                'import sys\n'
-                f'open({str(log)!r}, "a", encoding="utf-8").write("PY " + " ".join(sys.argv[1:]) + "\\n")\n',
-                encoding='utf-8',
-            )
-            fake_gh = root / 'fake_gh.sh'
-            fake_gh.write_text(
-                '#!/bin/bash\n'
-                f'echo "GH $*" >> "{log.as_posix()}"\n'
-                'if [[ "$1" == api ]]; then git rev-parse HEAD; fi\n',
-                encoding='utf-8', newline='\n',
-            )
-            fake_gh.chmod(0o755)
-            apk = root / 'PureBrowser-v1.0.0-release.apk'
-            apk.write_bytes(b'apk')
-            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
-            subprocess.run(['git', 'config', 'user.email', 'test@example.com'], cwd=root, check=True)
-            subprocess.run(['git', 'config', 'user.name', 'Test'], cwd=root, check=True)
-            (root / '.gitignore').write_text('outputs/\n*.apk\ncommands.log\nfake_*\n', encoding='utf-8')
-            subprocess.run(['git', 'add', '.gitignore', 'release/publish.sh'], cwd=root, check=True)
-            subprocess.run(['git', 'commit', '-qm', 'init'], cwd=root, check=True)
-            wrapper = root / 'fake_python.sh'
-            # Git Bash needs POSIX paths in the wrapper even on Windows.
-            wrapper.write_text(
-                f'#!/bin/bash\nexec "{Path(sys.executable).as_posix()}" '
-                f'"{fake_py.as_posix()}" "$@"\n',
-                encoding='utf-8', newline='\n',
-            )
-            wrapper.chmod(0o755)
-            proc = subprocess.run(
-                [os.environ.get('PURE_BASH', 'bash'), (root / 'release/publish.sh').as_posix(), '--bridge', apk.as_posix()],
-                cwd=root,
-                env={**os.environ, 'PYTHON': wrapper.as_posix(), 'GH': fake_gh.as_posix()},
-                capture_output=True, text=True, check=False,
-            )
-            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
-            recorded = log.read_text(encoding='utf-8')
-            self.assertIn(f'PY release/prepare.py --apk {apk.as_posix()} --verify-prepared', recorded.replace('\\', '/'))
-            self.assertEqual(notes.read_text(encoding='utf-8'), 'Pure Browser 1.0.0\n\nPublic release notes.\n')
-            self.assertEqual(sums.read_text(encoding='utf-8'), 'abc  PureBrowser-v1.0.0-release.apk\n')
+            workdir = Path(directory)
+            def fake_gh(*args):
+                if args[:2] == ('release', 'download'):
+                    (workdir / 'PureBrowser-v1.0.0-release.apk').write_bytes(b'apk')
+                return ''
+            with patch.object(gate, 'gh', side_effect=fake_gh) as mock_gh, \
+                    patch.object(gate, 'android_tool', return_value='aapt2'), \
+                    patch.object(gate, 'run', return_value="package: name='com.purebrowser' versionCode='116' versionName='1.0.0'"), \
+                    patch.object(gate, 'verified_signer', return_value='a' * 64):
+                info = {'versionCode': 117, 'versionName': '1.1.0', 'signerSha256': 'a' * 64}
+                gate.require_newer('owner/repo', 'v1.0.0', info, workdir)
+                gate.require_same_signer('owner/repo', 'v1.0.0', info, workdir)
+                self.assertEqual(mock_gh.call_count, 1)
 
 if __name__ == '__main__':
     unittest.main()

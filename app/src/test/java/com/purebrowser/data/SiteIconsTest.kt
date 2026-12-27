@@ -21,6 +21,8 @@ class SiteIconsTest {
         icon.recycle()
         val file = java.io.File(context.filesDir, "site-icons").listFiles()!!.single()
         assertTrue(file.renameTo(java.io.File(file.path + ".bak")))
+        // Simulate cold restart so read() recovers the .bak file from disk instead of RAM cache.
+        SiteIcons.clearCache()
         assertEquals(32, SiteIcons.read(context, url)!!.width)
         assertTrue(file.exists())
     }

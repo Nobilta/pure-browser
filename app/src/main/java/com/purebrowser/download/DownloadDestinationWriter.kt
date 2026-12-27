@@ -42,7 +42,8 @@ internal class DownloadDestinationWriter(context: Context) {
         require(parts.isNotEmpty()) { "A completed download must contain at least one part" }
         val total = parts.sumOf { it.length() }
         if (settings.destinationMode == DownloadDestinationMode.SYSTEM_DOWNLOADS) {
-            val available = Environment.getExternalStorageDirectory().usableSpace
+            val dir = Environment.getExternalStorageDirectory()
+            val available = allocatableBytes(appContext, dir)
             if (available > 0 && total > available) throw IOException("Not enough space to save the completed download")
         }
         val published = when (settings.destinationMode) {
@@ -299,6 +300,14 @@ internal class DownloadDestinationWriter(context: Context) {
     private fun uniqueName(preferredName: String, exists: (String) -> Boolean): String =
         FilenameParser.uniqueName(preferredName, maxAttempts = MAX_DUPLICATE_ATTEMPTS, exists = exists)
             ?: throw IOException("Too many files share this download name")
+
+    private fun allocatableBytes(context: Context, dir: File): Long {
+        val manager = context.getSystemService(android.os.storage.StorageManager::class.java)
+        val allocatable = runCatching {
+            manager?.getAllocatableBytes(manager.getUuidForPath(dir))
+        }.getOrNull()
+        return if (allocatable != null && allocatable > 0L) allocatable else dir.usableSpace
+    }
 
     private companion object {
         const val TAG = "DownloadDestinationWriter"

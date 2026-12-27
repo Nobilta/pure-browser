@@ -309,7 +309,3 @@ data class StorageValue(
     val totalChars: Int,
     val truncated: Boolean,
 )
-
-data class StorageResult<T>(val data: T? = null, val error: String? = null) {
-    val ok: Boolean get() = data != null && error == null
-}

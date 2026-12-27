@@ -427,20 +427,42 @@ class FilterSubscriptions(
     /** Result of a config-only import: success plus how many lists await their first download. */
     data class ImportOutcome(val ok: Boolean, val pendingUpdates: Int)
 
-    /** Export the rules actually in use, so migration also works without re-downloading lists. */
-    suspend fun exportPayloads(): FilterSnapshots = withContext(Dispatchers.IO) {
+    /** Atomic configuration + optional rule payloads captured under one mutex hold for export. */
+    data class BackupSnapshot(
+        val autoUpdate: Boolean,
+        val subscriptions: List<Subscription>,
+        val userRules: List<String>,
+        val payloads: FilterSnapshots,
+    )
+
+    /** Captures subscription configuration and (optionally) validated rule files atomically. */
+    suspend fun exportBackupSnapshot(includePayloads: Boolean = true): BackupSnapshot = withContext(Dispatchers.IO) {
         mutex.withLock {
             initializeLocked()
             check(!loadFailed && !userRulesLoadFailed)
-            FilterSnapshots(buildMap {
-                _subscriptions.value.forEach { list ->
-                    val payload = readValidatedPayload(list)
-                    check(payload != null || list.file == null) { "Unreadable filter snapshot" }
-                    if (payload != null) put(list.url, payload)
-                }
-            })
+            val currentSubscriptions = _subscriptions.value
+            val payloads = if (!includePayloads) {
+                FilterSnapshots(emptyMap())
+            } else {
+                FilterSnapshots(buildMap {
+                    currentSubscriptions.forEach { list ->
+                        val payload = readValidatedPayload(list)
+                        check(payload != null || list.file == null) { "Unreadable filter snapshot" }
+                        if (payload != null) put(list.url, payload)
+                    }
+                })
+            }
+            BackupSnapshot(
+                autoUpdate = _autoUpdate.value,
+                subscriptions = currentSubscriptions,
+                userRules = _userRules.value,
+                payloads = payloads,
+            )
         }
     }
+
+    /** Export the rules actually in use, so migration also works without re-downloading lists. */
+    suspend fun exportPayloads(): FilterSnapshots = exportBackupSnapshot(includePayloads = true).payloads
 
     /**
      * Applies subscription configuration and optional migration payloads without network requests.

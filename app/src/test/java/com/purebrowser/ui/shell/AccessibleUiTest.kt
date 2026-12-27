@@ -4,6 +4,10 @@ import android.app.Application
 import android.os.Looper
 import android.view.View
 import androidx.activity.ComponentActivity
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
@@ -11,6 +15,7 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.font.FontWeight
@@ -448,6 +453,216 @@ class AccessibleUiTest {
         }
     }
 
+    @Test fun ordinaryToastDismissesWhenOverlayOpensAndDoesNotReappearOnClose() = ui {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var sheetMounted by mutableStateOf(false)
+        render {
+            CompositionLocalProvider(
+                LocalSnackbarHostState provides host,
+                LocalSnackbarWindows provides windows,
+            ) {
+                SnackbarAutoDismiss(host)
+                SwipeDismissSnackbarHost(host)
+                if (sheetMounted) {
+                    val owner = rememberSnackbarWindow(visible = true, hostState = host)
+                    CompositionLocalProvider(LocalSnackbarWindowOwner provides owner) {
+                        SwipeDismissSnackbarHost(host)
+                    }
+                }
+            }
+        }
+        scope.launch { host.showSnackbar(FeedbackMessage("Opened in background")) }
+        frame()
+        assertEquals("Opened in background", host.currentSnackbarData?.visuals?.message)
+        // Opening a menu/sheet dismisses the lower window's transient toast.
+        sheetMounted = true
+        frame()
+        assertNull(host.currentSnackbarData)
+        // Closing the menu/sheet never replays the old toast on the Activity.
+        sheetMounted = false
+        frame()
+        assertNull(host.currentSnackbarData)
+    }
+
+    @Test fun toastTriggeredWhileSheetExitsRendersOnceOnActivityWithoutBeingDismissed() = ui {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var sheetMounted by mutableStateOf(true)
+        var sheetExiting by mutableStateOf(false)
+        render {
+            CompositionLocalProvider(
+                LocalSnackbarHostState provides host,
+                LocalSnackbarWindows provides windows,
+            ) {
+                SnackbarAutoDismiss(host)
+                SwipeDismissSnackbarHost(host)
+                if (sheetMounted) {
+                    val active = !sheetExiting
+                    val owner = rememberSnackbarWindow(visible = active, hostState = host)
+                    CompositionLocalProvider(
+                        LocalSnackbarWindowOwner provides (if (active) owner else InactiveSnackbarOwner),
+                    ) {
+                        SwipeDismissSnackbarHost(host)
+                    }
+                }
+            }
+        }
+        frame()
+        // Menu action closes the sheet and emits a confirmation toast on the same turn.
+        sheetExiting = true
+        scope.launch { host.showSnackbar(FeedbackMessage("Incognito enabled")) }
+        frame()
+        assertEquals("Incognito enabled", host.currentSnackbarData?.visuals?.message)
+        assertTrue(windows.shouldRender(null, host.currentSnackbarData))
+        // Finishing the sheet hide animation keeps the Activity toast intact until its 2 s timeout.
+        sheetMounted = false
+        frame()
+        assertEquals("Incognito enabled", host.currentSnackbarData?.visuals?.message)
+        advance(1_900)
+        assertNotNull(host.currentSnackbarData)
+        advance(200)
+        assertNull(host.currentSnackbarData)
+    }
+
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test fun dismissThresholdPreviewDoesNotDetachSnackbarUntilSheetIsActuallyHidden() = ui {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var currentValue by mutableStateOf(SheetValue.Expanded)
+        var targetValue by mutableStateOf(SheetValue.Expanded)
+        var ownerRef: Any? = null
+        render {
+            CompositionLocalProvider(LocalSnackbarHostState provides host, LocalSnackbarWindows provides windows) {
+                SnackbarAutoDismiss(host)
+                val active = sheetOwnsSnackbar(true, currentValue, targetValue)
+                val owner = rememberSnackbarWindow(visible = active, hostState = host)
+                ownerRef = owner
+                CompositionLocalProvider(LocalSnackbarWindowOwner provides
+                    (if (active) owner else InactiveSnackbarOwner)) {
+                    SwipeDismissSnackbarHost(host)
+                }
+            }
+        }
+        scope.launch { host.showSnackbar(FeedbackMessage("Sheet result", important = true)) }
+        frame()
+        targetValue = SheetValue.Hidden
+        frame()
+        assertTrue(windows.shouldRender(ownerRef, host.currentSnackbarData))
+        assertNotNull(host.currentSnackbarData)
+        targetValue = SheetValue.Expanded
+        frame()
+        assertTrue(windows.shouldRender(ownerRef, host.currentSnackbarData))
+        targetValue = SheetValue.Hidden
+        currentValue = SheetValue.Hidden
+        frame()
+        assertTrue(windows.isTop(null))
+        assertNotNull(host.currentSnackbarData)
+    }
+
+    @Test fun ordinaryToastInsideSheetDismissesOnSheetCloseWhileUndoPreservesRemainingTime() = ui {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var sheetMounted by mutableStateOf(true)
+        var sheetExiting by mutableStateOf(false)
+        var sheetOwnerRef: Any? = null
+        render {
+            CompositionLocalProvider(
+                LocalSnackbarHostState provides host,
+                LocalSnackbarWindows provides windows,
+            ) {
+                SnackbarAutoDismiss(host)
+                SwipeDismissSnackbarHost(host)
+                if (sheetMounted) {
+                    val active = !sheetExiting
+                    val owner = rememberSnackbarWindow(visible = active, hostState = host)
+                    sheetOwnerRef = owner
+                    CompositionLocalProvider(
+                        LocalSnackbarWindowOwner provides (if (active) owner else InactiveSnackbarOwner),
+                    ) {
+                        SwipeDismissSnackbarHost(host)
+                    }
+                }
+            }
+        }
+        frame()
+        // 1. Ordinary toast shown inside the sheet is dismissed when the sheet closes.
+        scope.launch { host.showSnackbar(FeedbackMessage("Tab pinned")) }
+        frame()
+        assertEquals("Tab pinned", host.currentSnackbarData?.visuals?.message)
+        assertTrue(windows.shouldRender(sheetOwnerRef, host.currentSnackbarData))
+        sheetExiting = true
+        frame()
+        assertNull(host.currentSnackbarData)
+        sheetMounted = false
+        frame()
+        assertNull(host.currentSnackbarData)
+
+        // 2. Action (Undo) toast shown inside a sheet hands off to Activity without resetting 10 s timer.
+        sheetExiting = false
+        sheetMounted = true
+        frame()
+        scope.launch { host.showSnackbar(FeedbackMessage("Bookmark removed", actionLabel = "Undo")) }
+        frame()
+        assertEquals("Bookmark removed", host.currentSnackbarData?.visuals?.message)
+        advance(3_000)
+        sheetExiting = true
+        frame()
+        sheetMounted = false
+        frame()
+        assertEquals("Bookmark removed", host.currentSnackbarData?.visuals?.message)
+        assertTrue(windows.shouldRender(null, host.currentSnackbarData))
+        advance(6_900)
+        assertNotNull(host.currentSnackbarData)
+        advance(200)
+        assertNull(host.currentSnackbarData)
+    }
+
+    @Test fun actionSnackbarOnActivityHandsOffToOverlayAndBackWithoutResettingTimer() = ui {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var sheetMounted by mutableStateOf(false)
+        var sheetOwnerRef: Any? = null
+        render {
+            CompositionLocalProvider(
+                LocalSnackbarHostState provides host,
+                LocalSnackbarWindows provides windows,
+            ) {
+                SnackbarAutoDismiss(host)
+                // Mirror MainActivity's `suppressSnackbar` when a sheet covers BrowserScreen.
+                if (!sheetMounted) SwipeDismissSnackbarHost(host)
+                if (sheetMounted) {
+                    val owner = rememberSnackbarWindow(visible = true, hostState = host)
+                    sheetOwnerRef = owner
+                    CompositionLocalProvider(LocalSnackbarWindowOwner provides owner) {
+                        SwipeDismissSnackbarHost(host)
+                    }
+                }
+            }
+        }
+        scope.launch { host.showSnackbar(FeedbackMessage("Tab closed", actionLabel = "Undo")) }
+        frame()
+        assertTrue(windows.shouldRender(null, host.currentSnackbarData))
+        advance(2_000)
+        // Opening a sheet hands the Undo snackbar to the topmost sheet so it stays visible and
+        // interactive above the sheet/scrim instead of disappearing behind suppressSnackbar.
+        sheetMounted = true
+        frame()
+        assertEquals("Tab closed", host.currentSnackbarData?.visuals?.message)
+        assertFalse(windows.shouldRender(null, host.currentSnackbarData))
+        assertTrue(windows.shouldRender(sheetOwnerRef, host.currentSnackbarData))
+        advance(3_000)
+        sheetMounted = false
+        frame()
+        assertEquals("Tab closed", host.currentSnackbarData?.visuals?.message)
+        assertTrue(windows.shouldRender(null, host.currentSnackbarData))
+        // Total elapsed: 5,000 ms; must expire at 10,000 ms total, not reset.
+        advance(4_900)
+        assertNotNull(host.currentSnackbarData)
+        advance(200)
+        assertNull(host.currentSnackbarData)
+    }
+
     @Test fun enabledTranslationChoicesShowKeyboardFocusRings() = ui(360, 900) {
         val keyboard = object : androidx.compose.ui.input.InputModeManager {
             override val inputMode = androidx.compose.ui.input.InputMode.Keyboard
@@ -745,6 +960,121 @@ class AccessibleUiTest {
         assertEquals(3, opened)
     }
 
+    @Test fun openTabsSheetRendersDelayedFaviconOnSelectedCardWithoutMonogramSemantics() = ui(360, 720) {
+        val tab = com.purebrowser.tabs.TabState("a", title = "Docs", url = "https://example.com")
+        var revision by mutableIntStateOf(0)
+        val iconColor = 0xFF00C853.toInt()
+        val favicon = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888).apply {
+            eraseColor(iconColor)
+        }
+        try {
+            render {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 1f)) {
+                    inSheet {
+                        com.purebrowser.ui.menu.TabsSheet(
+                            listOf(tab), 0, false, {}, {}, {}, {}, {}, revision = revision,
+                        )
+                    }
+                }
+            }
+            fun greenPixelsInHeader(card: androidx.compose.ui.geometry.Rect): Int {
+                var count = 0
+                val left = card.left.toInt().coerceIn(0, 359)
+                val right = card.right.toInt().coerceIn(0, 360)
+                val top = card.top.toInt().coerceIn(0, 719)
+                val bottom = (card.top.toInt() + 56).coerceIn(0, 720)
+                for (y in top until bottom) for (x in left until right) {
+                    if (pixel(x, y) == iconColor) count++
+                }
+                return count
+            }
+            val before = nodes()
+            val selectedCard = before.single { it.config.getOrNull(SemanticsProperties.Selected) == true }
+            assertEquals(0, greenPixelsInHeader(selectedCard.boundsInRoot))
+            assertTrue(before.none { node ->
+                node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "E" } == true
+            })
+
+            tab.favicon = favicon
+            revision++
+            frame()
+            val after = nodes()
+            val updatedCard = after.single { it.config.getOrNull(SemanticsProperties.Selected) == true }
+            assertTrue("Delayed favicon must draw inside selected card header",
+                greenPixelsInHeader(updatedCard.boundsInRoot) >= 100)
+        } finally {
+            favicon.recycle()
+        }
+    }
+
+    @Test fun largeTextTwoRowDockDisablesActionsDuringEditTransition() = ui(320, 320) {
+        val context = RuntimeEnvironment.getApplication()
+        var editing by mutableStateOf(false)
+        var backClicks = 0
+        render {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                CombinedBrowserToolbar(true, true, { backClicks++ }, {}, {}, {}, {}, 1, {}, isEditing = editing) {
+                    androidx.compose.material3.Text("Address",
+                        androidx.compose.ui.Modifier.fillMaxWidth().height(48.dp))
+                }
+            }
+        }
+        val actionLabels = listOf(
+            context.getString(R.string.cd_back),
+            context.getString(R.string.cd_forward),
+            context.getString(R.string.cd_home),
+            context.getString(R.string.tabs_count, 1),
+            context.getString(R.string.cd_menu),
+        )
+        fun addressBounds(tree: List<SemanticsNode>) =
+            tree.single { it.config.getOrNull(SemanticsProperties.Text)?.singleOrNull()?.text == "Address" }.boundsInRoot
+        fun hasAnyAction(tree: List<SemanticsNode>) = actionLabels.any { label ->
+            tree.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+        }
+
+        val resting = mergedNodes()
+        assertTrue(actionLabels.all { label ->
+            resting.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+        })
+        val backBounds = resting.single {
+            it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(context.getString(R.string.cd_back)) == true
+        }.boundsInRoot
+        assertEquals(8f, addressBounds(resting).left, 0.5f)
+        assertEquals(312f, addressBounds(resting).right, 0.5f)
+
+        editing = true
+        repeat(3) { advance(16) }
+        val collapsing = mergedNodes()
+        assertFalse("Actions must clear merged semantics while folding", hasAnyAction(collapsing))
+        assertTrue("Side padding transitions smoothly: ${addressBounds(collapsing).left}",
+            addressBounds(collapsing).left in 8.5f..17.9f)
+        tap(backBounds.center.x, backBounds.center.y)
+        assertEquals("Transitioning buttons must not accept taps", 0, backClicks)
+
+        repeat(20) { advance(16) }
+        val folded = mergedNodes()
+        assertFalse(hasAnyAction(folded))
+        assertEquals(18f, addressBounds(folded).left, 0.5f)
+        assertEquals(302f, addressBounds(folded).right, 0.5f)
+
+        editing = false
+        repeat(3) { advance(16) }
+        val expanding = mergedNodes()
+        assertFalse("Actions remain non-interactive until settled", hasAnyAction(expanding))
+        tap(backBounds.center.x, backBounds.center.y)
+        assertEquals(0, backClicks)
+
+        repeat(20) { advance(16) }
+        val restored = mergedNodes()
+        assertTrue(actionLabels.all { label ->
+            restored.any { it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true }
+        })
+        assertEquals(8f, addressBounds(restored).left, 0.5f)
+        assertEquals(312f, addressBounds(restored).right, 0.5f)
+        tap(backBounds.center.x, backBounds.center.y)
+        assertEquals(1, backClicks)
+    }
+
     @Composable
     private fun Menu(title: String, translated: Boolean = false, host: String = "example.com", onTranslation: () -> Unit = {}) {
         MenuSheet(isIncognito = false, isFilterEnabled = true, globalFilterEnabled = true,
@@ -805,6 +1135,24 @@ class AccessibleUiTest {
             view.draw(android.graphics.Canvas(bitmap))
             fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
             return all((view.getChildAt(0) as ViewRootForTest).semanticsOwner.unmergedRootSemanticsNode)
+        }
+        fun mergedNodes(): List<SemanticsNode> {
+            view.draw(android.graphics.Canvas(bitmap))
+            fun all(node: SemanticsNode): List<SemanticsNode> = listOf(node) + node.children.flatMap(::all)
+            return all((view.getChildAt(0) as ViewRootForTest).semanticsOwner.rootSemanticsNode)
+        }
+        fun tap(x: Float, y: Float) {
+            val down = android.os.SystemClock.uptimeMillis()
+            val downEvent = android.view.MotionEvent.obtain(down, down, android.view.MotionEvent.ACTION_DOWN, x, y, 0)
+            val upEvent = android.view.MotionEvent.obtain(down, down + 16, android.view.MotionEvent.ACTION_UP, x, y, 0)
+            try {
+                view.dispatchTouchEvent(downEvent)
+                view.dispatchTouchEvent(upEvent)
+            } finally {
+                downEvent.recycle()
+                upEvent.recycle()
+            }
+            frame()
         }
         fun pixel(x: Int, y: Int): Int = bitmap.getPixel(x, y)
         fun close() {
