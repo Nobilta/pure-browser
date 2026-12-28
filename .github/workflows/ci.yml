@@ -1,9 +1,10 @@
 name: CI
 
-# Runs the same entry points contributors run locally, on every push to the default branch and
-# every pull request, on all three supported host platforms. Signing and emulator regressions stay
-# out of CI by design: signing keys never enter CI (see docs/releasing.md), and emulator stages run
-# locally with recorded results (see docs/testing.md).
+# Release-gating Linux CI: runs the same entry points contributors run locally, on every push to
+# the default branch and every pull request. Cross-platform host verification (macOS and Windows)
+# runs separately in cross-platform.yml so hosted runner availability never blocks releases.
+# Signing and emulator regressions stay out of CI by design: signing keys never enter CI (see
+# docs/releasing.md), and emulator stages run locally with recorded results (see docs/testing.md).
 on:
   push:
     branches: [main]
@@ -29,7 +30,6 @@ env:
   NDK_VERSION: '27.2.12479018'
   ANDROID_PLATFORM: 'platforms;android-37.1'
   BUILD_TOOLS: 'build-tools;37.0.0'
-  # The harness reads and writes UTF-8 artifacts; Windows would otherwise pick a legacy code page.
   PYTHONUTF8: '1'
   PYTHONIOENCODING: utf-8
 
@@ -91,17 +91,11 @@ jobs:
           python -m unittest discover -s scripts -p 'test_*.py'
 
   quick:
-    name: Checks, tests and builds (${{ matrix.os }})
+    name: Checks, tests and builds (ubuntu-24.04)
     needs: detect
-    # A push or manual run skips scope detection and always checks all platforms.
+    # A push or manual run skips scope detection and always runs the full Linux release gate.
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.detect.outputs.code == 'true') }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # All three development hosts run the same quick entry point, so a "supported platform"
-        # claim is backed by a job instead of by a convention.
-        os: [ubuntu-24.04, macos-15, windows-latest]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -132,8 +126,8 @@ jobs:
         shell: bash
         run: python -m pip install --disable-pip-version-check --no-input -r validation/requirements.txt
 
-      # rustfmt and clippy are part of the project's checks; Android cross-compile targets are only
-      # installed on Linux and Windows where APK packaging runs.
+      # rustfmt and clippy are part of the project's checks; Android cross-compile targets cover
+      # both release ARM64 packaging and x86_64 emulator debug packaging.
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
         with:
@@ -141,12 +135,8 @@ jobs:
           components: rustfmt, clippy
 
       - name: Ensure Android Rust targets
-        if: runner.os != 'macOS'
         shell: bash
-        run: |
-          targets=(aarch64-linux-android)
-          if [[ "$RUNNER_OS" == Linux ]]; then targets+=(x86_64-linux-android); fi
-          rustup target add "${targets[@]}"
+        run: rustup target add aarch64-linux-android x86_64-linux-android
 
       # The action's default package list still asks for "tools", which no longer exists in the
       # SDK repository and makes the step fail; the packages this project needs are installed in
@@ -164,10 +154,8 @@ jobs:
             ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/build-tools/37.0.0
             ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/ndk/27.2.12479018
             ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/licenses
-          key: android-sdk-${{ runner.os }}-${{ env.ANDROID_PLATFORM }}-${{ env.BUILD_TOOLS }}-${{ runner.os == 'macOS' && 'no-ndk' || env.NDK_VERSION }}
+          key: android-sdk-${{ runner.os }}-${{ env.ANDROID_PLATFORM }}-${{ env.BUILD_TOOLS }}-${{ env.NDK_VERSION }}
 
-      # The NDK is what rust/build.sh links against for Android targets; macOS CI only runs
-      # --quick (host JNI + Robolectric) and skips the ~1.5 GB NDK download.
       - name: Install Android SDK packages
         shell: bash
         run: |
@@ -175,14 +163,12 @@ jobs:
           missing=()
           [[ -d "$SDK_ROOT/platforms/android-37.1" ]] || missing+=("$ANDROID_PLATFORM")
           [[ -d "$SDK_ROOT/build-tools/37.0.0" ]] || missing+=("$BUILD_TOOLS")
-          if [[ "$RUNNER_OS" != "macOS" ]]; then
-            [[ -d "$SDK_ROOT/ndk/$NDK_VERSION" ]] || missing+=("ndk;$NDK_VERSION")
-            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
-          fi
+          [[ -d "$SDK_ROOT/ndk/$NDK_VERSION" ]] || missing+=("ndk;$NDK_VERSION")
+          echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           if [[ "${#missing[@]}" -gt 0 || ! -d "$SDK_ROOT/licenses" ]]; then
-            SDKMANAGER="$(command -v sdkmanager.bat || command -v sdkmanager || true)"
+            SDKMANAGER="$(command -v sdkmanager || true)"
             if [ -z "$SDKMANAGER" ]; then
-              SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager.bat 2>/dev/null | tail -n 1)"
+              SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)"
             fi
             if [ -z "$SDKMANAGER" ]; then
               echo "sdkmanager not found under $SDK_ROOT" >&2
@@ -199,9 +185,6 @@ jobs:
       - name: Configure hosted build tools
         shell: bash
         run: |
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            echo "PURE_BASH=$(cygpath -m /bin/bash.exe)" >> "$GITHUB_ENV"
-          fi
           mkdir -p "$HOME/.gradle/init.d"
           cat > "$HOME/.gradle/init.d/central-mirror.gradle" <<'GRADLE'
           def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
@@ -248,17 +231,9 @@ jobs:
         shell: bash
         run: ./build-and-test.sh --quick
 
-      # Windows verifies the ARM64 Debug packaging path; Linux covers the Release/ARM64 path
-      # below. macOS runs the full quick checks on Apple Silicon.
-      - name: Debug build (arm64-v8a)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: ./gradlew --daemon :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
-
       # The emulator ABI: an x86_64 host runs the API 37 emulator natively, and the harness needs a
-      # debug package for that ABI. Linux covers this shared ABI path once.
+      # debug package for that ABI.
       - name: Emulator test package (x86_64)
-        if: runner.os == 'Linux'
         shell: bash
         run: ./gradlew --daemon -Pmybrowser.abi=x86_64 :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
@@ -266,12 +241,11 @@ jobs:
       # Without keystore.properties Gradle produces app-release-unsigned.apk, which verifies
       # everything except the signature.
       - name: Unsigned release build and lint
-        if: runner.os == 'Linux'
         shell: bash
         run: ./gradlew --daemon :app:assembleRelease :app:lintRelease --console=plain
 
       - name: Verify the release artifact
-        if: runner.os == 'Linux'
+        shell: bash
         run: |
           python3 - <<'PY'
           import pathlib, re, subprocess, sys
@@ -295,11 +269,10 @@ jobs:
       # clippy is the static analysis that does not overlap with Android lint, and Rust code is
       # the same on every host, so one run is enough.
       - name: Rust clippy
-        if: runner.os == 'Linux'
         shell: bash
         run: cargo clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
 
-      # Release Gradle cache locks before post-job actions/cache archiving (critical on Windows).
+      # Release Gradle cache locks before post-job actions/cache archiving.
       - name: Stop Gradle daemon
         if: always()
         shell: bash

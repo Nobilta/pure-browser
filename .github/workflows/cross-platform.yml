@@ -1,0 +1,214 @@
+name: Cross-platform CI
+
+# Non-blocking host verification for macOS (Apple Silicon) and Windows. Kept separate from ci.yml
+# so hosted runner capacity or platform-specific runner hiccups do not block release/gate.py.
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README*.md'
+      - 'CHANGELOG*.md'
+      - 'AGENTS.md'
+  pull_request:
+    paths:
+      - 'build-and-test.sh'
+      - 'gradlew'
+      - 'gradlew.bat'
+      - 'gradle.properties'
+      - '**/*.gradle.kts'
+      - '**/*.lockfile'
+      - 'gradle/**'
+      - 'rust/**'
+      - 'scripts/**'
+      - 'release/**'
+      - 'validation/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-platform-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Keep pinned versions aligned with .github/workflows/ci.yml.
+  JAVA_VERSION: '21'
+  NODE_VERSION: '22'
+  PYTHON_VERSION: '3.12'
+  RUST_VERSION: '1.98.0'
+  RUSTUP_TOOLCHAIN: '1.98.0'
+  NDK_VERSION: '27.2.12479018'
+  ANDROID_PLATFORM: 'platforms;android-37.1'
+  BUILD_TOOLS: 'build-tools;37.0.0'
+  # The harness reads and writes UTF-8 artifacts; Windows would otherwise pick a legacy code page.
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  quick:
+    name: Checks and builds (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: ${{ env.JAVA_VERSION }}
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: validation/package-lock.json
+
+      - name: Set up Python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python validation dependencies
+        shell: bash
+        run: python -m pip install --disable-pip-version-check --no-input -r validation/requirements.txt
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Ensure Android Rust targets
+        if: runner.os == 'Windows'
+        shell: bash
+        run: rustup target add aarch64-linux-android
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@9fc6c4e9069bf8d3d10b2204b1fb8f6ef7065407 # v3
+        with:
+          packages: platform-tools
+
+      - name: Cache Android SDK packages
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/platforms/android-37.1
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/build-tools/37.0.0
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/ndk/27.2.12479018
+            ${{ env.ANDROID_SDK_ROOT || env.ANDROID_HOME }}/licenses
+          key: android-sdk-${{ runner.os }}-${{ env.ANDROID_PLATFORM }}-${{ env.BUILD_TOOLS }}-${{ runner.os == 'macOS' && 'no-ndk' || env.NDK_VERSION }}
+
+      # macOS CI only runs --quick (host JNI + Robolectric) and skips the ~1.5 GB NDK download.
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          missing=()
+          [[ -d "$SDK_ROOT/platforms/android-37.1" ]] || missing+=("$ANDROID_PLATFORM")
+          [[ -d "$SDK_ROOT/build-tools/37.0.0" ]] || missing+=("$BUILD_TOOLS")
+          if [[ "$RUNNER_OS" != "macOS" ]]; then
+            [[ -d "$SDK_ROOT/ndk/$NDK_VERSION" ]] || missing+=("ndk;$NDK_VERSION")
+            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+          fi
+          if [[ "${#missing[@]}" -gt 0 || ! -d "$SDK_ROOT/licenses" ]]; then
+            SDKMANAGER="$(command -v sdkmanager.bat || command -v sdkmanager || true)"
+            if [ -z "$SDKMANAGER" ]; then
+              SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager.bat 2>/dev/null | tail -n 1)"
+            fi
+            if [ -z "$SDKMANAGER" ]; then
+              SDKMANAGER="$(ls "$SDK_ROOT"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | tail -n 1)"
+            fi
+            if [ -z "$SDKMANAGER" ]; then
+              echo "sdkmanager not found under $SDK_ROOT" >&2
+              exit 1
+            fi
+            yes | "$SDKMANAGER" --licenses > /dev/null || true
+            if [[ "${#missing[@]}" -gt 0 ]]; then
+              "$SDKMANAGER" --install "${missing[@]}"
+            fi
+          fi
+
+      - name: Configure hosted build tools
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            echo "PURE_BASH=$(cygpath -m /bin/bash.exe)" >> "$GITHUB_ENV"
+          fi
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/central-mirror.gradle" <<'GRADLE'
+          def mirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          settingsEvaluated { settings ->
+              [settings.pluginManagement.repositories, settings.dependencyResolutionManagement.repositories].each { repos ->
+                  repos.withType(MavenArtifactRepository).configureEach { repo ->
+                      if (repo.url.host == 'repo.maven.apache.org') repo.setUrl(mirror)
+                  }
+              }
+          }
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  systemProperty 'robolectric.dependency.repo.url', mirror
+              }
+          }
+          GRADLE
+
+      - name: Cache Gradle
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('**/*.gradle.kts', '**/libs.versions.toml', '**/gradle-wrapper.properties', '**/gradle.lockfile', '**/settings-gradle.lockfile', '**/verification-metadata.xml') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      - name: Cache Cargo
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-
+
+      - name: Quick checks
+        env:
+          GRADLE_ARGS: --daemon
+        shell: bash
+        run: ./build-and-test.sh --quick
+
+      # Windows verifies the ARM64 Debug packaging path; macOS runs the full quick checks on Apple Silicon.
+      - name: Debug build (arm64-v8a)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: ./gradlew --daemon :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
+
+      # Release Gradle cache locks before post-job actions/cache archiving (critical on Windows).
+      - name: Stop Gradle daemon
+        if: always()
+        shell: bash
+        run: ./gradlew --stop || true
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: cross-platform-reports-${{ runner.os }}
+          if-no-files-found: ignore
+          retention-days: 14
+          path: |
+            app/build/reports/**
+            app/build/test-results/**
+            app/build/outputs/apk/**/*.apk

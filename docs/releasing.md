@@ -5,7 +5,7 @@
 
 ## CI 与本地分工
 
-[CI](../.github/workflows/ci.yml) 在 `pull_request` 时先通过 `detect` 作业判断改动范围，纯文档 PR 仅执行 `docs-only` 快速校验；在 `main` 推送与手动触发时跳过范围检测，始终执行完整构建校验（避免文档提交绕过 `release/gate.py`），在 `ubuntu-24.04`、`macos-15`（Apple Silicon）和 `windows-latest` 上并行执行快速检查，并由 Linux 执行 x86_64 Debug 包、lint、clippy、未签名 Release 构建及 DEX / Rust JNI 库检查（Windows 验证 ARM64 Debug 包，macOS 仅运行快速检查并跳过 NDK 下载）。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
+[CI](../.github/workflows/ci.yml) 在 `pull_request` 时先通过 `detect` 作业判断改动范围，纯文档 PR 仅执行 `docs-only` 快速校验；在 `main` 推送与手动触发时跳过范围检测，始终在 `ubuntu-24.04` 上执行完整发布门禁（快速检查、x86_64 Debug/androidTest 包、lint、clippy、未签名 Release 构建及 DEX / Rust JNI 库与源码指纹校验），并由 `release/gate.py` 强制校验。[跨平台 CI](../.github/workflows/cross-platform.yml) 独立在 `macos-15`（Apple Silicon，仅跑快速检查并跳过 NDK 下载）和 `windows-latest`（快速检查与 ARM64 Debug 包）上运行，于 `main` 非纯文档推送、涉及构建/脚本/工具链的 PR 或手动触发时执行，不阻塞正式版发布。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
 
 0.27.0 过渡包与 0.99.0 接收包已完成发布并冻结于 `v0.27.0` 发行版，主分支不再构建过渡包或接收包。Linux CI 仅对当前正式版 `app-release-unsigned.apk` 执行 `verify_public_entry`、`require_source` 与 `verify_apk_libraries`，对照当前提交的构建输入摘要，检查包名版本、DEX、16 KiB ELF 对齐与 `lib/arm64-v8a/libbrowser_native.so`。`release/bridge.py` 仅保留 `--verify-frozen` 用于在普通正式版发布时核验从 `v0.27.0` 拉取的原样 `update.json`。
 `require_source` 同时核对最终 APK 的全部 `assets/` 条目：除来源资产外，公共生成例外只有 `build-source.json`、AGP 的 `dexopt/baseline.prof` 与 `dexopt/baseline.profm`。复制资产和计算工作区源码摘要时都需要有效的 Git 工作区。若 `git check-ignore` 返回 0（有匹配）或 1（无匹配）以外的状态，或 `app/src/main/assets` 下有被忽略的未跟踪文件，构建会中止。
