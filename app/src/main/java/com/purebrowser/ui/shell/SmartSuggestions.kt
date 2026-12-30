@@ -86,6 +86,8 @@ fun SmartSuggestions(
     onSuggestionAction: (SuggestionAction) -> Unit,
     onFillSuggestion: (String) -> Unit,
     modifier: Modifier = Modifier,
+    bookmarkSuggestionsEnabled: Boolean = true,
+    historySuggestionsEnabled: Boolean = true,
     isIncognito: Boolean = false,
     hasComposingText: Boolean = false,
     maxHeight: androidx.compose.ui.unit.Dp = 400.dp,
@@ -94,7 +96,9 @@ fun SmartSuggestions(
     // Each source updates independently so local rows never wait on the network.
     // A null scan for this exact input must never allow a network send.
     var extractedLinks by remember(query) { mutableStateOf<List<String>?>(null) }
-    var localSuggestions by remember(bookmarkManager, historyManager, isIncognito) {
+    var localSuggestions by remember(
+        bookmarkManager, historyManager, bookmarkSuggestionsEnabled, historySuggestionsEnabled, isIncognito,
+    ) {
         mutableStateOf("" to emptyList<Suggestion>())
     }
     var onlineTerms by remember(searchEngine, suggestionProvider, onlineSuggestionsEnabled, isIncognito, hasComposingText) {
@@ -102,7 +106,7 @@ fun SmartSuggestions(
     }
 
     // Local pass: links, bookmarks and (outside incognito) history.
-    LaunchedEffect(query, bookmarkManager, historyManager, isIncognito) {
+    LaunchedEffect(query, bookmarkManager, historyManager, bookmarkSuggestionsEnabled, historySuggestionsEnabled, isIncognito) {
         if (query.isBlank()) {
             localSuggestions = "" to emptyList()
             return@LaunchedEffect
@@ -111,22 +115,28 @@ fun SmartSuggestions(
         delay(150) // Debounce
         val links = withContext(Dispatchers.IO) { WebLinkExtractor.extractWebLinks(query) }
         extractedLinks = links
-        val local = withContext(Dispatchers.IO) {
+        val local = if (!bookmarkSuggestionsEnabled && !historySuggestionsEnabled) {
+            emptyList()
+        } else withContext(Dispatchers.IO) {
             cancellableQuery { signal ->
                 val found = mutableListOf<Suggestion>()
-                runCatching { bookmarkManager.suggestions(query, signal) }
-                    .getOrDefault(emptyList())
-                    .forEach { bookmark ->
-                        found += Suggestion(
-                            title = bookmark.title,
-                            url = bookmark.url,
-                            type = SuggestionType.BOOKMARK,
-                            action = SuggestionAction.Visit(bookmark.url),
-                            faviconUrl = bookmark.faviconUrl,
-                        )
-                    }
+                if (bookmarkSuggestionsEnabled) {
+                    runCatching { bookmarkManager.suggestions(query, signal) }
+                        .getOrDefault(emptyList())
+                        .forEach { bookmark ->
+                            found += Suggestion(
+                                title = bookmark.title,
+                                url = bookmark.url,
+                                type = SuggestionType.BOOKMARK,
+                                action = SuggestionAction.Visit(bookmark.url),
+                                faviconUrl = bookmark.faviconUrl,
+                            )
+                        }
+                }
                 signal.throwIfCanceled()
-                found += historySuggestions(historyManager, query, isIncognito, signal)
+                if (historySuggestionsEnabled) {
+                    found += historySuggestions(historyManager, query, isIncognito, signal)
+                }
                 rankSuggestions(query, found)
             }
         }

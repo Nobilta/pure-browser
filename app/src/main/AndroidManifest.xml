@@ -20,12 +20,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <!--
       Package visibility (API 30+): the external-app prompt names the app a deep link is
-      about to open ("Open 中国银行?"), which needs queryIntentActivities on a scheme no
-      <queries> entry can enumerate. Launching does not need this permission; only naming
-      does. The inventory is read for that one lookup and never stored or sent anywhere.
+      about to open ("Open 中国银行?") and external-downloader settings lists local download
+      apps, which need queryIntentActivities on schemes no <queries> entry can enumerate.
+      Launching does not need this permission. The inventory stays on-device and is never
+      stored or sent anywhere.
     -->
-    <!-- Lint asks for <queries>, which cannot wildcard a custom scheme. The permission is
-         used only to name an already-resolved deep-link target; see SECURITY.md. -->
+    <!-- Lint asks for <queries>, which cannot wildcard a custom scheme. Used locally to
+         name deep-link targets and list external downloader candidates; see SECURITY.md. -->
     <uses-permission
         android:name="android.permission.QUERY_ALL_PACKAGES"
         tools:ignore="QueryAllPackagesPermission" />
@@ -43,9 +44,11 @@
       a plain BackHandler and has no preview. OnBackPressedCallback runs regardless of this flag
       (the platform documents that), so the back handling itself does not depend on it.
     -->
+    <!-- Predictive back and localeConfig are API 33+ attributes safely ignored by the system on minSdk 29. -->
     <application
         android:name=".App"
         android:enableOnBackInvokedCallback="true"
+        tools:targetApi="33"
         android:allowBackup="false"
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
@@ -198,6 +201,10 @@
             android:targetActivity=".text.PlainTextActivity"
             android:exported="false" />
 
+        <service
+            android:name=".cloud.CloudJob"
+            android:permission="android.permission.BIND_JOB_SERVICE"
+            android:exported="true" />
         <service
             android:name=".filter.FilterUpdateJob"
             android:enabled="true"

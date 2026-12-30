@@ -6,10 +6,10 @@
 
 开发以保持产品行为、减少维护成本和提供可核实结果为目标。先沿调用链确认问题，再选择能解决它的最小改动。
 
-- **实现依据。** UI 与界面文案遵循[设计规范](design-system.md)，会话与存储遵循[无痕契约](incognito-policy.md)。重构和优化保持已有能力、兼容性、正常行为及失败反馈；产品取舍由用户明确决定后更新契约与测试。
+- **实现依据。** 正式实现前先参考项目已有规范：UI 与界面文案参考[设计规范](design-system.md)，会话与存储参考[无痕契约](incognito-policy.md)。并非必须机械遵循既有规范——若发现规范本身有误，或本次实现确需偏离规范，必须明确指出并说明原因；规范文档本身需要修正时，须在用户同意后再修改并同步文档。重构和优化保持已有能力、兼容性、正常行为及失败反馈；产品取舍由用户明确决定后更新契约与测试。
 - **复用与边界。** 优先复用现有模块、协程和状态所有者，新增抽象应有具体复用需求。错误处理针对可复现问题和真实的系统、网络、文件边界；取消保持取消语义。假设性兜底、重复校验或重试、状态副本与默认成功会增加维护成本，不作为通用加固手段。
-- **核实与验证。** 审查意见先与代码和实际场景核对，再决定修复；涉及不确定的外部组件或平台 API 行为时，查阅官方文档并结合源码或依赖签名核实，不凭记忆猜测。实现偏离契约时修正实现，已有测试继续保护原有行为；测试假设有误时说明依据并修正，不能放宽业务断言掩盖回归。性能、内存和包体积优化以相同条件的前后对照为依据。
-- **工作区与交付。** 修改前检查 Git 状态，保留无关工作。提交、推送和发布遵循用户指令；向远程 `main` 提交 PR 时说明问题、结果及实际验证。一次改动同步对应文档，归属见[文档中心](README.md)。
+- **核实与验证。** 审查意见先与代码和实际场景核对，再决定修复；涉及不确定的外部组件或平台 API 行为时，可联网查阅官方文档并结合源码或依赖签名核实，不凭记忆猜测。实现偏离契约时修正实现，已有测试继续保护原有行为；测试假设有误时说明依据并修正，不能放宽业务断言掩盖回归。性能、内存和包体积优化以相同条件的前后对照为依据。
+- **工作区与交付。** 修改前检查 Git 状态，保留无关工作；默认将改动留在工作区，未经用户明确要求不自动提交、推送或发布。向远程 `main` 提交 PR 时说明问题、结果及实际验证；任务结束时的最终总结必须明确列出所有 UI 与行为变化。涉及规范变更时同步对应文档，归属见[文档中心](README.md)。
 - **维护一致性。** 界面文字同步英文、简体和繁体并运行资源检查；Kotlin/Rust JNI 契约同步维护，Rust fmt/clippy 保持通过。脚本优先使用标准库，截图配色检查使用具备 Pillow 的 Python 环境。签名密钥、本机路径配置、生成产物和测试日志留在 Git 外。
 
 ## 按改动选择检查
@@ -61,6 +61,8 @@ python3 -m unittest discover -s validation/tools -p 'test_*.py'
 
 Windows Git Bash 中 Python 命令用 `python`，构建入口可设置 `PYTHON=python`。
 quick 包含三语资源、发布及验证工具、Node、Rust fmt/test 和 JVM；release 另含 clippy、lint、R8、无损重压缩、签名、zipalign 和附件准备。
+入口将 `validation/tools/test_*.py` 按模块分成两组并行运行。验证进程中断的用例在前台接收真实信号，新模块也默认在前台运行。
+要在 quick 中同时生成 Debug 和 instrumentation 两个 APK，可把 `:app:assembleDebug :app:assembleDebugAndroidTest` 加入 `GRADLE_ARGS`，与测试共用一次 Gradle 调用。各 CI 环境使用的 ABI 见[发布流程](releasing.md#ci-与本地分工)。
 Node 测试默认读取源码。运行 `./gradlew :app:testBrowserAssets` 可验证打包用的压缩脚本，该任务把生成目录传给 `PURE_TEST_ASSETS`；综合检查复用此任务。用户脚本包装测试执行 Kotlin 生成的实际函数。
 需要验证最终 APK 中实际交付的脚本时，先把 APK 解包到不入 Git 的结果目录，再把其中的 `assets` 显式传给同一测试入口；不要只验证构建目录就宣称覆盖了最终包：
 
@@ -246,6 +248,21 @@ MHTML 保存运行 `page-tools-regression.py --serial emulator-5554 --output val
 
 入口：`download-management`、`ftp-hls`、`blob-download`、`download-opening`。
 
+**外部下载器**
+`ExternalDownloaderIntentBuilderTest` 覆盖 URI、VIEW 和 SEND 顺序、选择器的备用 Intent、包名与组件定向、候选排序、文件名和两种请求头格式、无痕及临时选择器过滤、允许外发的协议和回落条件。`ExternalDownloaderIntegrationTest` 覆盖设置及备份往返、接收方授权、内联响应释放、连续两次外发失败后保留文件名与目录，以及再次外发成功。`DownloadConfirmDirectoryTest` 在 192dp 可用高度下检查输入焦点、编辑、滚动及三个操作按钮的可见高度和点击。`DownloadDedupTest` 检查直拉共用每文档预算、按接收方同页去重、选择器同步返回、冷启动恢复、切换标签及已有下载提示。
+
+使用同一版本的 Debug APK、androidTest APK 和 UI 探针，在专用模拟器上运行 [external-downloader-regression.py](../validation/regressions/external-downloader-regression.py)。**启动和退出时都会清空 `com.purebrowser.debug` 的应用数据**。预留宿主机回环端口 8895。脚本复用已有的同端口 `adb reverse` 映射，只删除自己创建的映射。
+
+```bash
+./gradlew :app:installDebug :app:installDebugAndroidTest
+python3 validation/tools/setup-ui-probe.py emulator-5554
+python3 validation/regressions/external-downloader-regression.py --serial emulator-5554 --package com.purebrowser.debug
+```
+
+测试包内的 `MockDownloadActivity` 向 `127.0.0.1:8895/__external-download` 回传收到的 action、MIME、URI 与 extras。脚本从页面点击下载链接，核对 VIEW 纯 URI、Referer、User-Agent、Cookie 开关和 `headers` 数组。回到浏览器后再次点击同一链接，检查出现手动确认并且没有再次自动外发。另一个链接不匹配测试包的 VIEW 过滤器，用来验证 `text/plain` SEND 回落。无痕用例在点击外发前检查未自动启动，确认后核对两种格式均不含 Cookie 和 Referer。脚本还检查 Blob 使用内置确认、指定应用缺失时以外发失败提示结束本次请求，并以每次操作前单独写入的日志标记核对临时入口与系统选择模式各自启动了 `ACTION_CHOOSER`。
+
+设备自动化有两项**已知例外**。选择器可能立即转交给默认应用，启动记录只能证明请求已送达系统。选择器的备用 SEND 由 JVM 测试核对。测试接收器能验证传参格式，API 37 已用 Download Navi 1.6.2 接收网页下载并逐字节核对落盘文件，用户提供的 ADM 14.0.45（140045）Mod 已通过普通页面手动外发与落盘校验。指定该接收组件并预置授权状态后，ADM 的普通下载请求在授权时携带 Cookie 和来源页，撤销后仅携带来源页；无痕下载经外发确认后，两项均为空。三种状态下落盘文件均与源文件一致。官方 ADM 安装包与 1DM 仍待实测。
+
 设备检查覆盖文件字节与摘要、确认、目录、多选、取消与恢复。
 `DownloadHandlerTest.failedCompletionCommitDoesNotRestartPublishedDownload` 和 `PageFileDownloadTest.failedCompletionCommitKeepsPublishedRecordAndReleasesParts` 模拟首次完成记录提交失败，在关闭处理器前重新读取记录。普通下载不进入 `interruptedIds`，两者都会释放分片并恢复为 `COMPLETED`。 `DownloadHandlerTest.exportRecordsRunsLegacyQueryOutsideTaskLock` 只阻塞导出线程的系统查询，检查并发取消能完成且导出仍保留取消前的快照。
 
@@ -318,7 +335,7 @@ python3 validation/regressions/video-seek-regression.py --serial emulator-5554 -
 `PrivacyCleanupBarrierTest` 覆盖清理期间导航等待、页面重建不丢请求、重复重试只启动一次队列、失败保留队列与修复后继续；`PrivacyMode.retryCleanup` 每次尝试都会推进 `cleanupAttempt` 并清空旧原因，`ui/shell/PrivacyCleanupRecovery.kt` 按 attempt 重置范围选择与修复确认的子对话框，使同步再次失败时文案和操作对应最新原因。
 
 
-入口：`private-lifecycle`、`resident`、`tab-preview`、`profiles`（支持的 API）。`resident` 在服务端确认资源请求后切走，分别在后台和提前回选后放行响应，记录原文档 `window.load` 时的可见性并比对切换前后的 JavaScript 标识。平台契约测试另检验 `TRIM_MEMORY_BACKGROUND` 后缩略图、原 WebView 和历史仍可复用。
+入口：`private-lifecycle`、`resident`、`tab-preview`、`profiles`（支持的 API）。`resident` 按工具栏的标签数确认新标签已打开，兼容导航首页和固定网址主页。它在服务端确认资源请求后切走，分别在后台和提前回选后放行响应，记录原文档 `window.load` 时的可见性并比对切换前后的 JavaScript 标识。平台契约测试另检验 `TRIM_MEMORY_BACKGROUND` 后缩略图、原 WebView 和历史仍可复用。 `platform-contracts` 还在真实 WebView 中编辑表单，向后台页投递两次渲染进程退出回调，检查前台仍是原输入框、光标与焦点保持、同一输入连接可继续输入，并核对界面和待显示队列都没有新增恢复提示。
 
 标签面板回归覆盖修改页面后直接切换、后台延迟导航完成和 14 个标签下连续打开面板的定位。标签缩略图可单独运行 `python3 validation/regressions/tab-preview-regression.py --serial emulator-5554 --package com.purebrowser.debug --output validation/results/tab-preview`。使用 QA 夹具服务、UI probe 和 Pillow。脚本打开两个配色不同的网页，在同一页改变颜色后直接打开标签网格，随后连续用快捷键往返切换。它按卡片标题定位，同时比对实时网页和每张缩略图左右两侧的截图像素。各状态的截图、预期颜色及采样值保存在输出目录。
 
@@ -426,7 +443,7 @@ python3 validation/regressions/secure-dns-regression.py --serial emulator-5554 \
 
 覆盖：控制台、网络详情、DOM/源码与存储的实际内容；直接启停、复制与切页阅读位置、竖屏筛选与键盘不重叠、横屏键盘、320dp／200% 深色布局。
 
-在专用模拟器上，`local-html-resources-regression.py` 验证缺资源非阻断提示（不自动弹出选择器）、取消后刷新不重复提示、从「更多工具」手动选择与重建恢复、同目录与重启复用授权、源码换行和返回。`local-html-devtools-regression.py` 还检查 Console、DOM 及 Web Storage，渲染进程恢复用例需要支持 `adb root` 的测试镜像。
+在专用模拟器上，`local-html-resources-regression.py` 验证缺资源非阻断提示（不自动弹出选择器）、取消后刷新不重复提示、从「更多工具」手动选择与重建恢复、同目录与重启复用授权、源码换行和返回。Android 11 及以上还通过 UI 探针直接读取选中标签卡的无障碍状态，核对其中没有本地文件合成域名。`local-html-devtools-regression.py` 还检查 Console、DOM 及 Web Storage，渲染进程恢复用例需要支持 `adb root` 的测试镜像。
 
 另用系统文件管理器冷启动、热启动浏览器。授权可核验时直接渲染本地 HTML。授权无法核验且符合 `canReselectHtml` 时，用 `localHtmlFileLauncher` 重新选择同一文件，并验证取消后保留原页面。对照单文件与包含相对路径的网页，分别核对文件和资源目录授权。记录 Android 版本和文件管理器，直接发送测试 Intent 无法覆盖系统转交路径。
 
@@ -508,6 +525,14 @@ python3 validation/regressions/local-html-isolation-regression.py --serial emula
 - 编辑：日志级别保留命令结果，编辑存储值后留在详情，从列表长按后确认删除。
 - 布局：受影响页面的窄屏、大字号与真实键盘。
 
+### 匿名崩溃与版本统计
+
+从根目录运行 `./gradlew :app:testDebugUnitTest --tests 'com.purebrowser.telemetry.*'`。覆盖结构化帧、正式版本号、脚本导入面板打开和关闭后的报告页面、首次激活、普通前台跨 UTC 日、首报失败、无痕暂停、退出归属、后台标签回收、旧队列、可调试包及设置备份。使用回环服务，避免向实际看板写入测试数据。
+
+Linux 发布门禁运行 `node --test cloudflare/telemetry/test/worker.test.mjs`。本地可用带有内置 `node:sqlite` 的 Node 运行同一命令，使用内存 SQLite 和实际的 [schema.sql](../cloudflare/telemetry/schema.sql) 核对字段拒收、体积上限、旧库迁移、版本分组、缺少计数行、满额回执与释放空间后的重传、限流、鉴权、看板渲染与转义、历史异常分页、UTC 跨月和定时清理。已知例外为本地 SQLite 不覆盖已部署的 D1 绑定、域名和定时触发器，线上核对见[统计服务部署](releasing.md#统计服务部署)。
+
+设备上核对首次引导与「设置 → 隐私与数据 → 诊断与统计」的同一开关及详情弹窗，覆盖三语、窄屏、大字号、滚动和返回。新安装停留在引导或从外部链接启动时不应产生报告。另测关闭后重启、无痕冷启动、普通与无痕来回切换、导入相反设置后回到前台。可调试包默认不向线上发送报告，不能以线上计数不变作为设备测试通过依据。
+
 ### 个人数据与设置
 
 脚本管理的页面状态需同时核对菜单与列表：准备当前页生效、已启用但不匹配、已停用的脚本，确认菜单行尾数量与列表分组顺序一致。同组保留安装顺序；启用后刷新前不增加本页数量，刷新后再更新；从菜单和设置进入均使用同一规则。
@@ -531,6 +556,32 @@ python3 validation/regressions/features-regression.py --serial emulator-5554 \
 原生脚本服务专项使用 `python3 validation/regressions/userscript-services-regression.py --serial emulator-5554 --package com.purebrowser --output validation/results/userscript-services`。需要 QA 服务和 UI probe，支持 Debug 与最终签名包；通过真实安装、授权对话框、标签切换、菜单及剪贴板粘贴验证 XHR、重定向 Cookie、取消、跨页面值监听和导航清理。独立测试 APK 另提供 `-e suite userscripts` instrumentation，覆盖真实 WebView 回复通道、页面原型修改和无痕值隔离。
 
 设备验收记录 WebView 提供方、版本和 `WebViewFeature.JS_INJECTION_IN_FRAME_AND_WORLD` 的实际值。在曾出现崩溃的 WebView 159 上，分别加载匹配的 `@grant none` 和使用 GM 存储的脚本。确认握手后脚本生效、切换标签后可继续读写且进程未重启。检查 `UserScriptServices.frameReplies` 为真时的 `executeJavaScript` 回调。缺少该能力的设备只覆盖兼容路径。
+
+**首页引擎切换与无障碍语义**
+`PureBrowser12SemanticsTest` 通过 Robolectric Compose `SemanticsNode` 断言检查首页引擎切换按钮的读屏文案与选择回调、320dp／200%／深色布局边界、同名标签区分语义、倍速滑条和投屏时间进度的 `stateDescription`，以及 `PageRecovery` 展示时 WebView 的 `importantForAccessibility`。在已安装 Debug APK 与 UI 探针的专用模拟器上运行 [home-engine-switch-regression.py](../validation/regressions/home-engine-switch-regression.py)。**启动和退出时都会清空 `com.purebrowser.debug` 的应用数据**。
+
+```bash
+python3 validation/regressions/home-engine-switch-regression.py --serial emulator-5554 --package com.purebrowser.debug
+```
+
+截图与 `result.json` 默认写入 `validation/results/api<sdk>-home-engine-switch`。检查普通模式切换 DuckDuckGo 后的持久化、菜单内置选项和返回关闭、320dp 宽度与 200% 字号下切换百度，以及横屏深色模式切换 Google。用截图尺寸核对窄屏与横屏是否生效。退出时恢复原字体缩放、尺寸和密度覆盖值、夜间模式、屏幕旋转与自动旋转设置。
+
+**WebDAV 云备份与书签同步**
+JVM 与宿主用例：`WebDavClientTest`（三种 XML 命名空间 `d:`／`D:`／默认、集合判定、`<href>` 跨源与 `..`／`%2e%2e`／`%2f`／子目录穿透过滤、401／404／405／409、跨源 302 不带凭据拒绝、同源相对重定向、HTTP 强制确认开关、流式 PUT／GET 与体积上限及临时文件清理）；`FloccusAndXbelTest`（夹具密文由 Floccus 上游 `src/lib/Crypto.ts` 在 Node WebCrypto 执行生成，嵌入测试常量而不依赖外部路径，覆盖现代 XBEL／HTML 信封、旧版裸 Base64、错误口令、密文字节篡改、缺少口令、内部实体子集／SYSTEM DOCTYPE 拒绝、metadata 子树书签忽略与文件夹层级顺序；`FloccusInteropReviewTest` 额外使用上游 `createXBEL` 原生 PUBLIC DOCTYPE＋`highestId` 注释格式经上游 `Crypto.ts` 加密的信封与明文做 AUTO／XBEL 解析，并覆盖带 `sub/` 子目录相对 salt 的旧版裸 Base64 解密与 PUBLIC 白名单之外的 DOCTYPE 拒绝）；`CloudSecretAndSettingsTest`（Keystore 加密封存与明文不落盘、部分更新与显式清空、坏密文隔离与清除、永久失效判定、快照滚动清理与路径安全）；`CloudPullAndSecretReviewTest`（注入伪 `CloudKeyProvider` 与 `sealer` 模拟密钥永久失效、轮换后配置保存失败和连续重建，验证保留字段和读取错误状态、快照文件名取自 URL basename 而非误导性 `displayname`、启动镜像策略下载前跳过且不推进 ETag、空 XBEL 在镜像拉取下不清除本地既有书签、带 Floccus DOCTYPE 的 XBEL 经本地 HTTP 服务拉取合并）、`WebDavRedirectReviewTest`（`MKCOL` 301 不误判已存在、同源 307 重定向到同 base 内新路径时按最终集合解析相对路径并可继续 GET）与 `CloudSnapshotPolicy` 保留策略、`SettingsTransfer`／`SettingsBackupCodec` 往返用例一并覆盖。Python WebDAV 内存夹具为 [webdav_server.py](../validation/fixtures/webdav_server.py)（只存 RAM，不写明文到磁盘，支持 `d`／`D`／`default` 命名空间前缀与可切换 Basic 认证），由 `validation/tools/test_webdav_fixture.py` 在 `--quick` 的 `validation/tools` 单测中自动运行。
+
+设备端到端脚本：[webdav-sync-regression.py](../validation/regressions/webdav-sync-regression.py)（依赖 Python `cryptography` 生成 Floccus 信封与 `adb reverse` 随机回环端口，仅用于专用模拟器 Debug 包，会清空被测包数据）：
+
+```bash
+./gradlew :app:installDebug
+python3 validation/tools/setup-ui-probe.py emulator-5554
+python3 validation/regressions/webdav-sync-regression.py --serial emulator-5554 --package com.purebrowser.debug
+```
+
+设备脚本检查连接确认、快照目录经同源 307 重定向且返回弱 ETag 时按修改时间条件清理最旧快照并保留用户文件、清空应用数据后恢复、明文与加密 XBEL 导入、锁文件礼让和未变 ETag 跳过下载。双向阶段解开 Android 回写的密文并检查网址及 ID，模拟桌面改名，通过 JobScheduler 触发周期同步和备份，再检查关闭备份后移除保存的密码。脚本证据输出至 `validation/results/api<sdk>-webdav-sync`。
+
+`BookmarkMergeTest`、`TwoWaySyncTest` 和 `BookmarkFolderIdentityTest` 覆盖三方合并、冲突两端的标题和网址、增删与排序并发、分隔符随目录上移与排序、条件写入、上传期间仅导入主题和替换整个书签库的不同结果、恢复后拒绝旧草稿、快照删除条件、撤销时保留根目录副本及升级迁移。`FloccusAndXbelTest` 覆盖本地 HTML 临时网址的导入过滤、整库备份校验和远端保留。`TwoWaySyncTest` 还覆盖从已知明文关联迁移至加密、拒绝加密关联退回明文，以及明文模式忽略保存在本机的旧口令。它验证自动同步只接受目标账号的密码，并在本地服务器暂缓返回 `MKCOL` 时关闭自动备份，检查服务端收到的快照 `PUT` 次数为零。
+
+**已知例外**（1.2 自动化未覆盖环境）：未连接真实公网坚果云／Nextcloud／Alist 账号做在线互操作，设备脚本中的桌面编辑由夹具生成；独立互通验证覆盖 Chrome 159／Floccus 5.15.0、Firefox 162.0.2／Floccus 5.14.0 对 Android 加密 XBEL 的读取和回写，Android API 37 已读回 Firefox 新增的书签；Android Keystore 硬件密钥被系统物理擦除的真实事件在模拟器无法注入，由单测覆盖其重建／降级分支。`LocalDnsProxyTest` 测试服务端统一用 `newOriginServer()`（`ServerSocket(0, 128)`）显式调大 backlog，避免 Windows 默认 50 在 64 并发回环突发时偶发 `ConnectException`。
 
 **书签**
 

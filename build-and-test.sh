@@ -84,12 +84,22 @@ if [[ "$build_mode" == "--release" ]]; then
 fi
 
 # Run independent Python host suites and Rust checks concurrently while keeping ordered logs.
-# `validation/tools` stays in the foreground because POSIX shells set SIGINT=SIG_IGN on
-# background jobs (`&`), which would break its stage-interrupt signal tests.
+# POSIX shells ignore SIGINT in background jobs. Group the slower independent fixtures
+# there and keep the runner's interrupt tests (and unclassified modules) in the foreground.
+tools_background=()
+tools_foreground=()
+for path in validation/tools/test_*.py; do
+    module="${path##*/}"
+    case "$module" in
+        test_avd_and_server.py|test_settings_media_regressions.py|test_validation_tools.py)
+            tools_background+=("$module") ;;
+        *) tools_foreground+=("$module") ;;
+    esac
+done
 tmp_logs="$(mktemp -d "${TMPDIR:-/tmp}/pure-check-XXXXXX")"
 pid_release=""
 pid_rust=""
-pid_tools_media=""
+pid_tools_background=""
 kill_tree() {
     local target="$1"
     local child
@@ -104,7 +114,7 @@ kill_tree() {
     kill "$target" 2>/dev/null || true
 }
 cleanup_parallel() {
-    for pid in "$pid_release" "$pid_rust" "$pid_tools_media"; do
+    for pid in "$pid_release" "$pid_rust" "$pid_tools_background"; do
         if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
             kill_tree "$pid"
             wait "$pid" 2>/dev/null || true
@@ -118,7 +128,9 @@ trap 'exit 143' TERM
 
 echo "并行运行 Python 宿主测试与 Rust 格式/测试/clippy..."
 ("$PYTHON" -m unittest discover -s release -p 'test_*.py' >"$tmp_logs/release.log" 2>&1) & pid_release=$!
-(cd "$SCRIPT_DIR/validation/tools" && "$PYTHON" -m unittest test_settings_media_regressions.py >"$tmp_logs/tools-media.log" 2>&1) & pid_tools_media=$!
+(
+    cd "$SCRIPT_DIR/validation/tools" && "$PYTHON" -m unittest "${tools_background[@]}"
+) >"$tmp_logs/tools-background.log" 2>&1 & pid_tools_background=$!
 (
     (cd "$SCRIPT_DIR/rust" && cargo fmt --all -- --check) &&
     cargo test --locked --manifest-path "$SCRIPT_DIR/rust/Cargo.toml" --all &&
@@ -132,24 +144,18 @@ echo "--- scripts tests ---"
 "$PYTHON" -m unittest discover -s scripts -p 'test_*.py' || { failed=1; echo "FAIL: scripts tests" >&2; }
 echo "--- validation/tools tests ---"
 (
-    cd "$SCRIPT_DIR/validation/tools"
-    tools_tests=()
-    for f in test_*.py; do
-        [[ "$f" == "test_settings_media_regressions.py" ]] && continue
-        tools_tests+=("$f")
-    done
-    "$PYTHON" -m unittest "${tools_tests[@]}"
+    cd "$SCRIPT_DIR/validation/tools" && "$PYTHON" -m unittest "${tools_foreground[@]}"
 ) || { failed=1; echo "FAIL: validation/tools tests" >&2; }
 
-wait "$pid_tools_media" || { failed=1; echo "FAIL: validation/tools (settings/media)" >&2; }
-pid_tools_media=""
+wait "$pid_tools_background" || { failed=1; echo "FAIL: validation/tools (background)" >&2; }
+pid_tools_background=""
 wait "$pid_release" || { failed=1; echo "FAIL: release tests" >&2; }
 pid_release=""
 wait "$pid_rust" || { failed=1; echo "FAIL: rust checks" >&2; }
 pid_rust=""
 
-echo "--- validation/tools (settings/media) ---"
-cat "$tmp_logs/tools-media.log"
+echo "--- validation/tools (background) ---"
+cat "$tmp_logs/tools-background.log"
 echo "--- release tests ---"
 cat "$tmp_logs/release.log"
 echo "--- rust checks ---"

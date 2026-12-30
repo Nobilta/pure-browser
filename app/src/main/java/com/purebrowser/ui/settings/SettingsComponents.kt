@@ -34,6 +34,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.semantics.Role
@@ -89,7 +90,7 @@ internal fun SettingsGroupCard(
 }
 
 @Composable
-internal fun SettingsDivider(inset: Dp = 16.dp) = BrowserGroupDivider(inset)
+internal fun SettingsDivider(inset: Dp = 16.dp) = BrowserGroupDivider(inset = inset)
 
 @Composable
 internal fun SettingsPage(
@@ -141,6 +142,7 @@ internal fun SettingsItem(
     selected: Boolean? = null,
     showChevron: Boolean = true,
     valueAtEnd: Boolean = false,
+    valueMaxLines: Int = Int.MAX_VALUE,
 ) {
     val colors = MaterialTheme.colorScheme
     val row: @Composable (Dp?) -> Unit = { maxValueWidth ->
@@ -155,7 +157,9 @@ internal fun SettingsItem(
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (maxValueWidth != null) {
                         Text(subtitle, Modifier.widthIn(max = maxValueWidth), style = MaterialTheme.typography.bodyMedium,
-                            color = colors.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.End)
+                            color = colors.onSurfaceVariant, textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                            maxLines = valueMaxLines,
+                            overflow = if (valueMaxLines == 1) TextOverflow.Ellipsis else TextOverflow.Clip)
                         if (showChevron) Spacer(Modifier.width(4.dp))
                     }
                     if (showChevron) Icon(painterResource(R.drawable.ic_ui_chevron), null,

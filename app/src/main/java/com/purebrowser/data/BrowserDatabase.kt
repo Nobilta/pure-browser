@@ -11,12 +11,12 @@ import android.database.sqlite.SQLiteOpenHelper
 
 /**
  * SQLite database for bookmarks, bookmark folders and history.
- * Authoritative schema DDL lives in [onCreate] and [addOrganizationAndSearch] (version 3).
+ * Authoritative schema DDL lives in [onCreate] and [addOrganizationAndSearch] (version 4).
  *
  * Bookmarks table:
  * - id: INTEGER PRIMARY KEY AUTOINCREMENT
  * - title: TEXT NOT NULL
- * - url: TEXT NOT NULL UNIQUE
+ * - url: TEXT NOT NULL, unique within folder_id
  * - favicon_url: TEXT (nullable)
  * - created_at: INTEGER NOT NULL (timestamp)
  * - folder_id: INTEGER NOT NULL DEFAULT 0 (0 = root)
@@ -50,7 +50,7 @@ class BrowserDatabase private constructor(context: Context) : SQLiteOpenHelper(
             CREATE TABLE bookmarks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 title TEXT NOT NULL,
-                url TEXT NOT NULL UNIQUE,
+                url TEXT NOT NULL,
                 favicon_url TEXT,
                 created_at INTEGER NOT NULL
             )
@@ -75,6 +75,7 @@ class BrowserDatabase private constructor(context: Context) : SQLiteOpenHelper(
         // Index on history.url for fast lookups
         db.execSQL("CREATE INDEX idx_history_url ON history(url)")
         addOrganizationAndSearch(db)
+        addSyncTables(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
@@ -94,6 +95,32 @@ class BrowserDatabase private constructor(context: Context) : SQLiteOpenHelper(
             db.execSQL("CREATE INDEX IF NOT EXISTS idx_history_url ON history(url)")
         }
         if (oldVersion < 3) addOrganizationAndSearch(db)
+        if (oldVersion < 4) {
+            // SQLite can't drop the table-level UNIQUE(url) constraint in place.
+            val high = db.rawQuery("SELECT seq FROM sqlite_sequence WHERE name='bookmarks'", null)
+                .use { if (it.moveToFirst()) it.getLong(0) else 0L }
+            db.execSQL("ALTER TABLE bookmarks RENAME TO previous_bookmarks")
+            db.execSQL("""CREATE TABLE bookmarks (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL, url TEXT NOT NULL, favicon_url TEXT, created_at INTEGER NOT NULL,
+                folder_id INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0, host TEXT NOT NULL DEFAULT '')""")
+            db.execSQL("""INSERT INTO bookmarks SELECT id,title,url,favicon_url,created_at,folder_id,position,host
+                FROM previous_bookmarks""")
+            db.execSQL("DROP TABLE previous_bookmarks")
+            db.execSQL("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='bookmarks'", arrayOf(high))
+            db.execSQL("CREATE INDEX idx_bookmark_folder ON bookmarks(folder_id, position, id)")
+            db.execSQL("CREATE INDEX idx_bookmark_order ON bookmarks(created_at DESC, id DESC)")
+            db.execSQL("CREATE INDEX idx_bookmarks_host ON bookmarks(host COLLATE NOCASE)")
+            db.execSQL("CREATE INDEX idx_bookmarks_title ON bookmarks(title COLLATE NOCASE)")
+            db.execSQL("CREATE INDEX idx_bookmarks_prefix ON bookmarks(url COLLATE NOCASE)")
+            addSyncTables(db)
+        }
+    }
+
+    private fun addSyncTables(db: SQLiteDatabase) {
+        db.execSQL("CREATE UNIQUE INDEX bookmark_per_folder ON bookmarks(url, folder_id)")
+        db.execSQL("""CREATE TABLE bookmark_sync (remote TEXT PRIMARY KEY, local_id INTEGER NOT NULL,
+            parent TEXT NOT NULL, title TEXT NOT NULL, url TEXT, position INTEGER NOT NULL)""")
+        db.execSQL("CREATE TABLE bookmark_sync_source (scope TEXT PRIMARY KEY)")
     }
 
     private fun addOrganizationAndSearch(db: SQLiteDatabase) {
@@ -120,7 +147,7 @@ class BrowserDatabase private constructor(context: Context) : SQLiteOpenHelper(
 
     companion object {
         private const val DATABASE_NAME = "browser.db"
-        private const val DATABASE_VERSION = 3
+        private const val DATABASE_VERSION = 4
 
         private val lock = Any()
         private var shared: BrowserDatabase? = null

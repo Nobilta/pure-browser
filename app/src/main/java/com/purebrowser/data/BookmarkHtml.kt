@@ -1,6 +1,7 @@
 package com.purebrowser.data
 
 import com.purebrowser.core.UrlUtils
+import com.purebrowser.text.LocalHtmlDocument
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 
@@ -10,6 +11,10 @@ data class ImportedBookmark(
     val folderNumber: Int = 0,
 )
 data class BookmarkImport(val entries: List<ImportedBookmark>, val skipped: Int, val folders: List<List<String>> = emptyList())
+
+/** Bookmark files carry web links. A local HTML document's temporary host cannot be restored. */
+internal fun isImportableBookmarkUrl(url: String): Boolean =
+    UrlUtils.isHttpUrl(url, maxLength = SqlLike.MAX_URL_LENGTH) && !LocalHtmlDocument.isLocalUrl(url)
 
 /** Bulk HTML parsing uses the existing URL JNI library; Android owns files and SQLite. */
 object BookmarkHtml {
@@ -34,9 +39,9 @@ object BookmarkHtml {
         return BookmarkImport(List(array.length()) { index ->
             val entry = array.getJSONArray(index)
             val folder = entry.getInt(2)
-            ImportedBookmark(entry.getString(0).take(512), entry.getString(1).also {
-                require(it.length <= 8192 && UrlUtils.isHttpUrl(it))
-            }, if (folder == 0) emptyList() else folders[folder - 1], folder)
+            val url = entry.getString(1)
+            require(isImportableBookmarkUrl(url))
+            ImportedBookmark(entry.getString(0).take(512), url, if (folder == 0) emptyList() else folders[folder - 1], folder)
         }, result.optInt("skipped"), folders)
     }
 

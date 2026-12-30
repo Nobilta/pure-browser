@@ -1,0 +1,1 @@
+Lightweight private WebView browser with built-in DevTools and Secure DNS

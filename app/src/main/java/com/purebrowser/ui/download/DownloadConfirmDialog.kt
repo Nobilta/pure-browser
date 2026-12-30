@@ -36,6 +36,8 @@ import com.purebrowser.download.DownloadValidation
 import com.purebrowser.download.DownloadSettings
 import com.purebrowser.download.DownloadSettingsRepository
 import com.purebrowser.download.DownloadDestinationMode
+import com.purebrowser.download.ExternalDownloaderMode
+import com.purebrowser.download.ExternalDownloaderIntentBuilder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -58,8 +60,10 @@ fun DownloadConfirmDialog(
     isNewCopy: Boolean,
     settings: DownloadSettings,
     directory: com.purebrowser.download.DownloadHandler.DirectorySelection,
+    externalUnavailable: Boolean = false,
     onConfirm: (retryResponse: Boolean, filename: String, destination: DownloadDestination) -> Unit,
     onCancel: () -> Unit,
+    onExternalDownload: ((filename: String, useSystemChooser: Boolean) -> Unit)? = null,
 ) {
     val textResources = localizedResources()
     val context = LocalContext.current
@@ -117,9 +121,38 @@ fun DownloadConfirmDialog(
         }
     }
     val responseUnavailable = request.response?.unavailable?.collectAsState()?.value
+    val canOfferExternal = onExternalDownload != null && request.pageFile == null &&
+        request.pageFileSource == null && ExternalDownloaderIntentBuilder.isSafeExternalScheme(request.url)
+    val hasConfiguredExternalTarget = settings.externalMode != ExternalDownloaderMode.INTERNAL &&
+        (settings.externalMode != ExternalDownloaderMode.SPECIFIC_APP || settings.externalPackageName.isNotBlank())
+    val mainExternalOffer = canOfferExternal && !externalUnavailable && hasConfiguredExternalTarget
+    val lightExternalOffer = canOfferExternal && !mainExternalOffer
+    val canConfirmInternal = filename.isNotBlank() && !confirming && !checkingDirectory &&
+        (mode == DownloadDestinationMode.SYSTEM_DOWNLOADS || customDirectoryAvailable)
+    val externalTargetLabel = when (settings.externalMode) {
+        ExternalDownloaderMode.CHOOSER -> stringResource(R.string.external_downloader_system_choice)
+        ExternalDownloaderMode.SPECIFIC_APP -> settings.externalAppLabel.ifBlank { settings.externalPackageName }
+        ExternalDownloaderMode.INTERNAL -> ""
+    }
+    val runInternalConfirm: () -> Unit = {
+        confirming = true
+        scope.launch {
+            try {
+                val writable = destination.mode != DownloadDestinationMode.CUSTOM_DIRECTORY ||
+                    withContext(Dispatchers.IO) {
+                        DownloadSettingsRepository.hasWritableGrant(context, destination.treeUri)
+                    }
+                if (writable) onConfirm(responseUnavailable != null, filename, destination)
+                else {
+                    customDirectoryAvailable = false
+                    directoryError = true
+                }
+            } finally { confirming = false }
+        }
+    }
     BrowserAlertDialog(
         onDismissRequest = { if (!confirming) onCancel() },
-        scrollableContent = true,
+        scrollStackedActionsWhenCompact = true,
         modifier = Modifier.imePadding(),
         properties = androidx.compose.ui.window.DialogProperties(decorFitsSystemWindows = false),
         title = { Text(textResources.getString(if (isNewCopy) R.string.download_copy_title else R.string.download_confirm_title)) },
@@ -206,38 +239,59 @@ fun DownloadConfirmDialog(
                 if (directoryError) BrowserErrorMessage(
                     stringResource(R.string.ui_unable_to_keep_write_access_to_this_folder),
                 )
+                if ((mainExternalOffer || lightExternalOffer) && request.isPrivate) {
+                    Text(
+                        stringResource(R.string.external_incognito_notice),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
             }
         },
+        buttonsInColumn = true,
         confirmButton = {
             // Capture the displayed action; expiry between rendering Download and the tap
             // must not silently authorize a new request.
-            BrowserTextButton(enabled = filename.isNotBlank() && !confirming && !checkingDirectory &&
-                (mode == DownloadDestinationMode.SYSTEM_DOWNLOADS || customDirectoryAvailable), onClick = {
-                confirming = true
-                scope.launch {
-                    try {
-                        val writable = destination.mode != DownloadDestinationMode.CUSTOM_DIRECTORY ||
-                            withContext(Dispatchers.IO) {
-                                DownloadSettingsRepository.hasWritableGrant(context, destination.treeUri)
-                            }
-                        if (writable) onConfirm(responseUnavailable != null, filename, destination)
-                        else {
-                            customDirectoryAvailable = false
-                            directoryError = true
-                        }
-                    } finally { confirming = false }
+            if (mainExternalOffer) {
+                BrowserTextButton(
+                    enabled = filename.isNotBlank() && !confirming,
+                    onClick = { onExternalDownload?.invoke(filename, false) },
+                ) {
+                    Text(
+                        if (settings.externalMode == ExternalDownloaderMode.CHOOSER) {
+                            stringResource(R.string.download_with_chooser)
+                        } else {
+                            stringResource(R.string.download_with_external_app, externalTargetLabel)
+                        },
+                    )
                 }
-            }) {
-                Text(stringResource(when {
-                    responseUnavailable != null -> R.string.ui_retry
-                    isNewCopy -> R.string.download_copy_action
-                    else -> R.string.download_confirm_action
-                }))
+            } else {
+                BrowserTextButton(enabled = canConfirmInternal, onClick = runInternalConfirm) {
+                    Text(stringResource(when {
+                        responseUnavailable != null -> R.string.ui_retry
+                        isNewCopy -> R.string.download_copy_action
+                        else -> R.string.download_confirm_action
+                    }))
+                }
             }
         },
         dismissButton = {
-            BrowserTextButton(enabled = !confirming, onClick = { onCancel() }) {
-                Text(stringResource(R.string.action_cancel))
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (mainExternalOffer) {
+                    BrowserTextButton(enabled = canConfirmInternal, onClick = runInternalConfirm) {
+                        Text(stringResource(if (responseUnavailable != null) R.string.ui_retry else R.string.download_with_builtin))
+                    }
+                }
+                if (lightExternalOffer) {
+                    BrowserTextButton(enabled = filename.isNotBlank() && !confirming, onClick = {
+                        onExternalDownload?.invoke(filename, true)
+                    }) {
+                        Text(stringResource(R.string.download_use_external))
+                    }
+                }
+                BrowserTextButton(enabled = !confirming, onClick = { onCancel() }) {
+                    Text(stringResource(R.string.action_cancel))
+                }
             }
         },
     )

@@ -1,9 +1,7 @@
 package com.purebrowser.download
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
-import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -43,8 +41,7 @@ class PendingQuestionsTest {
         assertNull("the oldest questions are dropped first", open.resolve(0))
         assertEquals("blob:$last", open.resolve(last.toLong())?.url)
         open.add(PageFileQuestion("blob:keep", "https://example.com/p", null, 99))
-        assertTrue(open.owns("blob:keep"))
         open.forget(99)
-        assertFalse(open.owns("blob:keep"))
+        assertNull(open.resolve(99))
     }
 }

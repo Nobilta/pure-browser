@@ -260,14 +260,18 @@ def navigation_checks():
     # This combined web/image engine manager stays open so either group can be edited.
     expect_selected("Google")
     back()
-    ux.expect("Online search suggestions")
+    ux.tap(ux._translations[0]["omnibar_suggestions_title"])
+    for key in ("omnibar_suggestions_bookmarks", "omnibar_suggestions_history",
+                "ui_online_search_suggestions", "ui_private_search_suggestions"):
+        ux.expect(next(iter(ux.resource_labels(key))))
+    back()
     ux.tap("搜索引擎")
     expect_selected("Google")
     back()
-    ux.expect("Online search suggestions")
+    ux.expect("Address bar suggestions")
     record("search selection is retained after returning to the browsing category")
     back()
-    ux.expect("Online search suggestions", present=False)
+    ux.expect("Address bar suggestions", present=False)
     scroll_to("外观与操作")
     ux.tap("外观与操作")
     ux.tap("应用主题")

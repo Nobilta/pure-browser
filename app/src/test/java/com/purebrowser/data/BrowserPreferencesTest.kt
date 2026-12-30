@@ -235,11 +235,22 @@ class BrowserPreferencesTest {
 
     @Test fun searchSuggestionsDefaultOnAndPrivateDefaultsOff() {
         val defaults = BrowserPreferencesRepository(context).load()
+        assertTrue(defaults.bookmarkSuggestionsEnabled)
+        assertTrue(defaults.historySuggestionsEnabled)
         assertTrue(defaults.searchSuggestionsEnabled)
         assertFalse(defaults.privateSearchSuggestionsEnabled)
         val repository = BrowserPreferencesRepository(context)
-        repository.save(repository.load().copy(searchSuggestionsEnabled = false, privateSearchSuggestionsEnabled = true))
+        repository.save(
+            repository.load().copy(
+                bookmarkSuggestionsEnabled = false,
+                historySuggestionsEnabled = false,
+                searchSuggestionsEnabled = false,
+                privateSearchSuggestionsEnabled = true,
+            ),
+        )
         val reloaded = BrowserPreferencesRepository(context).load()
+        assertFalse(reloaded.bookmarkSuggestionsEnabled)
+        assertFalse(reloaded.historySuggestionsEnabled)
         assertFalse(reloaded.searchSuggestionsEnabled)
         assertTrue(reloaded.privateSearchSuggestionsEnabled)
     }

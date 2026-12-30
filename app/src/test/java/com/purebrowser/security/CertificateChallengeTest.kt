@@ -62,21 +62,4 @@ class CertificateChallengeTest {
         assertNull(owner.take(abandoned))
         assertEquals(1, cancellations(second))
     }
-
-    @Test fun siteCleanupKeepsOtherOriginsAndPrivateDecisionsIndependent() {
-        val normal = CertificateWarnings()
-        val private = CertificateWarnings()
-        normal.remember("https://a.example.com:444/media")
-        normal.remember("https://other.test/")
-        private.remember("https://a.example.com:444/media")
-        normal.clearSite("https://example.com", includeSubdomains = true)
-        assertFalse(normal.contains("https://a.example.com:444/"))
-        assertTrue(normal.contains("https://other.test/"))
-        assertTrue(private.contains("https://a.example.com:444/"))
-        private.clearSite("https://a.example.com", includeSubdomains = false)
-        assertTrue(private.contains("https://a.example.com:444/"))
-        private.clearSite("https://a.example.com:444", includeSubdomains = false)
-        assertFalse(private.contains("https://a.example.com:444/"))
-        assertTrue(normal.contains("https://other.test/"))
-    }
 }

@@ -1,5 +1,6 @@
 package com.purebrowser.password
 
+import android.annotation.SuppressLint
 import android.webkit.WebView
 import androidx.webkit.JavaScriptExecutionWorld
 import androidx.webkit.JavaScriptReplyProxy
@@ -9,6 +10,7 @@ import androidx.webkit.WebViewFeature
 import org.json.JSONObject
 
 /** Document channel owned by BrowserPageHost; never re-register while a page is alive. */
+@SuppressLint("RequiresFeature") // install() gates on WEB_MESSAGE_LISTENER + DOCUMENT_START_SCRIPT; world is gated on JS_INJECTION_IN_FRAME_AND_WORLD and replies only exist once installed.
 internal class PasswordRuntime(private val view: WebView, private val controller: PasswordController) : AutoCloseable {
     private var script: ScriptHandler? = null
     private var world: JavaScriptExecutionWorld? = null

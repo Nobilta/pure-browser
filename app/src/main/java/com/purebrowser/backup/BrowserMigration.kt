@@ -352,11 +352,14 @@ internal object BrowserMigrationCodec {
         return (value as Number).toLong().also { require(it in min..max) }
     }
 
-    fun restorePreferences(context: Context, data: BrowserMigration) {
+    fun restorePreferences(context: Context, data: BrowserMigration, hasTelemetryChoice: Boolean) {
         ReaderStyle.save(context, data.reader, confirmed = true)
         data.speechRate?.let { context.getSharedPreferences("reader_speech", Context.MODE_PRIVATE).commitConfirmed(mapOf("rate" to it)) }
         TranslationSettingsRepository(context).save(data.translation, confirmed = true)
-        context.getSharedPreferences("onboarding", Context.MODE_PRIVATE).commitConfirmed(data.hints)
+        val onboarding = context.getSharedPreferences("onboarding", Context.MODE_PRIVATE)
+        // Older backups predate the reporting choice shown on the welcome screen.
+        val hints = if (hasTelemetryChoice) data.hints else data.hints - "welcome_seen"
+        onboarding.commitConfirmed(hints)
     }
 
     internal fun restoreTabs(context: Context, data: BrowserMigration): TabManager.StoredTabs {

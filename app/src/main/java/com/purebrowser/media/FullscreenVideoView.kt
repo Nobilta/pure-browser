@@ -431,7 +431,8 @@ class FullscreenVideoView(
     }
 
     /** A committed rate is confirmed in place; a toast would cover the bar that just changed. */
-    fun announceSpeed(rate: Float) = showHud(PlaybackSpeed.label(rate), 900)
+    fun announceSpeed(rate: Float) =
+        showHud(activity.getString(R.string.ui_playback_speed, PlaybackSpeed.label(rate)), 900)
 
     fun release() {
         if (released) return

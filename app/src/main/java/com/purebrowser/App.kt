@@ -20,7 +20,7 @@ import kotlinx.coroutines.launch
 
 class App : Application() {
 
-    val passwords by lazy { com.purebrowser.password.PasswordStore(this) }
+    val passwords by lazy { com.purebrowser.password.PasswordStore(this).also { cloudTasks.observe(it) } }
     fun lockPasswords() { appScope.launch { passwords.lock() } }
 
     val secureDns by lazy { com.purebrowser.network.SecureDnsController(this, appScope) }
@@ -54,6 +54,13 @@ class App : Application() {
     lateinit var castController: com.purebrowser.dlna.CastController
         private set
     internal val updates by lazy { com.purebrowser.update.UpdateRepository(this) }
+    internal val telemetry by lazy {
+        com.purebrowser.telemetry.TelemetryManager(
+            appContext = applicationContext,
+            scope = appScope,
+            isIncognito = { privacyMode.isIncognito || privacyMode.isTransitioning },
+        )
+    }
     // One writer per persisted store, including during Activity recreation.
     val siteSettings by lazy { com.purebrowser.site.SiteSettingsRepository(this) }
 
@@ -64,7 +71,7 @@ class App : Application() {
     val searchSuggestionProvider by lazy { com.purebrowser.search.SearchSuggestionProvider() }
 
     /** Outlives every Activity; only used for work that must not be cancelled by rotation. */
-    private val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
+    internal val appScope = CoroutineScope(SupervisorJob() + kotlinx.coroutines.Dispatchers.Main.immediate)
 
     /** Deletes an abandoned SAF document even if the originating Activity is already being destroyed. */
     internal fun deleteDocumentAsync(uri: android.net.Uri) {
@@ -85,7 +92,8 @@ class App : Application() {
      * underneath the running import, and a closed repository answers a bulk import with zero
      * rows and no error, which is indistinguishable from a merge that added nothing.
      */
-    val bookmarks by lazy { com.purebrowser.data.BookmarkManager(this) }
+    internal val cloudTasks by lazy { com.purebrowser.cloud.CloudTasks(this) }
+    val bookmarks by lazy { com.purebrowser.data.BookmarkManager(this).also { cloudTasks.observe(it) } }
     val history by lazy { com.purebrowser.data.HistoryManager(this) }
 
     /**
@@ -178,6 +186,7 @@ class App : Application() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        telemetry.installCrashHandler()
         secureDns // Configure native requests before background jobs start.
         appScope.launch(kotlinx.coroutines.Dispatchers.IO) {
             // These stores are obsolete and no longer participate in startup.
@@ -213,6 +222,7 @@ class App : Application() {
         }
         userScripts = UserScriptStore(applicationContext)
         appScope.launch { userScripts.initialize() }
+        cloudTasks.initialize()
 
     }
 

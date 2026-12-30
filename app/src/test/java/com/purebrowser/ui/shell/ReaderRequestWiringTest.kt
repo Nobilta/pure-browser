@@ -72,7 +72,7 @@ class ReaderRequestWiringTest {
         val pages = MainActivity::class.java.getDeclaredField("pages").apply { isAccessible = true }
             .get(activity) as BrowserPageHost
         val fake = FakeArticlePage(activity)
-        pages.current = fake
+        pages.setForeground(fake, session.normalTabs.currentTab!!.id)
         val sheetNav = MainActivity::class.java.getDeclaredField("sheetNavigation").apply { isAccessible = true }
             .get(activity)
         return fake to sheetNav

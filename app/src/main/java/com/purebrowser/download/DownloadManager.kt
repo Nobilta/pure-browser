@@ -180,8 +180,13 @@ class DownloadHandler internal constructor(
         }
     }
 
+    private fun isMetadataReady(): Boolean = metadataReady.count == 0L
+
+    private fun isMainThread(): Boolean =
+        runCatching { android.os.Looper.getMainLooper()?.thread === Thread.currentThread() }.getOrDefault(false)
+
     private fun awaitMetadataLoaded() {
-        if (metadataReady.count == 0L) return
+        if (isMetadataReady()) return
         try {
             metadataReady.await()
         } catch (_: InterruptedException) {
@@ -191,7 +196,7 @@ class DownloadHandler internal constructor(
 
     /** A cold-start confirmation must see restored duplicates without waiting on the UI thread. */
     internal fun afterMetadataLoaded(action: () -> Unit) {
-        if (metadataReady.count == 0L) return action()
+        if (isMetadataReady()) return action()
         transferScope.launch {
             awaitMetadataLoaded()
             withContext(Dispatchers.Main.immediate) { action() }
@@ -238,7 +243,8 @@ class DownloadHandler internal constructor(
      * starts another copy of a completed download without deleting its record or file.
      * [parallel] starts another copy even while the first one is unfinished.
      * The dedup check and the task creation run in one critical section so concurrent
-     * WebView callbacks cannot both pass the check.
+     * WebView callbacks cannot both pass the check. Callers must wait via [afterMetadataLoaded]
+     * or run off the UI thread during cold start because this blocks until `metadataReady`.
      */
     fun enqueueOrGetExisting(
         url: String,
@@ -689,7 +695,10 @@ class DownloadHandler internal constructor(
     /** The [PageFileSource] filling each task, so cancel, delete and failure can stop it. */
     private val pageFileSources = ConcurrentHashMap<Long, PageFileSource>()
 
-    /** The newest non-failed task already owning [identityUrl] in the given context, if any. */
+    /**
+     * The newest non-failed task already owning [identityUrl] in the given context, if any.
+     * Worker-thread / post-`metadataReady` only: blocks until metadata restoration finishes.
+     */
     fun existingTaskFor(identityUrl: String, isPrivate: Boolean, includeCompleted: Boolean = true): Pair<Long, DownloadStatus>? {
         awaitMetadataLoaded()
         return synchronized(taskLock) {
@@ -807,6 +816,14 @@ class DownloadHandler internal constructor(
 
     /** Cancels an active task and removes its incomplete data and browser record. */
     fun cancel(id: Long) {
+        if (closed) return
+        if (!isMetadataReady() && isMainThread()) {
+            transferScope.launch {
+                awaitMetadataLoaded()
+                cancel(id)
+            }
+            return
+        }
         awaitMetadataLoaded()
         if (closed) return
         val entry = synchronized(taskLock) {
@@ -869,6 +886,10 @@ class DownloadHandler internal constructor(
         deleteFile: Boolean,
         onComplete: (DownloadDeleteResult) -> Unit,
     ) {
+        if (!isMetadataReady() && isMainThread()) {
+            afterMetadataLoaded { deleteRecords(targets, deleteFile, onComplete) }
+            return
+        }
         awaitMetadataLoaded()
         val accepted = synchronized(taskLock) {
             targets.mapNotNull { (id, expected) ->
@@ -941,6 +962,14 @@ class DownloadHandler internal constructor(
     fun pause(id: Long) = pause(listOf(id))
 
     internal fun pause(ids: List<Long>, serviceStopped: Boolean = false) {
+        if (closed) return
+        if (!isMetadataReady() && isMainThread()) {
+            transferScope.launch {
+                awaitMetadataLoaded()
+                pause(ids, serviceStopped)
+            }
+            return
+        }
         awaitMetadataLoaded()
         val paused = mutableListOf<Long>()
         synchronized(taskLock) {
@@ -975,12 +1004,16 @@ class DownloadHandler internal constructor(
         retry(interrupted.toList().filter { interrupted.remove(it) && it !in fromPageTasks })
     }
 
+    /** Worker-thread / post-`metadataReady` synchronous retry; UI callers should gate with [afterMetadataLoaded]. */
     fun retry(id: Long): Long? {
         awaitMetadataLoaded()
         return restart(id)
     }
 
-    /** Queue resumable tasks together. Redownloads and legacy replacements create new records. */
+    /**
+     * Queue resumable tasks together. Redownloads and legacy replacements create new records.
+     * Worker-thread / post-`metadataReady` synchronous retry; UI callers should gate with [afterMetadataLoaded].
+     */
     internal fun retry(ids: List<Long>): Boolean {
         awaitMetadataLoaded()
         return synchronized(taskLock) {
@@ -1000,13 +1033,13 @@ class DownloadHandler internal constructor(
 
     /** Private cookies are obtained for the new URL from the requesting browser session. */
     suspend fun updateLink(id: Long, url: String, privateCookieFor: suspend (String) -> Result<String?>): Boolean {
-        awaitMetadataLoaded()
+        if (!isMetadataReady()) withContext(Dispatchers.IO) { awaitMetadataLoaded() }
         val clean = validHttpUrl(url) ?: return false
         if (!canUpdateLink(id)) return false
         val privateCookie = if (metadata[id]?.identity?.isPrivate == true) {
             privateCookieFor(clean).getOrElse { return false }
         } else null
-        return restart(id, clean, privateCookie) != null
+        return withContext(Dispatchers.IO) { restart(id, clean, privateCookie) != null }
     }
 
     /** Read the checkpoint on demand, never while publishing progress snapshots. */
@@ -1155,6 +1188,7 @@ class DownloadHandler internal constructor(
      * delivering, which is also the only outcome a stopped transfer could have had.
      */
     fun pauseActiveTransfers() {
+        if (!isMetadataReady()) return
         val active = metadata.values.filter { it.backend == DownloadBackend.LOCAL && it.status.active }.map { it.id }
         if (active.isNotEmpty()) pause(active, serviceStopped = true)
     }
@@ -1194,6 +1228,7 @@ class DownloadHandler internal constructor(
         }
     }
 
+    /** Worker-thread teardown: blocks until in-flight metadata restoration completes. */
     override fun close() {
         awaitMetadataLoaded()
         // A finishing transfer takes taskLock to publish its terminal state, so closing under the
@@ -1717,7 +1752,10 @@ class DownloadHandler internal constructor(
         }
     }
 
-    /** Records only: never exports credentials, device grants or partial transfer files. */
+    /**
+     * Records only: never exports credentials, device grants or partial transfer files.
+     * Worker-thread only: blocks until `metadataReady` completes.
+     */
     fun exportRecords(): org.json.JSONArray {
         awaitMetadataLoaded()
         val snapshot = synchronized(taskLock) {
@@ -1743,6 +1781,7 @@ class DownloadHandler internal constructor(
         }
     }
 
+    /** Worker-thread only: blocks until `metadataReady` completes. */
     fun canImportRecords(): Boolean {
         awaitMetadataLoaded()
         return synchronized(taskLock) {
@@ -1750,6 +1789,7 @@ class DownloadHandler internal constructor(
         }
     }
 
+    /** Worker-thread only: blocks until `metadataReady` completes. */
     fun importRecords(records: org.json.JSONArray) {
         awaitMetadataLoaded()
         synchronized(taskLock) {

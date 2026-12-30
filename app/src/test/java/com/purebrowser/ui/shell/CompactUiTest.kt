@@ -249,8 +249,9 @@ class CompactUiTest {
             assertEquals(listOf("p"), toggled)
             assertEquals(listOf("r"), closed)
 
-            val pinnedCard = nodes.single { it.config.getOrNull(SemanticsProperties.StateDescription) ==
-                context.getString(R.string.tab_pinned_state) }
+            // stateDescription also carries tab index/host for 1.2 same-title distinction.
+            val pinnedCard = nodes.single { it.config.getOrNull(SemanticsProperties.StateDescription)
+                ?.contains(context.getString(R.string.tab_pinned_state)) == true }
             assertTrue(pinnedCard.config[SemanticsActions.OnLongClick].action!!.invoke())
             assertEquals(listOf("p", "p"), toggled)
             assertEquals(listOf(HapticFeedbackType.LongPress), haptics)

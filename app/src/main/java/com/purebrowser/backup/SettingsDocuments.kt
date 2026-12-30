@@ -69,6 +69,7 @@ internal class SettingsDocuments(
     private var exportError by mutableStateOf(false)
     private var pendingExport: MigrationExport? = null
     private var encryptedInput by mutableStateOf<Uri?>(null)
+    private var encryptedCloudFile by mutableStateOf<java.io.File?>(null)
     private var importJob: Job? = null
     private var exportJob: Job? = null
     private var writing = false
@@ -108,6 +109,8 @@ internal class SettingsDocuments(
         activity.lifecycle.addObserver(object : androidx.lifecycle.DefaultLifecycleObserver {
             override fun onDestroy(owner: androidx.lifecycle.LifecycleOwner) {
                 cleanupUnwrittenExport()
+                encryptedCloudFile?.delete()
+                encryptedCloudFile = null
             }
         })
         (activity.application as? App)?.let { application ->
@@ -169,7 +172,8 @@ internal class SettingsDocuments(
     }
 
     private suspend fun preview(backup: SettingsBackup) {
-        if (backup.migration != null && "downloadRecords" !in backup.missingGroups && !app.downloadHandler.canImportRecords()) {
+        if (backup.migration != null && "downloadRecords" !in backup.missingGroups &&
+            !withContext(Dispatchers.IO) { app.downloadHandler.canImportRecords() }) {
             message(activity.getString(R.string.migration_downloads_active))
             return
         }
@@ -298,6 +302,8 @@ internal class SettingsDocuments(
         cleanupUnwrittenExport()
         exportError = false
         encryptedInput = null
+        encryptedCloudFile?.delete()
+        encryptedCloudFile = null
         feedback.dismiss()
     }
 
@@ -328,6 +334,22 @@ internal class SettingsDocuments(
             Log.w("SettingsDocuments", "Backup document picker unavailable", error)
             message(activity.getString(R.string.settings_backup_failed))
         }
+    }
+
+    internal fun canImportCloudSnapshot(): Boolean {
+        val otherDialogOpen = candidate != null || encryptedInput != null || exportUri != null ||
+            selectingGroups || precheck != null || encryptedCloudFile != null
+        return !busy && !otherDialogOpen
+    }
+
+    /** Opens a cloud-downloaded snapshot in the private cache with the exact local encrypted import preview flow. */
+    fun importFromCloudSnapshot(file: java.io.File): Boolean {
+        if (!canImportCloudSnapshot() || !file.isFile) {
+            file.delete()
+            return false
+        }
+        encryptedCloudFile = file
+        return true
     }
 
     fun importFile() {
@@ -425,6 +447,21 @@ internal class SettingsDocuments(
                     }
                     preview(backup)
                     encryptedInput = null
+                })
+        }
+        encryptedCloudFile?.let { file ->
+            com.purebrowser.ui.password.SecretDialog(activity.getString(R.string.password_backup_open), false,
+                failureText = R.string.settings_import_invalid,
+                onDismiss = {
+                    if (encryptedCloudFile === file) encryptedCloudFile = null
+                    file.delete()
+                }, onSubmit = { password ->
+                    val backup = withContext(Dispatchers.IO) {
+                        EncryptedBackup.decode({ file.inputStream() }, password)
+                    }
+                    preview(backup)
+                    encryptedCloudFile = null
+                    file.delete()
                 })
         }
         candidate?.let { (backup, summary) ->

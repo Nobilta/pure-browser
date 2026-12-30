@@ -45,3 +45,8 @@ keystore.properties
 # Session-local reports, assistant state and release attachments
 /.workbuddy-ai/
 /outputs/
+
+# Cloudflare Wrangler local state and secrets
+**/.wrangler/
+cloudflare/**/.dev.vars
+cloudflare/**/wrangler.local.toml

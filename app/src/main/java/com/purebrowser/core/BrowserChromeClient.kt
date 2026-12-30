@@ -37,7 +37,7 @@ class BrowserChromeClient(
         fun onIconChanged(icon: Bitmap?)
 
         /** JavaScript console output from the current WebView. */
-        fun onConsoleMessage(message: ConsoleMessage): Boolean = false
+        fun onConsoleMessage(view: WebView, message: ConsoleMessage): Boolean = false
 
         /** Video went fullscreen. Host must add [view] over everything else. */
         fun onEnterFullscreen(view: View, callback: CustomViewCallback)
@@ -102,7 +102,7 @@ class BrowserChromeClient(
 
     override fun onConsoleMessage(consoleMessage: ConsoleMessage): Boolean {
         if (!listener.isCurrentWebView(sourceView)) return true
-        return listener.onConsoleMessage(consoleMessage)
+        return listener.onConsoleMessage(sourceView, consoleMessage)
     }
 
     // --- Fullscreen video ---

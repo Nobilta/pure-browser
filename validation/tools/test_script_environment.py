@@ -1,7 +1,11 @@
 """Pure-host checks for B32 script validation, restoration and measured geometry."""
 import ast
+from contextlib import closing, redirect_stderr
 import importlib.util
+import io
 from pathlib import Path
+import sqlite3
+import tempfile
 import types
 import unittest
 from unittest.mock import Mock
@@ -12,6 +16,9 @@ DOWNLOAD = ROOT / 'validation/regressions/download-regression.py'
 STARTUP = ROOT / 'validation/benchmarks/benchmark-startup.py'
 TABS = ROOT / 'validation/benchmarks/benchmark-tabs.py'
 ADDRESS = ROOT / 'validation/regressions/address-chrome-regression.py'
+EXTERNAL = ROOT / 'validation/regressions/external-downloader-regression.py'
+HOME = ROOT / 'validation/regressions/home-engine-switch-regression.py'
+WEBDAV = ROOT / 'validation/regressions/webdav-sync-regression.py'
 
 
 def load_script(path, name):
@@ -68,6 +75,143 @@ class DeviceValidationTests(unittest.TestCase):
                 self.assertNotEqual(node.func.attr, 'adb', 'Device call precedes emulator validation')
                 self.assertNotIn(node.func.attr, ('write_text', 'write_bytes'),
                                  'File write precedes emulator validation')
+
+
+class DebugSessionTests(unittest.TestCase):
+    package = 'com.purebrowser.debug'
+    serial = 'emulator-5554'
+
+    def setUp(self):
+        self.module = load_script(EXTERNAL, 'pure_external_' + self._testMethodName)
+        self.ux = self.module.ux
+
+    def test_rejects_wrong_device_or_package_before_mutating_anything(self):
+        self.ux.adb = Mock()
+        for serial, package in [('real-phone', self.package), ('emulator-abc', self.package),
+                                (self.serial, 'com.purebrowser')]:
+            with self.assertRaisesRegex(ValueError, 'dedicated emulator'):
+                with self.ux.debug_app_session(serial, package, 8895):
+                    self.fail('validation did not reject the device')
+        self.ux.adb.assert_not_called()
+        for outputs, error in [(['0'], ValueError), (['1', 'not debuggable'], RuntimeError)]:
+            self.ux.adb = Mock(side_effect=outputs)
+            with self.assertRaises(error):
+                with self.ux.debug_app_session(self.serial, self.package, 8895):
+                    self.fail('validation did not reject the device')
+            self.assertEqual(self.ux.adb.call_count, len(outputs))
+
+    def test_clear_data_and_release_only_the_mapping_created_by_this_run(self):
+        for mapped in (True, False):
+            with self.subTest(mapped=mapped):
+                def adb(*args):
+                    return {('shell', 'getprop', 'ro.kernel.qemu'): '1',
+                            ('shell', 'run-as', self.package, 'id', '-u'): '10234',
+                            ('shell', 'getprop', 'ro.build.version.sdk'): '37',
+                            ('reverse', '--list'): 'host tcp:8895 tcp:8895' if mapped else '',
+                            ('shell', 'pm', 'clear', self.package): 'Success'}.get(args, '')
+                self.ux.adb = Mock(side_effect=adb)
+                with self.assertRaisesRegex(AssertionError, 'scenario failed'):
+                    with self.ux.debug_app_session(self.serial, self.package, 8895) as sdk:
+                        self.assertEqual(sdk, '37')
+                        raise AssertionError('scenario failed')
+                calls = [item.args for item in self.ux.adb.call_args_list]
+                self.assertEqual(calls.count(('shell', 'pm', 'clear', self.package)), 2)
+                self.assertEqual(('reverse', '--no-rebind', 'tcp:8895', 'tcp:8895') in calls, not mapped)
+                self.assertEqual(('reverse', '--remove', 'tcp:8895') in calls, not mapped)
+
+    def test_chooser_start_before_or_without_the_marker_is_not_evidence(self):
+        line = 'ActivityTaskManager: START u0 {act=android.intent.action.CHOOSER}'
+        marker = 'PureChooser-123'
+        self.assertFalse(self.module.chooser_started(line, marker))
+        self.assertFalse(self.module.chooser_started(line + '\n' + marker, marker))
+        self.assertTrue(self.module.chooser_started(marker + '\n' + line, marker))
+
+    def test_original_display_overrides_and_missing_settings_are_restored_on_failure(self):
+        home = load_script(HOME, 'pure_home_restore')
+
+        def adb(*args):
+            if args == ('shell', 'wm', 'size', '900x1600'):
+                raise RuntimeError('size restore failed')
+            return {('shell', 'wm', 'size'): 'Physical size: 800x1200\nOverride size: 900x1600',
+                    ('shell', 'wm', 'density'): 'Physical density: 320\nOverride density: 440',
+                    ('shell', 'cmd', 'uimode', 'night'): 'Night mode: auto',
+                    ('shell', 'settings', 'get', 'system', 'font_scale'): '1.25',
+                    ('shell', 'settings', 'get', 'system', 'user_rotation'): '3',
+                    ('shell', 'settings', 'get', 'system', 'accelerometer_rotation'): 'null'}.get(args, '')
+        home.ux.adb = Mock(side_effect=adb)
+        with redirect_stderr(io.StringIO()) as log, self.assertRaisesRegex(AssertionError, 'scenario failed'):
+            with home.display_session():
+                raise AssertionError('scenario failed')
+        self.assertIn('size restore failed', log.getvalue())
+        home.ux.adb.assert_any_call('shell', 'wm', 'density', '440')
+        home.ux.adb.assert_any_call('shell', 'cmd', 'uimode', 'night', 'auto')
+        home.ux.adb.assert_any_call('shell', 'settings', 'put', 'system', 'font_scale', '1.25')
+        home.ux.adb.assert_any_call('shell', 'settings', 'put', 'system', 'user_rotation', '3')
+        home.ux.adb.assert_any_call('shell', 'settings', 'delete', 'system', 'accelerometer_rotation')
+        with self.assertRaisesRegex(RuntimeError, 'size restore failed'):
+            with home.display_session():
+                pass
+
+    def test_restore_waits_for_the_dump_containing_a_button(self):
+        wait = load_function(WEBDAV, 'wait_until')
+        clock = Mock()
+        clock.monotonic.side_effect = [0, 0, 1]
+        wait.__globals__['time'] = clock
+        button = ET.Element('node')
+        self.assertEqual(wait(Mock(side_effect=[[], [button]])), [button])
+        clock.sleep.assert_called_once()
+
+    def test_cloud_sheet_entry_from_home_and_backup_settings(self):
+        open_sheet = load_function(WEBDAV, 'open_cloud_sheet')
+        for in_backup in (False, True):
+            with self.subTest(in_backup=in_backup):
+                ux = Mock()
+                ux.nodes.return_value = (ET.Element('hierarchy'), '')
+                ux.match.return_value = None
+                tap = Mock()
+                expect = Mock()
+                def find_label(root, key):
+                    return ET.Element('node') if in_backup and key == 'settings_export' else None
+                open_sheet.__globals__.update(ux=ux, find_by_label=find_label, tap_res=tap, expect_res=expect)
+                open_sheet()
+                self.assertEqual([c.args[0] for c in tap.call_args_list],
+                                 ['cloud_sync_title'] if in_backup else ['settings_backup_restore', 'cloud_sync_title'])
+                self.assertEqual(ux.menu_item.call_count, int(not in_backup))
+                expect.assert_called_once_with('webdav_server_section')
+
+    def test_cloud_control_below_2280_on_a_tall_display_is_tappable(self):
+        tap = load_function(WEBDAV, 'tap_res')
+        node = ET.Element('node', clickable='true')
+        ux = Mock()
+        ux.nodes.return_value = (node, '')
+        ux.bounds.return_value = (100, 2400, 300, 2500)
+        ux.stable_display_bounds.return_value = (0, 80, 1440, 3120)
+        clock = Mock()
+        clock.monotonic.return_value = 0
+        tap.__globals__.update(ux=ux, time=clock, find_by_label=lambda *args: node, _area=lambda n: 20000)
+        tap('cloud_auto')
+        ux.adb.assert_called_once_with('shell', 'input', 'tap', '200', '2450')
+        ux.swipe.assert_not_called()
+
+    def test_bookmark_snapshot_sees_committed_wal_and_propagates_read_errors(self):
+        # Import the SQLite helper alone so host-only checks need no optional crypto package.
+        pull = load_function(WEBDAV, 'pull_bookmark_rows')
+        pull.__globals__.update(ux=self.ux, Path=Path, sqlite3=sqlite3, tempfile=tempfile)
+        with tempfile.TemporaryDirectory() as tmp, closing(sqlite3.connect(Path(tmp) / 'browser.db')) as db:
+            db.execute('CREATE TABLE bookmarks(title TEXT, url TEXT)')
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute("INSERT INTO bookmarks VALUES ('new', 'https://sync.example/new')")
+            db.commit()
+            def read(path, prefix):
+                self.assertEqual(prefix, ('run-as', self.package))
+                return self.ux.DeviceFileSnapshot(True, (Path(tmp) / Path(path).name).read_bytes())
+            self.ux.snapshot_device_file = Mock(side_effect=read)
+            self.assertEqual(pull(self.package), [('new', 'https://sync.example/new')])
+            self.ux.snapshot_device_file.assert_any_call('databases/browser.db-shm', prefix=('run-as', self.package))
+            self.ux.snapshot_device_file.side_effect = [read('browser.db', ('run-as', self.package)),
+                                                        RuntimeError('WAL read failed')]
+            with self.assertRaisesRegex(RuntimeError, 'WAL read failed'):
+                pull(self.package)
 
 
 class FakeDevice:

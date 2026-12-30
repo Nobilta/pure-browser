@@ -1,5 +1,6 @@
 package com.purebrowser.text
 
+import android.annotation.SuppressLint
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -58,6 +59,7 @@ class PageArchiveActivity : ComponentActivity() {
     }
 }
 
+@SuppressLint("MissingOnRenderProcessGone") // Anonymous client below overrides onRenderProcessGone and returns true; webkit lint constructor check reports anyway.
 private fun configureArchiveView(view: WebView, archive: Uri, openLink: (Uri) -> Unit, onFailure: () -> Unit) {
     view.settings.apply {
         javaScriptEnabled = false

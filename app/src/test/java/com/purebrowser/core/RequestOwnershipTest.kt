@@ -14,6 +14,7 @@ import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.robolectric.Robolectric
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
@@ -22,9 +23,11 @@ import org.robolectric.annotation.Config
 @Config(sdk = [34], application = Application::class)
 class RequestOwnershipTest {
     @Test fun workersSeeOneConsistentOwnershipSnapshotAcrossTabAndViewChanges() {
-        val ownership = RequestOwnership()
-        val first = WebView(RuntimeEnvironment.getApplication())
-        val second = WebView(RuntimeEnvironment.getApplication())
+        val activity = Robolectric.buildActivity(android.app.Activity::class.java).setup()
+        val host = BrowserPageHost(activity.get()) {}
+        val ownership = host.requests
+        val first = host.acquire({}, { false })
+        val second = host.acquire({}, { false })
         val firstDoc = WorkerDocument("https://first.example/", filtering = true)
         val secondDoc = WorkerDocument("https://second.example/", filtering = false)
         try {
@@ -32,7 +35,8 @@ class RequestOwnershipTest {
             assertNull(ownership.documentFor(first))
             assertFalse(ownership.owns(first))
 
-            ownership.publish(first, "tab-1", "tab-1", firstDoc)
+            host.setForeground(first, "tab-1")
+            host.publishDocument("tab-1", firstDoc)
             assertSame(firstDoc, ownership.documentFor(first)?.document)
             assertNull(ownership.documentFor(second))
             assertTrue(ownership.owns(first))
@@ -40,19 +44,23 @@ class RequestOwnershipTest {
             assertFalse(ownership.isCurrent(first, secondDoc))
 
             // Switching tabs (same view, new owner) publishes both ownership and document at once.
-            ownership.publish(first, "tab-2", "tab-2", secondDoc)
+            host.setForeground(first, "tab-2")
+            assertNull(ownership.documentFor(first))
+            host.publishDocument("tab-2", secondDoc)
             assertSame(secondDoc, ownership.documentFor(first)?.document)
             assertFalse(ownership.isCurrent(first, firstDoc))
             assertTrue(ownership.isCurrent(first, secondDoc))
 
             // A window that is behind the selected tab owns nothing until it catches up.
-            ownership.publish(second, "tab-2", "tab-1", secondDoc)
+            host.setForeground(second, "tab-2")
+            host.publishDocument("tab-1", secondDoc)
             assertNull(ownership.documentFor(second))
             assertNull(ownership.documentFor(first))
             assertFalse(ownership.owns(first))
 
             // Renderer replacement publishes the replacement instance atomically.
-            ownership.publish(second, "tab-1", "tab-1", firstDoc)
+            host.setForeground(second, "tab-1")
+            host.publishDocument("tab-1", firstDoc)
             assertSame(second, ownership.documentFor(second)?.view)
             assertNull(ownership.documentFor(first))
             assertTrue(ownership.isCurrent(second, firstDoc))
@@ -61,15 +69,15 @@ class RequestOwnershipTest {
             assertTrue(ownership.isCurrent(second, firstDoc.copy(filtering = false)))
             assertFalse(ownership.isCurrent(second, firstDoc.copy(url = "https://other.example/")))
             val media = MediaNavigation.create("https://media.example/video.mp4", "https://page.example/")!!
-            ownership.publish(second, "tab-1", "tab-1", firstDoc.copy(mediaNavigation = media))
+            host.publishDocument("tab-1", firstDoc.copy(mediaNavigation = media))
             assertTrue(ownership.isCurrent(second, WorkerDocument(firstDoc.url, mediaNavigation = media)))
             assertFalse(ownership.isCurrent(second, firstDoc))
 
             // Closing/detaching clears ownership so late requests are blocked.
-            ownership.publish(null, null, "tab-1", WorkerDocument())
+            host.discard(second)
             assertNull(ownership.documentFor(second))
             assertFalse(ownership.owns(second))
-        } finally { first.destroy(); second.destroy() }
+        } finally { host.close(); activity.pause().stop().destroy() }
     }
 
     @Test fun redirectedMediaResponseStaysReadableOnlyForTheSameActiveLoad() {
@@ -80,17 +88,17 @@ class RequestOwnershipTest {
         val redirect = original.follow("https://b.example/login", isRedirect = true)!!
         val destination = WorkerDocument(redirect.url, mediaNavigation = redirect)
         try {
-            ownership.publish(view, "tab", "tab", source)
+            ownership.publish(view, source)
             fun active() = ownership.isCurrentMediaLoad(view, original)
             assertTrue(active())
-            ownership.publish(view, "tab", "tab", destination)
+            ownership.publish(view, destination)
             assertFalse(ownership.isCurrent(view, source))
             assertTrue("The final document must be able to read the handed-off body", active())
-            ownership.publish(view, "tab", "other", destination)
+            ownership.clear()
             assertFalse(active())
-            ownership.publish(view, "tab", "tab", destination.copy(mediaNavigation = redirect.forLoad()))
+            ownership.publish(view, destination.copy(mediaNavigation = redirect.forLoad()))
             assertFalse(active())
-            ownership.publish(view, "tab", "tab", destination)
+            ownership.publish(view, destination)
             original.loadId.cancelled = true
             assertFalse(active())
         } finally { view.destroy() }
@@ -123,9 +131,9 @@ class RequestOwnershipTest {
             }
             started.await(5, TimeUnit.SECONDS)
             repeat(2_000) { round ->
-                if (round % 3 == 0) ownership.publish(null, null, "tab-1", WorkerDocument())
-                else if (round % 2 == 0) ownership.publish(first, "tab-1", "tab-1", firstDoc)
-                else ownership.publish(second, "tab-2", "tab-2", secondDoc)
+                if (round % 3 == 0) ownership.clear()
+                else if (round % 2 == 0) ownership.publish(first, firstDoc)
+                else ownership.publish(second, secondDoc)
             }
             stop.set(true)
             workers.shutdown()

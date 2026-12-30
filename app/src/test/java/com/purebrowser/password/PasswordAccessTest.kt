@@ -104,4 +104,17 @@ class PasswordAccessTest {
         assertEquals(false, outcome)
     }
 
+    @Test fun cancellingScopeDuringInitializeInvokesOnCancel() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val childScope = kotlinx.coroutines.CoroutineScope(coroutineContext + kotlinx.coroutines.Job())
+        val access = PasswordAccess(context, childScope, PasswordStore(context)) { fail(it) }
+        var executed = false
+        var cancelled = 0
+        access.run(onCancel = { cancelled++ }) { executed = true }
+        childScope.coroutineContext[kotlinx.coroutines.Job]!!.cancel()
+        runCurrent()
+        assertFalse(executed)
+        assertEquals(1, cancelled)
+    }
+
 }

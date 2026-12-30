@@ -30,13 +30,6 @@ class RecentTabStore<T>(private val dispose: (T) -> Unit) {
 
     fun remove(id: String) { entries.remove(id)?.let(dispose) }
 
-    /** Removes matching entries and returns their ids so owners can clear per-tab state too. */
-    fun removeWhere(predicate: (T) -> Boolean): Set<String> {
-        val ids = entries.filterValues(predicate).keys.toList()
-        ids.forEach(::remove)
-        return ids.toSet()
-    }
-
     fun retain(ids: Set<String>) { (entries.keys - ids).forEach(::remove) }
 
     fun clear() { val old = entries.values.toList(); entries.clear(); old.forEach(dispose) }

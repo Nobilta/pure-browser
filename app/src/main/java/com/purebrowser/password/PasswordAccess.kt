@@ -27,25 +27,37 @@ class PasswordAccess(private val context: Context, private val scope: CoroutineS
 
     fun run(onCancel: () -> Unit = {}, allowUnreadable: Boolean = false, action: suspend () -> Unit) {
         val requestedGeneration = generation
-        perform {
+        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+        fun cancelOnce() {
+            if (settled.compareAndSet(false, true)) onCancel()
+        }
+        val job = launchManaged {
             try {
                 initialize()
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) {
+            } catch (cancelled: CancellationException) {
+                cancelOnce()
+                throw cancelled
+            } catch (error: Exception) {
                 // A manual partial backup needs the other groups to be offered when the vault
                 // itself is damaged. Ordinary password actions still abort as before.
                 if (allowUnreadable && loadFailed) {
-                    if (generation != requestedGeneration) onCancel() else action()
-                    return@perform
+                    if (generation != requestedGeneration) cancelOnce()
+                    else if (settled.compareAndSet(false, true)) action()
+                    return@launchManaged
                 }
-                onCancel(); throw error
+                cancelOnce(); throw error
             }
-            if (generation != requestedGeneration) onCancel()
+            if (generation != requestedGeneration) cancelOnce()
             else if (store.state.value.data == null) {
                 discardPending()
-                pending = Pending(requestedGeneration, action, onCancel)
-            } else action()
+                if (settled.compareAndSet(false, true)) {
+                    pending = Pending(requestedGeneration, action, onCancel)
+                }
+            } else if (settled.compareAndSet(false, true)) {
+                action()
+            }
         }
+        job.invokeOnCompletion { cancelOnce() }
     }
 
     suspend fun awaitUnlocked(): Boolean {
@@ -70,11 +82,13 @@ class PasswordAccess(private val context: Context, private val scope: CoroutineS
     }
 
     fun perform(action: suspend () -> Unit) {
-        scope.launch {
-            try { action() }
-            catch (error: CancellationException) { throw error }
-            catch (_: Exception) { message(context.getString(R.string.password_operation_failed)) }
-        }
+        launchManaged(action)
+    }
+
+    private fun launchManaged(action: suspend () -> Unit): kotlinx.coroutines.Job = scope.launch {
+        try { action() }
+        catch (error: CancellationException) { throw error }
+        catch (_: Exception) { message(context.getString(R.string.password_operation_failed)) }
     }
 
     private fun discardPending() {

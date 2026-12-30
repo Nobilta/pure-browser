@@ -4,7 +4,10 @@ import android.app.Instrumentation
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
+import android.os.SystemClock
+import android.view.MotionEvent
 import android.webkit.WebView
+import androidx.compose.material3.SnackbarHostState
 import androidx.lifecycle.ViewModelProvider
 import com.purebrowser.MainActivity
 import com.purebrowser.backup.EncryptedBackup
@@ -21,6 +24,7 @@ import com.purebrowser.download.DownloadStatus
 import com.purebrowser.filter.NativeFilter
 import com.purebrowser.tabs.BrowserSessionState
 import com.purebrowser.tabs.TabManager
+import com.purebrowser.ui.shell.FeedbackQueue
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
@@ -119,6 +123,7 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
             checks.put("New tabs clear the previous certificate flag synchronously; resident tabs restore their own flag")
             checks.put("Reloading a resident page never inherits an unfinished new tab's history reset")
             checks.put("A renderer lost during tab selection restores the selected tab instead of adopting the departed page")
+            checks.put("Losing a parked renderer preserves the foreground document, caret and keyboard input without posting a recovery notice")
             retainedSessionState()
             checks.put("Site panel origin survives recreation without entering the Activity Bundle")
             checks.put("Recreating an old browser leaves imported tabs for the fresh task")
@@ -184,14 +189,19 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
         val screen = runner.startActivitySync(Intent(targetContext, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         runner.waitForIdleSync()
+        val file = java.io.File.createTempFile("draft", ".html", com.purebrowser.core.WebCaptureCache.directory(targetContext))
         try {
+            file.writeText("<meta name='viewport' content='width=device-width'><input id='draft' style='position:fixed;inset:0;width:100%;height:100%'>")
+            val uri = androidx.core.content.FileProvider.getUriForFile(targetContext, targetContext.packageName + ".captures", file)
+            val form = com.purebrowser.text.LocalHtmlDocument.open(targetContext, uri)
+            lateinit var departing: WebView
+            lateinit var editing: WebView
             runOnMainSync {
+                if (screen.showWelcome) screen.dismissWelcome()
                 val fields = MainActivity::class.java
-                val pages = fields.getDeclaredField("pages").apply { isAccessible = true }.get(screen)
-                    as com.purebrowser.core.BrowserPageHost
-                val tabs = fields.getDeclaredField("tabManager").apply { isAccessible = true }.get(screen) as TabManager
-                val state = fields.getDeclaredField("state").apply { isAccessible = true }.get(screen)
-                    as com.purebrowser.ui.shell.BrowserState
+                val pages = screen.pages
+                val tabs = screen.tabManager
+                val state = screen.state
                 val warning = fields.getDeclaredField("currentCertificateError\$delegate")
                     .apply { isAccessible = true }.get(screen) as androidx.compose.runtime.MutableState<*>
                 @Suppress("UNCHECKED_CAST") val certificate = warning as androidx.compose.runtime.MutableState<Boolean>
@@ -201,7 +211,7 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
                 state.onPageFinished(tabs.currentTab!!.url, false, false)
                 pages.readyTabId = pages.ownerTabId
                 certificate.value = true
-                fields.getDeclaredMethod("createNewTab").apply { isAccessible = true }.invoke(screen)
+                screen.createNewTab()
                 check(pages.current !== original) { "Expected a fresh, non-resident page" }
                 check(!certificate.value) { "Fresh page inherited the previous page's certificate warning" }
                 val clearHistory = fields.getDeclaredField("clearHistoryOnNextFinish").apply { isAccessible = true }
@@ -221,8 +231,7 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
                 val stoppedId = checkNotNull(tabs.currentTab).id
                 checkNotNull(pages.current).stopLoading()
                 state.onLoadStopped()
-                fields.getDeclaredMethod("switchToTab", Int::class.javaPrimitiveType)
-                    .apply { isAccessible = true }.invoke(screen, originalIndex)
+                check(screen.switchToTab(originalIndex))
                 check(pages.parked.peek(stoppedId) == null) { "A stopped tab without a ready document was parked" }
                 check(pages.current === original) { "Original page was not restored from the resident store" }
                 check(certificate.value) { "Resident page lost its own certificate warning" }
@@ -233,10 +242,75 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
                 screen.onRenderProcessGone(original, false)
                 check(pages.ownerTabId == selected) { "Renderer recovery left the new tab attached to its predecessor" }
                 check(state.currentUrl == "https://selected.invalid/") { "Renderer recovery loaded the departing URL into the selected tab" }
+                departing = screen.webView
+                val formTab = tabs.createTab(form.url, select = false)
+                val index = tabs.tabs.indexOfFirst { it.id == formTab }
+                tabs.tabs[index].localHtml = form
+                check(screen.switchToTab(index))
+                check(pages.parked.peek(selected)?.view === departing)
+                editing = screen.webView
             }
+            fun awaitForm(script: String, expected: String) {
+                val deadline = SystemClock.uptimeMillis() + 10_000
+                while (true) {
+                    val value = evaluate(editing, script)
+                    if (value == expected) return
+                    check(SystemClock.uptimeMillis() < deadline) { "$script returned $value, expected $expected" }
+                    Thread.sleep(50)
+                }
+            }
+            awaitForm("document.readyState === 'complete' && !!document.querySelector('#draft')", "true")
+            runner.waitForIdleSync()
+            val bounds = android.graphics.Rect()
+            runOnMainSync { check(editing.getGlobalVisibleRect(bounds)) }
+            val down = SystemClock.uptimeMillis()
+            for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+                val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, bounds.exactCenterX(), bounds.exactCenterY(), 0)
+                runner.sendPointerSync(event)
+                event.recycle()
+            }
+            awaitForm("document.activeElement === draft", "true")
+            lateinit var connection: android.view.inputmethod.InputConnection
+            runOnMainSync {
+                check(editing.hasFocus() && editing.hasWindowFocus()) { "The form must have Android input focus" }
+                connection = checkNotNull(editing.onCreateInputConnection(android.view.inputmethod.EditorInfo()))
+            }
+            // Keep using the same editor connection across the callback, as an active IME does.
+            fun type(text: String) {
+                val commit = java.util.concurrent.FutureTask { connection.commitText(text, 1) }
+                (connection.handler ?: editing.handler).post(commit)
+                check(commit.get(5, TimeUnit.SECONDS))
+            }
+            type("abcd")
+            awaitForm("draft.value", "\"abcd\"")
+            evaluate(editing, "window.editorBeforeLoss = draft; draft.setSelectionRange(2, 2)")
+            runOnMainSync {
+                val pages = screen.pages
+                val selected = screen.tabManager.currentTab!!.id
+                val epoch = screen.permissionEpoch
+                val fields = MainActivity::class.java
+                val notices = fields.getDeclaredField("snackbarHostState").apply { isAccessible = true }.get(screen) as SnackbarHostState
+                val queue = fields.getDeclaredField("feedbackQueue").apply { isAccessible = true }.get(screen) as FeedbackQueue
+                val visible = notices.currentSnackbarData
+                val waiting = queue.size
+                // Deliver a queued per-view notification twice without killing a shared renderer.
+                repeat(2) { screen.onRenderProcessGone(departing, false) }
+                check(pages.tabIdOf(departing) == null)
+                check(pages.selectedView(selected) === editing && screen.tabManager.currentTab?.id == selected)
+                check(screen.state.pageFailure == null && epoch == screen.permissionEpoch)
+                check(notices.currentSnackbarData === visible && queue.size == waiting) {
+                    "Parked renderer loss posted a recovery notice on the editing tab"
+                }
+            }
+            runner.waitForIdleSync()
+            check(evaluate(editing, "window.editorBeforeLoss === draft && document.activeElement === draft && " +
+                "draft.value === 'abcd' && draft.selectionStart === 2 && draft.selectionEnd === 2") == "true")
+            type("x")
+            awaitForm("draft.value", "\"abxcd\"")
         } finally {
             runOnMainSync { screen.finish() }
             runner.waitForIdleSync()
+            file.delete()
         }
     }
 
@@ -320,16 +394,18 @@ internal class PlatformContractsInstrumentation(private val runner: Instrumentat
         }
     }
 
+    private fun evaluate(view: WebView, script: String): String {
+        val done = CountDownLatch(1)
+        var result = ""
+        runOnMainSync { view.evaluateJavascript(script) { result = it; done.countDown() } }
+        check(done.await(10, TimeUnit.SECONDS))
+        return result
+    }
+
     private fun readerAndViewport() {
         lateinit var view: WebView
         runOnMainSync { view = WebView(targetContext); view.settings.javaScriptEnabled = true }
-        fun evaluate(script: String): String {
-            val done = CountDownLatch(1)
-            var result = ""
-            runOnMainSync { view.evaluateJavascript(script) { result = it; done.countDown() } }
-            check(done.await(10, TimeUnit.SECONDS))
-            return result
-        }
+        fun evaluate(script: String) = evaluate(view, script)
         fun load(body: String, type: String = "text/html") {
             val done = CountDownLatch(1)
             runOnMainSync {

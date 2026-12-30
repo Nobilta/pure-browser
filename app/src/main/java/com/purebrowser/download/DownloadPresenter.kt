@@ -27,7 +27,9 @@ class DownloadPresenter(
     fun pause(ids: List<Long>) = handler.pause(ids)
 
     fun retry(ids: List<Long>) {
-        if (!handler.retry(ids)) notify(context.getString(R.string.ui_unable_to_retry_this_download))
+        handler.afterMetadataLoaded {
+            if (!handler.retry(ids)) notify(context.getString(R.string.ui_unable_to_retry_this_download))
+        }
     }
 
     suspend fun canUpdateLink(id: Long): Boolean = handler.canUpdateLink(id)

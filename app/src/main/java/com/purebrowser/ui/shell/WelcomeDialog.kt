@@ -26,6 +26,7 @@ import com.purebrowser.ui.components.BrowserGroupDivider
 import com.purebrowser.ui.components.BrowserListItem
 import com.purebrowser.ui.settings.SettingsItem
 import com.purebrowser.ui.settings.SettingsToggle
+import com.purebrowser.ui.settings.TelemetryDetailsDialog
 
 /** Quick setup followed by optional password protection; settings write through their usual owners. */
 @Composable
@@ -40,11 +41,14 @@ fun WelcomeDialog(
     onSetDefaultBrowser: () -> Unit,
     onDismiss: () -> Unit,
     passwords: com.purebrowser.password.PasswordAccess,
+    crashAndStatsEnabled: Boolean = true,
+    onCrashAndStatsChange: (Boolean) -> Unit = {},
 ) {
     var createMaster by remember { mutableStateOf(false) }
     val vault by passwords.store.state.collectAsState()
     LaunchedEffect(passwords.generation) { createMaster = false }
     var engineMenu by remember { mutableStateOf(false) }
+    var showTelemetryDetails by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf(false) }
     val resources = localizedResources()
     BrowserFullscreenSheet(onDismissRequest = onDismiss) {
         val dismiss = browserSheetDismiss()
@@ -91,6 +95,18 @@ fun WelcomeDialog(
                         onChange = onBottomAddressBar,
                     )
                     BrowserGroupDivider()
+                    SettingsToggle(
+                        title = stringResource(R.string.telemetry_toggle_title),
+                        checked = crashAndStatsEnabled,
+                        onChange = onCrashAndStatsChange,
+                    )
+                    BrowserGroupDivider()
+                    SettingsItem(
+                        title = stringResource(R.string.telemetry_details_title),
+                        subtitle = "",
+                        onClick = { showTelemetryDetails = true },
+                    )
+                    BrowserGroupDivider()
                     BrowserListItem(
                         title = stringResource(R.string.welcome_set_default),
                         onClick = onSetDefaultBrowser,
@@ -120,6 +136,7 @@ fun WelcomeDialog(
                 }
             }
         }
+        if (showTelemetryDetails) TelemetryDetailsDialog { showTelemetryDetails = false }
         if (createMaster) com.purebrowser.ui.password.SecretDialog(stringResource(R.string.password_create_master), true,
             message = stringResource(R.string.welcome_password_intro),
             confirmLabel = R.string.welcome_create_and_start, dismissLabel = R.string.onboarding_skip,

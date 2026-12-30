@@ -15,6 +15,9 @@ import com.purebrowser.tabs.BrowserSessionStateTest
 import com.purebrowser.tabs.TabManager
 import com.purebrowser.tabs.resetApplicationFactory
 import com.purebrowser.ui.shell.FirstUsePreferences
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -160,6 +163,34 @@ class ImportConcurrencyRaceTest {
         BlockingLocaleShadow.entered = entered
         BlockingLocaleShadow.release = release
         return Triple(tabsBackup(urls), entered, release)
+    }
+
+    @Test fun cloudReadersWaitForEachOtherWithoutReportingAnImport() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val first = launch(start = CoroutineStart.UNDISPATCHED) {
+            SettingsTransfer.withCloudLibrary { release.await() }
+        }
+        val next = async(start = CoroutineStart.UNDISPATCHED) { SettingsTransfer.withCloudLibrary { "ready" } }
+        try {
+            assertFalse(next.isCompleted)
+        } finally { release.complete(Unit) }
+        first.join()
+        assertEquals("ready", next.await())
+    }
+
+    @Test fun confirmedImportWaitsForCloudSyncAndOnlyOneRestoreIsApplied() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        val cloud = launch(start = CoroutineStart.UNDISPATCHED) {
+            SettingsTransfer.withCloudLibrary { release.await() }
+        }
+        val backup = prefsOnlyBackup()
+        val restore = async(start = CoroutineStart.UNDISPATCHED) { app.settingsTransfer.apply(backup) }
+        try {
+            assertFalse("The confirmed restore must wait for the active cloud operation", restore.isCompleted)
+            assertTrue(app.settingsTransfer.apply(backup).importBusy)
+        } finally { release.complete(Unit) }
+        cloud.join()
+        assertTrue("browser" in restore.await().applied)
     }
 
     @Test fun lockRejectionDoesNotClearRunningImportTabsOrStealItsOutcome() {

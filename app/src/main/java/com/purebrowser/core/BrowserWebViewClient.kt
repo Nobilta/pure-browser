@@ -35,10 +35,8 @@ internal class RequestOwnership {
 
     fun clear() { snapshot = null }
 
-    fun publish(view: WebView?, ownerTabId: String?, selectedTabId: String?, document: WorkerDocument) {
-        snapshot = if (view != null && ownerTabId != null && ownerTabId == selectedTabId) {
-            RequestDocument(view, document)
-        } else null
+    fun publish(selectedView: WebView?, document: WorkerDocument) {
+        snapshot = selectedView?.let { RequestDocument(it, document) }
     }
 
     fun documentFor(view: WebView): RequestDocument? = snapshot?.takeIf { it.view === view }
@@ -74,14 +72,14 @@ internal class BrowserWebViewClient(
         /** Returns false for a pooled instance that has already been detached. Main thread only. */
         fun isCurrentWebView(view: WebView): Boolean = true
 
-        fun onPageStarted(url: String)
-        fun onMainFrameNavigation(request: WebResourceRequest): Boolean = false
-        fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean)
+        fun onPageStarted(view: WebView, url: String)
+        fun onMainFrameNavigation(view: WebView, request: WebResourceRequest): Boolean = false
+        fun onPageFinished(view: WebView, url: String, canGoBack: Boolean, canGoForward: Boolean)
 
         /** The new document has painted; anything the previous document showed may be dropped. */
-        fun onPageCommitVisible(url: String) {}
+        fun onPageCommitVisible(view: WebView, url: String) {}
         fun onHistoryUpdated(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-        fun onPageError(url: String, code: Int, description: String, isPost: Boolean = false)
+        fun onPageError(view: WebView, url: String, code: Int, description: String, isPost: Boolean = false)
 
         /** A response with an error status (for developer tools), for that exact WebView. */
         fun onNetworkHttpError(
@@ -158,7 +156,7 @@ internal class BrowserWebViewClient(
 
         // Let the WebView handle anything it can render itself.
         if (UrlUtils.isInternalScheme(url)) {
-            return request.isForMainFrame && listener.onMainFrameNavigation(request)
+            return request.isForMainFrame && listener.onMainFrameNavigation(view, request)
         }
 
         // Everything else is a handoff to another app. request.hasGesture() is the
@@ -192,12 +190,12 @@ internal class BrowserWebViewClient(
         // In particular, cold-start about:blank must not replace a local document's context
         // while Chromium is requesting its resources.
         if (!listener.isCurrentWebView(view) || url != view.url) return
-        listener.onPageStarted(url)
+        listener.onPageStarted(view, url)
     }
 
     override fun onPageFinished(view: WebView, url: String) {
         if (!listener.isCurrentWebView(view)) return
-        listener.onPageFinished(url, view.canGoBack(), view.canGoForward())
+        listener.onPageFinished(view, url, view.canGoBack(), view.canGoForward())
     }
 
     override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
@@ -207,7 +205,7 @@ internal class BrowserWebViewClient(
 
     override fun onPageCommitVisible(view: WebView, url: String?) {
         if (!listener.isCurrentWebView(view) || url.isNullOrBlank()) return
-        listener.onPageCommitVisible(url)
+        listener.onPageCommitVisible(view, url)
     }
 
     override fun onReceivedError(
@@ -235,6 +233,7 @@ internal class BrowserWebViewClient(
         // Only a main-frame failure is worth telling the user about.
         if (!request.isForMainFrame) return
         listener.onPageError(
+            view,
             request.url.toString(),
             errorCode,
             description,

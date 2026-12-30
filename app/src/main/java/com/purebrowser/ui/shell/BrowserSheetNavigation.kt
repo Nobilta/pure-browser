@@ -26,7 +26,7 @@ internal class BrowserSheetNavigation {
     enum class Destination {
         MENU, CAST, TABS, BOOKMARKS, HISTORY, DOWNLOADS, SETTINGS,
         SITE_SETTINGS, DEVELOPER_TOOLS, QR_SCANNER, TRANSLATION, MORE_TOOLS,
-        PASSWORDS, USER_SCRIPTS, FILTER_SETTINGS, READER_SPEECH,
+        PASSWORDS, USER_SCRIPTS, FILTER_SETTINGS, READER_SPEECH, CLOUD_SYNC,
     }
 
     data class Route(val key: Long, val destination: Destination)
@@ -113,7 +113,7 @@ internal class BrowserSheetNavigation {
     private companion object {
         val TOOL_CHILDREN = setOf(Destination.QR_SCANNER, Destination.DEVELOPER_TOOLS, Destination.USER_SCRIPTS)
         val SETTINGS_CHILDREN = setOf(Destination.TRANSLATION, Destination.PASSWORDS,
-            Destination.USER_SCRIPTS, Destination.FILTER_SETTINGS)
+            Destination.USER_SCRIPTS, Destination.FILTER_SETTINGS, Destination.CLOUD_SYNC)
     }
 }
 

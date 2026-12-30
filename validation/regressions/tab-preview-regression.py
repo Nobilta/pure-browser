@@ -25,15 +25,6 @@ COLOURS = {
 }
 
 
-def open_grid():
-    root, _ = ux.nodes()
-    prefixes = tuple(label.split('%1$d')[0] for label in ux.resource_labels('tabs_count'))
-    button = next(n for n in root.iter('node') if ux.visible(n) and
-                  n.get('content-desc', '').startswith(prefixes))
-    ux.tap_node(button)
-    ux.expect(ux._translations[0]['tabs_search'])
-
-
 def find_card(root, title):
     close = ux._translations[0]['cd_close_tab']
     # Compose may suppress click on an already-selected tab. Its title and independent
@@ -109,7 +100,7 @@ def main():
         checks[name] = assert_pixels(args.output, name, {'web': (ux.bounds(view), palette)})
 
     def grid(name, a, b):
-        open_grid()
+        ux.open_tab_grid()
         cards = visible_cards(case, ['A', 'B'])
         regions = {p: (ux.bounds(cards[p]), palette) for p, palette in [('A', a), ('B', b)]}
         checks[name] = assert_pixels(args.output, name, regions)
@@ -146,7 +137,7 @@ def main():
             raise AssertionError('The delayed navigation never reached the fixture')
         ux.adb('shell', 'input', 'keycombination', '113', '59', '61')
         web('while-B-loading', 'changed')
-        open_grid()
+        ux.open_tab_grid()
         # The open grid updates in place. A single accessibility connection can keep
         # returning B's old title, so match C and take its bounds from a fresh tree.
         deadline = time.monotonic() + 15
@@ -168,7 +159,7 @@ def main():
         following = 'input keycombination 113 61'
         ux.adb('shell', 'sh', '-ec', '\n'.join([previous, following, previous, following, previous]))
         web('rapid-return-A', 'changed')
-        open_grid()
+        ux.open_tab_grid()
         cards = visible_cards(case, ['A', 'C'])
         checks['rapid'] = assert_pixels(args.output, 'rapid', {
             page: (ux.bounds(node), 'C' if page == 'C' else 'changed') for page, node in cards.items()})
@@ -182,7 +173,7 @@ def main():
             ux.launch(fixture + '?case=' + case + '&page=' + page)
         ux.expect(case + ' 14')
         for attempt in range(2):
-            open_grid()
+            ux.open_tab_grid()
             selected = find_card(ux.nodes()[0], case + ' 14')
             assert selected is not None and selected.get('selected') == 'true', 'Current tab missing at open'
             if attempt == 0:

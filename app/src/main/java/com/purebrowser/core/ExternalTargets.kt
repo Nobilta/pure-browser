@@ -14,7 +14,7 @@ import android.content.Intent
  *
  * `queryIntentActivities` only sees packages visible to this app (Android 11+), and a
  * custom scheme cannot be listed in `<queries>`. The manifest therefore requests
- * QUERY_ALL_PACKAGES; it is used for this lookup and nothing else.
+ * QUERY_ALL_PACKAGES; it is used only for this on-device lookup and local external-downloader candidate listing (never uploaded).
  */
 object ExternalTargets {
 

@@ -1,11 +1,13 @@
 package com.purebrowser.ui.shell
 
+import android.app.Activity
 import android.content.Intent
 import android.content.SharedPreferences
 import android.net.Uri
 import android.os.Bundle
 import android.os.Looper
 import android.view.KeyEvent
+import android.webkit.WebChromeClient
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.runtime.BroadcastFrameClock
 import androidx.compose.runtime.snapshots.Snapshot
@@ -19,9 +21,13 @@ import com.purebrowser.R
 import com.purebrowser.backup.ApplyResult
 import com.purebrowser.backup.ImportOutcome
 import com.purebrowser.backup.SettingsDocuments
+import com.purebrowser.blockPickedElement
 import com.purebrowser.core.BrowserPageHost
 import com.purebrowser.data.BrowserPreferencesRepository
 import com.purebrowser.download.DownloadRequestCoordinator
+import com.purebrowser.download.PageFileDownload
+import com.purebrowser.download.PageFileQuestion
+import com.purebrowser.download.PendingQuestions
 import com.purebrowser.download.closeAndAwait
 import com.purebrowser.home.HomeRepository
 import com.purebrowser.privacy.PrivacyCleanupBarrier
@@ -101,6 +107,12 @@ class IncognitoSwitchTest {
         if (enabled) assertNotSame(app.siteSettings, session.privateSites)
     }
 
+    private fun switchMode(enabled: Boolean) {
+        activity.toggleIncognito()
+        await("Completing mode switch") { session.privacy.isIncognito == enabled && !session.privacy.isTransitioning }
+        assertMode(enabled)
+    }
+
     private fun reopen(enabled: Boolean) {
         requireNotNull(window).pause().stop().destroy()
         window = null
@@ -166,12 +178,6 @@ class IncognitoSwitchTest {
     @Test fun privatePinsSurviveRecreationButNeverEnterNormalStorageOrExport() {
         HomeRepository(app).saveRestoreLastSession(true)
         open()
-        fun switchMode(enabled: Boolean) {
-            MainActivity::class.java.getDeclaredMethod("toggleIncognito").apply { isAccessible = true }.invoke(activity)
-            await("Completing mode switch") { session.privacy.isIncognito == enabled && !session.privacy.isTransitioning }
-            assertMode(enabled)
-        }
-
         val selected = selectedTabs.currentTab!!.id
         val normalUrl = "https://normal.example/saved"
         val normal = selectedTabs.createTab(normalUrl, select = false)
@@ -220,6 +226,139 @@ class IncognitoSwitchTest {
         assertNormal(selectedTabs.tabs, selectedTabs.currentIndex)
     }
 
+    @Test fun closeFromDepartingWindowCannotCloseTheNewSelectionBeforeItAttaches() {
+        open()
+        val pages = activity.pages
+        val first = selectedTabs.currentTab!!.id
+        await("Attaching the first page") { pages.ownerTabId == first }
+        val departing = requireNotNull(pages.current)
+        val next = selectedTabs.createTab("https://other.example/")
+
+        departing.webChromeClient!!.onCloseWindow(departing)
+
+        assertEquals(next, selectedTabs.currentTab?.id)
+        assertEquals(listOf(first, next), selectedTabs.tabs.map { it.id })
+    }
+
+    @Test fun downloadBlockPromptEndsWithItsPageOrPrivateSession() {
+        open()
+        switchMode(true)
+        val origin = "https://private.example"
+        activity.blockPromptOrigin = origin
+        shortcut(KeyEvent.KEYCODE_T)
+        assertNull(activity.blockPromptOrigin)
+        activity.blockPromptOrigin = origin
+        switchMode(false)
+        assertNull(activity.blockPromptOrigin)
+    }
+
+    @Test fun elementRuleUsesThePickedDocumentAndNavigationClosesItsPicker() {
+        open()
+        await("Attaching the selected page") { activity.selectedWebView != null }
+        val view = activity.webView
+        view.loadUrl("https://source.example/")
+        activity.state.currentUrl = "https://next.example/"
+        val selection = ElementPickerState.Chosen("#banner", 1, false, false)
+        activity.pickerOwner = view
+        activity.elementPicker = selection
+        activity.blockPickedElement(allSites = false)
+        await("Saving the picked rule") { activity.customFilter.userRules.value.isNotEmpty() }
+        assertTrue("source.example###banner" in activity.customFilter.userRules.value)
+        assertFalse("next.example###banner" in activity.customFilter.userRules.value)
+        activity.pickerOwner = view
+        activity.elementPicker = selection
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "prepareForNavigation")
+        assertNull(activity.elementPicker)
+        assertNull(activity.pickerOwner)
+    }
+
+    @Test fun rendererCallbacksFromAnEndedPrivateSessionAndRecreatedWindowStayWithTheirOldViews() {
+        open()
+        switchMode(true)
+        val privatePage = activity.webView
+        switchMode(false)
+        val oldWindow = activity
+        val normalPage = oldWindow.webView
+        val selected = selectedTabs.currentTab!!.id
+        oldWindow.onRenderProcessGone(privatePage, true)
+        assertSame(normalPage, oldWindow.pages.selectedView(selected))
+        assertNull(oldWindow.state.pageFailure)
+
+        requireNotNull(window).recreate()
+        await("Restoring the same tab in the recreated window") { activity.pages.selectedView(selected) != null }
+        val restored = activity.webView
+        oldWindow.onRenderProcessGone(normalPage, false)
+        assertNotSame(normalPage, restored)
+        assertSame(restored, activity.pages.selectedView(selected))
+        assertNull(activity.state.pageFailure)
+    }
+
+    @Test fun fileChooserDropsItsResultWhenAnotherTabIsSelectedBeforeItAttaches() {
+        open()
+        await("Attaching the selected page") { activity.selectedWebView != null }
+        val view = activity.webView
+        val params = object : WebChromeClient.FileChooserParams() {
+            override fun getMode() = MODE_OPEN
+            override fun getAcceptTypes() = arrayOf("text/plain")
+            override fun isCaptureEnabled() = false
+            override fun getTitle(): CharSequence? = null
+            override fun getFilenameHint(): String? = null
+            override fun createIntent() = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        }
+        val results = mutableListOf<Array<Uri>?>()
+        assertTrue(view.webChromeClient!!.onShowFileChooser(view, { results += it }, params))
+        val picker = shadowOf(activity).nextStartedActivityForResult
+        assertEquals(Intent.ACTION_OPEN_DOCUMENT, picker.intent.action)
+        selectedTabs.createTab("https://other.example/")
+        assertSame(view, activity.pages.current)
+        assertNull(activity.selectedWebView)
+        val file = Uri.parse("content://test/document/item")
+        assertTrue(activity.activityResultRegistry.dispatchResult(picker.requestCode, Activity.RESULT_OK, Intent().setData(file)))
+        assertNull(results.single())
+    }
+
+    @Test fun aLateBlobOfferFromTheAttachedPageCannotOpenAConfirmationAfterTabSelection() {
+        open()
+        var downloadsReady = false
+        app.downloadHandler.afterMetadataLoaded { downloadsReady = true }
+        await("Preparing the first page and its downloads") { activity.selectedWebView != null && downloadsReady }
+        val view = activity.webView
+        val files = requireNotNull(activity.pages.filesFor(view))
+        val questions = ReflectionHelpers.getField<PendingQuestions>(files, "questions")
+        val answer = PageFileDownload::class.java.getDeclaredMethod("acceptControl", String::class.java)
+            .apply { isAccessible = true }
+        fun answerInspect(probe: Long) {
+            questions.add(PageFileQuestion("blob:https://site.test/a", "https://site.test/", "text/plain", probe))
+            answer.invoke(files, """{"type":"info","probe":$probe,"size":4}""")
+        }
+        answerInspect(1)
+        val offer = requireNotNull(session.downloadRequests.pending.value?.request?.pageFile)
+        assertTrue(files.owns(offer))
+        session.downloadRequests.rejectPending()
+        selectedTabs.createTab("https://other.example/")
+        assertSame(view, activity.pages.current)
+        answerInspect(2)
+        assertNull(session.downloadRequests.pending.value)
+        ReflectionHelpers.callInstanceMethod<Unit>(activity, "loadCurrentTab")
+        await("Attaching the other page") { activity.selectedWebView != null && activity.selectedWebView !== view }
+        val otherFiles = requireNotNull(activity.pages.filesFor(activity.webView))
+        assertFalse(otherFiles.owns(offer))
+        files.onDocumentChanged()
+        assertFalse(files.owns(offer))
+    }
+
+    @Test fun finishingWindowReleasesItsRendererWithoutOpeningAnotherPage() {
+        open()
+        val pages = activity.pages
+        await("Attaching the selected page") { pages.selectedView(selectedTabs.currentTab?.id) != null }
+        val departing = activity.webView
+        activity.finish()
+        assertTrue(activity.isFinishing)
+        activity.onRenderProcessGone(departing, false)
+        assertNull(pages.current)
+        assertTrue(shadowOf(departing).wasDestroyCalled())
+    }
+
     @Test fun pinnedPageResistsCloseActionsAndKeepsItsViewWhenClearingOtherTabs() {
         open()
         val pages = ReflectionHelpers.getField<BrowserPageHost>(activity, "pages")
@@ -260,9 +399,9 @@ class IncognitoSwitchTest {
         assertNotNull(view.parent)
         val url = "https://pinned.example/"
         view.loadUrl(url)
-        activity.onPageStarted(url)
-        activity.onPageFinished(url, false, false)
-        activity.onPageCommitVisible(url)
+        activity.onPageStarted(activity.webView, url)
+        activity.onPageFinished(activity.webView, url, false, false)
+        activity.onPageCommitVisible(activity.webView, url)
         assertEquals(pinnedId, pages.readyTabId)
         togglePin(0)
 

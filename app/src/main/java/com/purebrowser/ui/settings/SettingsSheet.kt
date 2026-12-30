@@ -43,6 +43,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -92,6 +93,26 @@ internal fun secureDnsSummaryRes(state: com.purebrowser.network.SecureDnsControl
 }
 
 @Composable
+internal fun TelemetryDetailsDialog(onDismiss: () -> Unit) {
+    val resources = localizedResources()
+    BrowserAlertDialog(
+        onDismissRequest = onDismiss,
+        scrollableContent = true,
+        title = { Text(resources.getString(R.string.telemetry_details_title)) },
+        text = {
+            Text(
+                text = resources.getString(R.string.telemetry_details_body),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        },
+        confirmButton = {
+            BrowserTextButton(onClick = onDismiss) { Text(resources.getString(R.string.ui_ok)) }
+        },
+    )
+}
+
+@Composable
 fun SettingsSheet(
     childOpen: Boolean = false,
     restoreLastSession: Boolean,
@@ -126,6 +147,8 @@ fun SettingsSheet(
     onDownloadSpeedLimitChange: (Int) -> Unit = {},
     downloadNotificationsEnabled: Boolean = true,
     onDownloadNotifications: () -> Unit = {},
+    externalDownloaderActions: ExternalDownloaderActions = ExternalDownloaderActions(),
+    onOpenCloudSync: () -> Unit = {},
     preferences: BrowserPreferences,
     secureDnsState: com.purebrowser.network.SecureDnsController.State = com.purebrowser.network.SecureDnsController.State(),
     onPreferencesChange: (BrowserPreferences) -> Unit,
@@ -150,6 +173,8 @@ fun SettingsSheet(
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var showUpdate by rememberSaveable { mutableStateOf(false) }
     if (showUpdate) UpdatePanel { showUpdate = false }
+    var showTelemetryDetails by rememberSaveable { mutableStateOf(false) }
+    if (showTelemetryDetails) TelemetryDetailsDialog { showTelemetryDetails = false }
     var highlightTitle by rememberSaveable { mutableStateOf<String?>(null) }
     var sectionName by rememberSaveable { mutableStateOf<String?>(null) }
     var picker by rememberSaveable { mutableStateOf<String?>(null) }
@@ -189,7 +214,7 @@ fun SettingsSheet(
         )
     }
     val back = {
-        if (!childOpen && picker == null && !showUpdate) {
+        if (!childOpen && picker == null && !showUpdate && !showTelemetryDetails) {
             if (selected != null && !twoPane) {
                 highlightTitle = null
                 sectionName = null
@@ -199,7 +224,7 @@ fun SettingsSheet(
         }
     }
     BrowserFullscreenSheet(onDismissRequest = back,
-        dismissEnabled = !childOpen && picker == null && !showUpdate) {
+        dismissEnabled = !childOpen && picker == null && !showUpdate && !showTelemetryDetails) {
     val dismiss = com.purebrowser.ui.shell.browserSheetDismiss()
     CompositionLocalProvider(LocalSettingHighlight provides highlightTitle) {
     Surface(color = MaterialTheme.colorScheme.background, modifier = Modifier.fillMaxSize().semantics { testTagsAsResourceId = true }
@@ -243,7 +268,8 @@ fun SettingsSheet(
                                         openCategory(category, label)
                                         if (title == R.string.menu_clear_data) onClearData()
                                         if (title == R.string.secure_dns_domains) openPicker("secureDnsDomains")
-                                    if (title == R.string.secure_dns_scope) openPicker("secureDnsScope")
+                                        if (title == R.string.secure_dns_scope) openPicker("secureDnsScope")
+                                        if (title in SUGGESTION_SETTINGS) openPicker("suggestions")
                                         if (title == R.string.context_search_image) openPicker("search")
                                     }, category.icon)
                                 }
@@ -288,16 +314,23 @@ fun SettingsSheet(
                                         SettingsGroupCard(title = textResources.getString(R.string.settings_group_search)) {
                                             SettingsItem(textResources.getString(R.string.ui_search_engine), currentSearchEngine.displayName(textResources), { openPicker("search") })
                                             SettingsDivider()
-                                            SettingsToggle(
-                                                title = textResources.getString(R.string.ui_online_search_suggestions),
-                                                checked = preferences.searchSuggestionsEnabled,
-                                                onChange = { onPreferencesChange(preferences.copy(searchSuggestionsEnabled = it)) },
-                                            )
-                                            SettingsDivider()
-                                            SettingsToggle(
-                                                title = textResources.getString(R.string.ui_private_search_suggestions),
-                                                checked = preferences.privateSearchSuggestionsEnabled,
-                                                onChange = { onPreferencesChange(preferences.copy(privateSearchSuggestionsEnabled = it)) },
+                                            val suggestionSources = buildList {
+                                                if (preferences.bookmarkSuggestionsEnabled) add(textResources.getString(R.string.omnibar_suggestions_bookmarks))
+                                                if (preferences.historySuggestionsEnabled) add(textResources.getString(R.string.omnibar_suggestions_history))
+                                                when {
+                                                    preferences.searchSuggestionsEnabled ->
+                                                        add(textResources.getString(R.string.omnibar_suggestions_online))
+                                                    preferences.privateSearchSuggestionsEnabled ->
+                                                        add(textResources.getString(R.string.ui_private_search_suggestions))
+                                                }
+                                            }
+                                            val suggestionSummary = if (suggestionSources.isEmpty()) {
+                                                textResources.getString(R.string.omnibar_suggestions_off)
+                                            } else suggestionSources.joinToString(" · ")
+                                            SettingsItem(
+                                                title = textResources.getString(R.string.omnibar_suggestions_title),
+                                                subtitle = suggestionSummary,
+                                                onClick = { openPicker("suggestions") },
                                             )
                                         }
                                         SettingsGroupCard(title = textResources.getString(R.string.settings_language_translation)) {
@@ -395,6 +428,19 @@ fun SettingsSheet(
                                             SettingsDivider()
                                             SettingsItem(textResources.getString(R.string.menu_clear_data), "", onClearData)
                                         }
+                                        SettingsGroupCard(title = textResources.getString(R.string.telemetry_section_title)) {
+                                            SettingsToggle(
+                                                title = textResources.getString(R.string.telemetry_toggle_title),
+                                                checked = preferences.crashAndStatsEnabled,
+                                                onChange = { onPreferencesChange(preferences.copy(crashAndStatsEnabled = it)) },
+                                            )
+                                            SettingsDivider()
+                                            SettingsItem(
+                                                title = textResources.getString(R.string.telemetry_details_title),
+                                                subtitle = "",
+                                                onClick = { showTelemetryDetails = true },
+                                            )
+                                        }
                                     }
                                     // These categories open their system screen or sheet directly.
                                     SettingsCategory.DEFAULT_BROWSER, SettingsCategory.EXTENSIONS,
@@ -403,6 +449,9 @@ fun SettingsSheet(
                                         SettingsItem(textResources.getString(R.string.settings_export), "", onExportSettings, showChevron = false)
                                         SettingsDivider()
                                         SettingsItem(textResources.getString(R.string.settings_import), "", onImportSettings, showChevron = false)
+                                        SettingsDivider()
+                                        SettingsItem(textResources.getString(R.string.cloud_sync_title),
+                                            textResources.getString(R.string.cloud_sync_subtitle), onOpenCloudSync)
                                     }
                                     SettingsCategory.VIDEO -> {
                                         val video = preferences.video
@@ -471,19 +520,19 @@ fun SettingsSheet(
                                         }
                                     }
                                     SettingsCategory.DOWNLOADS -> {
-                                        SettingsGroupCard {
-                                            SettingsToggle(
-                                                title = textResources.getString(R.string.download_unmetered),
-                                                checked = downloadSettings.unmeteredOnly,
-                                                onChange = onDownloadNetworkChange,
-                                            )
-                                            SettingsDivider()
-                                            SettingsItem(textResources.getString(R.string.download_notifications),
-                                                textResources.getString(if (downloadNotificationsEnabled) R.string.download_notifications_state_on
-                                                    else R.string.download_notifications_state_off), onDownloadNotifications, valueAtEnd = true)
-                                        }
-                                        DownloadSettingsSection(downloadSettings, onUseSystemDownloadDirectory, onChooseDownloadDirectory,
-                                            onDownloadThreadCountChange, onDownloadConcurrencyChange, { openPicker("downloadSpeed") })
+                                        DownloadSettingsSection(
+                                            settings = downloadSettings,
+                                            notificationsEnabled = downloadNotificationsEnabled,
+                                            onNetworkChange = onDownloadNetworkChange,
+                                            onNotificationsClick = onDownloadNotifications,
+                                            onUseSystemDirectory = onUseSystemDownloadDirectory,
+                                            onChooseDirectory = onChooseDownloadDirectory,
+                                            onThreadCountChange = onDownloadThreadCountChange,
+                                            onConcurrencyChange = onDownloadConcurrencyChange,
+                                            onOpenSpeedPicker = { openPicker("downloadSpeed") },
+                                            externalActions = externalDownloaderActions,
+                                            onOpenExternalPicker = { openPicker("externalDownloader") },
+                                        )
                                     }
                                 }
                             }
@@ -495,6 +544,8 @@ fun SettingsSheet(
     }
     if (picker == "downloadSpeed") {
         DownloadSpeedDialog(downloadSettings.speedLimitKib, onDownloadSpeedLimitChange) { picker = null }
+    } else if (picker == "externalDownloader") {
+        ExternalDownloaderDialog(downloadSettings, externalDownloaderActions) { picker = null }
     } else if (picker != null) {
         val owner = pickerGeneration
         val dismissPicker = { if (pickerGeneration == owner) picker = null }
@@ -513,6 +564,39 @@ fun SettingsSheet(
                             onAddCustomImageSearchEngine, onRemoveCustomImageSearchEngine, closePicker)
                         "home" -> HomepageSettings(currentHomepageMode, currentHomepage,
                             onHomepageModeChange, onHomepageChange, closePicker)
+                        "suggestions" -> Column(Modifier.fillMaxWidth()) {
+                            com.purebrowser.ui.shell.BrowserSheetHeader(
+                                textResources.getString(R.string.omnibar_suggestions_title),
+                                onBack = closePicker,
+                            )
+                            Column(Modifier.verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+                                SettingsGroupCard {
+                                    SettingsToggle(
+                                        title = textResources.getString(R.string.omnibar_suggestions_bookmarks),
+                                        checked = preferences.bookmarkSuggestionsEnabled,
+                                        onChange = { onPreferencesChange(preferences.copy(bookmarkSuggestionsEnabled = it)) },
+                                    )
+                                    SettingsDivider()
+                                    SettingsToggle(
+                                        title = textResources.getString(R.string.omnibar_suggestions_history),
+                                        checked = preferences.historySuggestionsEnabled,
+                                        onChange = { onPreferencesChange(preferences.copy(historySuggestionsEnabled = it)) },
+                                    )
+                                    SettingsDivider()
+                                    SettingsToggle(
+                                        title = textResources.getString(R.string.ui_online_search_suggestions),
+                                        checked = preferences.searchSuggestionsEnabled,
+                                        onChange = { onPreferencesChange(preferences.copy(searchSuggestionsEnabled = it)) },
+                                    )
+                                    SettingsDivider()
+                                    SettingsToggle(
+                                        title = textResources.getString(R.string.ui_private_search_suggestions),
+                                        checked = preferences.privateSearchSuggestionsEnabled,
+                                        onChange = { onPreferencesChange(preferences.copy(privateSearchSuggestionsEnabled = it)) },
+                                    )
+                                }
+                            }
+                        }
                         else -> {
                             val title = when (picker) {
                                 "language" -> R.string.app_language
@@ -614,21 +698,54 @@ private enum class SettingsCategory(val titleRes: Int, val icon: Int, val group:
 @Composable
 private fun DownloadSettingsSection(
     settings: DownloadSettings,
+    notificationsEnabled: Boolean,
+    onNetworkChange: (Boolean) -> Unit,
+    onNotificationsClick: () -> Unit,
     onUseSystemDirectory: () -> Unit,
     onChooseDirectory: () -> Unit,
     onThreadCountChange: (Int) -> Unit,
     onConcurrencyChange: (Int) -> Unit,
     onOpenSpeedPicker: () -> Unit,
+    externalActions: ExternalDownloaderActions,
+    onOpenExternalPicker: () -> Unit,
 ) {
     val textResources = localizedResources()
-    var threadDraft by remember(settings.threadCount) {
-        mutableFloatStateOf(settings.threadCount.toFloat())
+    val threadState = remember(settings.threadCount) {
+        SliderState(
+            value = settings.threadCount.toFloat(),
+            steps = 14,
+            trackRange = 1f..16f,
+        )
     }
-    var concurrencyDraft by remember(settings.maxConcurrentDownloads) {
-        mutableFloatStateOf(settings.maxConcurrentDownloads.toFloat())
+    val concurrencyState = remember(settings.maxConcurrentDownloads) {
+        SliderState(
+            value = settings.maxConcurrentDownloads.toFloat(),
+            steps = 3,
+            trackRange = 1f..5f,
+        )
     }
     // Keep integer steps and accessibility actions while drawing a continuous track.
     val sliderColors = SliderDefaults.colors(activeTickColor = Color.Transparent, inactiveTickColor = Color.Transparent)
+
+    ExternalDownloaderSettingsSection(settings, externalActions, onOpenExternalPicker)
+
+    SettingsGroupCard {
+        SettingsToggle(
+            title = textResources.getString(R.string.download_unmetered),
+            checked = settings.unmeteredOnly,
+            onChange = onNetworkChange,
+        )
+        SettingsDivider()
+        SettingsItem(
+            title = textResources.getString(R.string.download_notifications),
+            subtitle = textResources.getString(
+                if (notificationsEnabled) R.string.download_notifications_state_on
+                else R.string.download_notifications_state_off,
+            ),
+            onClick = onNotificationsClick,
+            valueAtEnd = true,
+        )
+    }
 
     SettingsGroupCard(
         title = textResources.getString(R.string.ui_save_location),
@@ -654,16 +771,19 @@ private fun DownloadSettingsSection(
         modifier = Modifier.highlightSetting(textResources.getString(R.string.download_transfer_policy)),
         title = textResources.getString(R.string.download_transfer_policy),
     ) {
-        val concurrencyLabel = stringResource(R.string.download_concurrent, concurrencyDraft.roundToInt())
+        val concurrencyLabel = stringResource(R.string.download_concurrent, concurrencyState.value.roundToInt())
         Column(Modifier.fillMaxWidth().highlightSetting(concurrencyLabel).padding(horizontal = 16.dp, vertical = 10.dp)) {
             com.purebrowser.ui.components.BrowserRowTitle(
                 concurrencyLabel, LocalSettingHighlight.current == concurrencyLabel,
                 MaterialTheme.typography.bodyMedium, MaterialTheme.colorScheme.onSurface,
             )
-            Slider(value = concurrencyDraft, onValueChange = { concurrencyDraft = it },
-                onValueChangeFinished = { onConcurrencyChange(concurrencyDraft.roundToInt()) }, valueRange = 1f..5f, steps = 3,
+            Slider(
+                state = concurrencyState,
+                onValueChange = { concurrencyState.value = it },
+                onValueChangeFinished = { onConcurrencyChange(concurrencyState.value.roundToInt()) },
                 colors = sliderColors,
-                modifier = Modifier.fillMaxWidth().browserFocusRing(CircleShape).semantics { contentDescription = concurrencyLabel })
+                modifier = Modifier.fillMaxWidth().browserFocusRing(CircleShape).semantics { contentDescription = concurrencyLabel },
+            )
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text("1", style = MaterialTheme.typography.bodySmall)
                 Text("5", style = MaterialTheme.typography.bodySmall)
@@ -677,20 +797,18 @@ private fun DownloadSettingsSection(
             valueAtEnd = true,
         )
         SettingsDivider()
-        val segmentLabel = textResources.getString(R.string.ui_connections_818c76, threadDraft.roundToInt())
+        val segmentLabel = textResources.getString(R.string.ui_connections_818c76, threadState.value.roundToInt())
         Column(Modifier.fillMaxWidth().highlightSetting(segmentLabel).padding(horizontal = 16.dp, vertical = 10.dp)) {
             com.purebrowser.ui.components.BrowserRowTitle(
                 segmentLabel, LocalSettingHighlight.current == segmentLabel,
                 MaterialTheme.typography.bodyMedium, MaterialTheme.colorScheme.onSurface,
             )
             Slider(
-                value = threadDraft,
-                onValueChange = { threadDraft = it },
+                state = threadState,
+                onValueChange = { threadState.value = it },
                 onValueChangeFinished = {
-                    onThreadCountChange(threadDraft.roundToInt())
+                    onThreadCountChange(threadState.value.roundToInt())
                 },
-                valueRange = 1f..16f,
-                steps = 14,
                 colors = sliderColors,
                 modifier = Modifier.fillMaxWidth().browserFocusRing(CircleShape).semantics {
                     contentDescription = segmentLabel
@@ -794,6 +912,11 @@ private val APP_LANGUAGES = listOf(
     "zh-Hant" to R.string.app_language_traditional, "en" to R.string.app_language_english,
 )
 
+private val SUGGESTION_SETTINGS = listOf(
+    R.string.omnibar_suggestions_bookmarks, R.string.omnibar_suggestions_history,
+    R.string.ui_online_search_suggestions, R.string.ui_private_search_suggestions,
+)
+
 private val SETTINGS_SEARCH = listOf(
     R.string.secure_dns_title to SettingsCategory.PRIVACY,
     R.string.secure_dns_enable to SettingsCategory.PRIVACY,
@@ -806,8 +929,8 @@ private val SETTINGS_SEARCH = listOf(
     R.string.ui_restore_pages_on_startup to SettingsCategory.APPEARANCE,
     R.string.ui_search_engine to SettingsCategory.BROWSING,
     R.string.context_search_image to SettingsCategory.BROWSING,
-    R.string.ui_online_search_suggestions to SettingsCategory.BROWSING,
-    R.string.ui_private_search_suggestions to SettingsCategory.BROWSING,
+    R.string.omnibar_suggestions_title to SettingsCategory.BROWSING,
+    *SUGGESTION_SETTINGS.map { it to SettingsCategory.BROWSING }.toTypedArray(),
     R.string.ui_default_browser to SettingsCategory.DEFAULT_BROWSER,
     R.string.ui_app_theme to SettingsCategory.APPEARANCE,
     R.string.app_language to SettingsCategory.BROWSING,
@@ -825,8 +948,12 @@ private val SETTINGS_SEARCH = listOf(
     R.string.script_title to SettingsCategory.SCRIPTS,
     R.string.translate_settings_title to SettingsCategory.BROWSING,
     R.string.menu_clear_data to SettingsCategory.PRIVACY,
+    R.string.telemetry_toggle_title to SettingsCategory.PRIVACY,
+    R.string.telemetry_details_title to SettingsCategory.PRIVACY,
     R.string.settings_export to SettingsCategory.BACKUP,
     R.string.settings_import to SettingsCategory.BACKUP,
+    R.string.cloud_sync_title to SettingsCategory.BACKUP,
+    R.string.external_downloader_title to SettingsCategory.DOWNLOADS,
     R.string.download_unmetered to SettingsCategory.DOWNLOADS,
     R.string.download_notifications to SettingsCategory.DOWNLOADS,
     R.string.ui_save_location to SettingsCategory.DOWNLOADS,

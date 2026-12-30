@@ -18,7 +18,8 @@ import kotlinx.coroutines.withContext
 
 /** Folder navigation and mutations have one owner, independent of Activity callbacks. */
 class BookmarkLibrary(private val scope: CoroutineScope, private val repository: BookmarkManager,
-    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO, private val onFailure: () -> Unit) {
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val onDuplicate: (() -> Unit)? = null, private val onFailure: () -> Unit) {
     var folderId by mutableLongStateOf(0L)
         private set
     var folders by mutableStateOf<List<BookmarkFolder>>(emptyList())
@@ -82,6 +83,7 @@ class BookmarkLibrary(private val scope: CoroutineScope, private val repository:
                 withContext(ioDispatcher) { repository.action() }
                 refreshAndWait()
             } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: android.database.sqlite.SQLiteConstraintException) { (onDuplicate ?: onFailure)() }
             catch (_: Exception) { onFailure() }
             finally {
                 // A refresh requested while the write was in flight must still be published

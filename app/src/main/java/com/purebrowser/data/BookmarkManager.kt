@@ -24,6 +24,16 @@ data class BookmarkExportSnapshot(
  * these methods on Dispatchers.IO.
  */
 class BookmarkManager(context: Context) {
+    private val edits = kotlinx.coroutines.flow.MutableSharedFlow<Unit>(
+        extraBufferCapacity = 1, onBufferOverflow = kotlinx.coroutines.channels.BufferOverflow.DROP_OLDEST,
+    )
+    internal val changes: kotlinx.coroutines.flow.SharedFlow<Unit> get() = edits
+    private fun changed() { edits.tryEmit(Unit) }
+
+    internal fun <T> writeSync(block: SQLiteDatabase.() -> T): T = synchronized(this) {
+        check(!closed)
+        db.writableDatabase.transaction { block() }
+    }
 
     private val db = BrowserDatabase.acquire(context)
     private var closed = false
@@ -45,7 +55,7 @@ class BookmarkManager(context: Context) {
      * references and makes ordering jump unexpectedly; an explicit upsert avoids that.
      */
     @Synchronized
-    fun addBookmark(title: String, url: String, faviconUrl: String? = null): Long {
+    fun addBookmark(title: String, url: String, faviconUrl: String? = null, folderId: Long = 0): Long {
         if (closed) return -1L
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty() || cleanUrl.length > SqlLike.MAX_URL_LENGTH || '\u0000' in cleanUrl) return -1L
@@ -54,7 +64,9 @@ class BookmarkManager(context: Context) {
 
         database.beginTransaction()
         return try {
+            require(folderId == 0L || folderExists(database, folderId))
             val updateValues = ContentValues().apply {
+                put("folder_id", folderId)
                 put("title", cleanTitle)
                 put("url", cleanUrl)
                 put("host", SearchKey.host(cleanUrl))
@@ -65,15 +77,15 @@ class BookmarkManager(context: Context) {
             val updated = database.update(
                 "bookmarks",
                 updateValues,
-                "url = ?",
-                arrayOf(cleanUrl),
+                "url = ? AND folder_id = ?",
+                arrayOf(cleanUrl, folderId.toString()),
             )
             val id = if (updated > 0) {
-                findId(database, cleanUrl)
+                findId(database, cleanUrl, folderId)
             } else {
                 val insertValues = ContentValues(updateValues).apply {
                     put("created_at", System.currentTimeMillis())
-                    put("position", nextPosition(database, "bookmarks", "folder_id", 0, first = true))
+                    put("position", nextPosition(database, "bookmarks", "folder_id", folderId, first = true))
                 }
                 val inserted = database.insertWithOnConflict(
                     "bookmarks",
@@ -88,13 +100,14 @@ class BookmarkManager(context: Context) {
                     database.update(
                         "bookmarks",
                         updateValues,
-                        "url = ?",
-                        arrayOf(cleanUrl),
+                        "url = ? AND folder_id = ?",
+                        arrayOf(cleanUrl, folderId.toString()),
                     )
-                    findId(database, cleanUrl)
+                    findId(database, cleanUrl, folderId)
                 }
             }
             database.setTransactionSuccessful()
+            changed()
             id
         } catch (error: RuntimeException) {
             // The caller only sees -1, which cannot tell a rejected URL from a full disk or a
@@ -131,7 +144,7 @@ class BookmarkManager(context: Context) {
         val cleanUrl = url.trim()
         if (cleanUrl.isEmpty()) return null
         return db.readableDatabase.query(
-            "bookmarks", COLUMNS, "url = ?", arrayOf(cleanUrl), null, null, null, "1",
+            "bookmarks", COLUMNS, "url = ?", arrayOf(cleanUrl), null, null, "folder_id, id", "1",
         ).use { cursor -> if (cursor.moveToFirst()) cursor.toBookmark() else null }
     }
 
@@ -154,13 +167,14 @@ class BookmarkManager(context: Context) {
      * Puts back a row removed moments ago, keeping its folder, order and creation time when
      * that folder still exists. If the folder was deleted in the meantime the row returns to
      * the root rather than becoming an orphan the folder UI cannot show. A URL that was added
-     * again in the window is updated in place instead of failing the undo.
+     * again in the original folder is updated in place. A separate root copy wins
+     * over a fallback from a deleted folder.
      */
     @Synchronized
     fun restoreBookmark(bookmark: Bookmark): Long {
         if (closed) return -1L
         return try {
-            db.writableDatabase.transaction { restoreBookmarkLocked(this, bookmark) }
+            db.writableDatabase.transaction { restoreBookmarkLocked(this, bookmark) }.also { if (it != -1L) changed() }
         } catch (error: RuntimeException) {
             Log.w(TAG, "Unable to restore bookmark", error)
             -1L
@@ -183,15 +197,20 @@ class BookmarkManager(context: Context) {
             put("folder_id", folderId)
             put("position", position)
         }
-        val existing = findId(database, bookmark.url)
+        val existing = findId(database, bookmark.url, folderId)
         return if (existing > 0L) {
+            if (folderId != bookmark.folderId) return -1L
             database.update("bookmarks", values, "id = ?", arrayOf(existing.toString()))
             existing
         } else {
-            val inserted = database.insertWithOnConflict(
-                "bookmarks", null, values, SQLiteDatabase.CONFLICT_IGNORE,
-            )
-            if (inserted != -1L) inserted else findId(database, bookmark.url)
+            // Undo keeps the sync identity unless a restore has already reused this row ID.
+            if (bookmark.id > 0) {
+                values.put("id", bookmark.id)
+                val restored = database.insertWithOnConflict("bookmarks", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+                if (restored != -1L) return restored
+                values.remove("id")
+            }
+            database.insertOrThrow("bookmarks", null, values)
         }
     }
 
@@ -201,11 +220,18 @@ class BookmarkManager(context: Context) {
             null, null, null, "1",
         ).use { it.moveToFirst() }
 
-    /** Removes a bookmark by URL. */
+    /** Copy without overwriting an existing title in the target folder. */
+    @Synchronized
+    fun copyBookmark(id: Long, folderId: Long): Boolean {
+        val source = findBookmarks(setOf(id)).singleOrNull() ?: return false
+        if (findId(db.readableDatabase, source.url, folderId) >= 0) return true
+        return addBookmark(source.title, source.url, source.faviconUrl, folderId) > 0
+    }
+
     @Synchronized
     fun removeBookmark(url: String): Int {
         if (closed) return 0
-        return db.writableDatabase.delete("bookmarks", "url = ?", arrayOf(url.trim()))
+        return findBookmark(url)?.let { deleteBookmarks(setOf(it.id)) } ?: 0
     }
 
     /** Gets all bookmarks, ordered by creation time descending; 0 means no explicit limit. */
@@ -257,67 +283,92 @@ class BookmarkManager(context: Context) {
     @Synchronized
     internal fun clearAll() {
         if (!closed) db.writableDatabase.transaction {
+            delete("bookmark_sync", null, null)
+            delete("bookmark_sync_source", null, null)
             delete("bookmarks", null, null)
             delete("bookmark_folders", null, null)
         }
     }
 
+    /** Mirror overwrite: replaces only bookmarks and folders (never history) in one transaction. */
+    @Synchronized
+    fun replaceAllBookmarks(entries: List<ImportedBookmark>, folders: List<List<String>>): Int {
+        check(!closed)
+        require(entries.size <= BookmarkHtml.MAX_BOOKMARKS)
+        require(folders.size <= BookmarkFolders.MAX_FOLDERS)
+        val database = db.writableDatabase
+        return database.transaction {
+            delete("bookmark_sync", null, null)
+            delete("bookmark_sync_source", null, null)
+            delete("bookmarks", null, null)
+            delete("bookmark_folders", null, null)
+            insertImportedRows(database, entries, folders)
+        }
+    }
+
     /** Import is one transaction; duplicates keep the user's existing title and identity. */
     @Synchronized
-    fun importBookmarks(entries: List<ImportedBookmark>, folders: List<List<String>> = emptyList()): Int {
+    fun importBookmarks(entries: List<ImportedBookmark>, folders: List<List<String>> = emptyList(), root: Long = 0, fromSync: Boolean = false): Int {
         check(!closed)
         require(entries.size <= BookmarkHtml.MAX_BOOKMARKS)
         val database = db.writableDatabase
         return database.transaction {
-            val ids = HashMap<List<String>, Long>()
-            ids[emptyList()] = 0
-            // The parser lists each folder before its children. Match repeated sibling names in
-            // display order so another import of the same file reuses the same directories.
-            val occurrences = HashMap<Pair<Long, String>, Int>()
-            fun folderId(path: List<String>, declared: Boolean = false): Long {
-                require(path.size <= BookmarkFolders.MAX_DEPTH)
-                var parent = 0L
-                val cleanedPath = ArrayList<String>(path.size)
-                path.forEachIndexed { index, raw ->
-                    val title = raw.replace("\u0000", "").trim()
-                    require(title.isNotBlank() && title.length <= BookmarkFolders.MAX_NAME)
-                    cleanedPath += title
-                    val key = cleanedPath.toList()
-                    val declaring = declared && index == path.lastIndex
-                    if (!declaring && key in ids) {
-                        parent = ids.getValue(key)
-                        return@forEachIndexed
-                    }
-                    val ordinal = if (declaring) {
-                        val sibling = parent to title
-                        (occurrences[sibling] ?: 0).also { occurrences[sibling] = it + 1 }
-                    } else 0
-                    parent = database.query("bookmark_folders", arrayOf("id"), "parent_id = ? AND title = ?",
-                        arrayOf(parent.toString(), title), null, null, "position, id", SqlLike.limitClause(1, ordinal)).use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getLong(0) else addFolder(title, parent)
-                    }
-                    ids[key] = parent
+            require(root == 0L || folderExists(database, root))
+            val count = insertImportedRows(database, entries, folders, root)
+            BookmarkFolders.validate(readFolders(database))
+            count
+        }.also { if (!fromSync) changed() }
+    }
+
+    private fun insertImportedRows(database: SQLiteDatabase, entries: List<ImportedBookmark>, folders: List<List<String>>, root: Long = 0): Int {
+        val ids = HashMap<List<String>, Long>()
+        ids[emptyList()] = root
+        // The parser lists each folder before its children. Match repeated sibling names in
+        // display order so another import of the same file reuses the same directories.
+        val occurrences = HashMap<Pair<Long, String>, Int>()
+        fun folderId(path: List<String>, declared: Boolean = false): Long {
+            require(path.size <= BookmarkFolders.MAX_DEPTH)
+            var parent = root
+            val cleanedPath = ArrayList<String>(path.size)
+            path.forEachIndexed { index, raw ->
+                val title = raw.replace("\u0000", "").trim()
+                require(title.isNotBlank() && title.length <= BookmarkFolders.MAX_NAME)
+                cleanedPath += title
+                val key = cleanedPath.toList()
+                val declaring = declared && index == path.lastIndex
+                if (!declaring && key in ids) {
+                    parent = ids.getValue(key)
+                    return@forEachIndexed
                 }
-                return parent
-            }
-            require(folders.size <= BookmarkFolders.MAX_FOLDERS)
-            val folderIds = folders.map { folderId(it, declared = true) }
-            var inserted = 0
-            entries.forEach { entry ->
-                require(entry.url.length <= SqlLike.MAX_URL_LENGTH && com.purebrowser.core.UrlUtils.isHttpUrl(entry.url))
-                val values = ContentValues().apply {
-                    put("title", entry.title.replace("\u0000", "").take(SqlLike.MAX_TITLE_LENGTH).ifBlank { entry.url })
-                    put("url", entry.url)
-                    put("host", SearchKey.host(entry.url))
-                    val target = if (entry.folderNumber == 0) folderId(entry.folderPath) else folderIds[entry.folderNumber - 1]
-                    put("folder_id", target)
-                    put("position", nextPosition(database, "bookmarks", "folder_id", target))
-                    put("created_at", System.currentTimeMillis())
+                val ordinal = if (declaring) {
+                    val sibling = parent to title
+                    (occurrences[sibling] ?: 0).also { occurrences[sibling] = it + 1 }
+                } else 0
+                parent = database.query("bookmark_folders", arrayOf("id"), "parent_id = ? AND title = ?",
+                    arrayOf(parent.toString(), title), null, null, "position, id", SqlLike.limitClause(1, ordinal)).use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getLong(0) else insertFolder(database, title, parent)
                 }
-                if (database.insertWithOnConflict("bookmarks", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L) inserted++
+                ids[key] = parent
             }
-            inserted
+            return parent
         }
+        require(folders.size <= BookmarkFolders.MAX_FOLDERS)
+        val folderIds = folders.map { folderId(it, declared = true) }
+        var inserted = 0
+        entries.forEach { entry ->
+            require(entry.url.length <= SqlLike.MAX_URL_LENGTH && com.purebrowser.core.UrlUtils.isHttpUrl(entry.url))
+            val values = ContentValues().apply {
+                put("title", entry.title.replace("\u0000", "").take(SqlLike.MAX_TITLE_LENGTH).ifBlank { entry.url })
+                put("url", entry.url)
+                put("host", SearchKey.host(entry.url))
+                val target = if (entry.folderNumber == 0) folderId(entry.folderPath) else folderIds[entry.folderNumber - 1]
+                put("folder_id", target)
+                put("position", nextPosition(database, "bookmarks", "folder_id", target))
+                put("created_at", System.currentTimeMillis())
+            }
+            if (database.insertWithOnConflict("bookmarks", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L) inserted++
+        }
+        return inserted
     }
 
     /** All HTML export inputs come from one database snapshot. */
@@ -422,12 +473,12 @@ class BookmarkManager(context: Context) {
                 arrayOf(id.toString()), null, null, null, "1").use { cursor ->
                 if (cursor.moveToFirst()) cursor.getString(0) else return false
             }
-            database.update("bookmarks", ContentValues().apply {
+            (database.update("bookmarks", ContentValues().apply {
                 put("title", title.replace("\u0000", "").trim().take(SqlLike.MAX_TITLE_LENGTH).ifBlank { cleanUrl })
                 put("url", cleanUrl)
                 put("host", SearchKey.host(cleanUrl))
                 if (previousUrl != cleanUrl) putNull("favicon_url")
-            }, "id = ?", arrayOf(id.toString())) == 1
+            }, "id = ?", arrayOf(id.toString())) == 1).also { if (it) changed() }
         } catch (_: RuntimeException) {
             false
         }
@@ -459,19 +510,18 @@ class BookmarkManager(context: Context) {
     fun addFolder(title: String, parentId: Long = 0): Long {
         check(!closed)
         val name = title.replace("\u0000", "").trim()
-        val database = db.writableDatabase
-        return database.transaction {
-            // Tree checks and the insert share one transaction so a library restore cannot
-            // replace the tree between validation and the write.
-            val folders = readFolders(this)
-            require(name.isNotBlank() && name.length <= BookmarkFolders.MAX_NAME && folders.size < BookmarkFolders.MAX_FOLDERS)
-            require(BookmarkFolders.path(parentId, folders).size < BookmarkFolders.MAX_DEPTH)
-            afterTreeValidation?.invoke()
-            insertOrThrow("bookmark_folders", null, ContentValues().apply {
-                put("parent_id", parentId); put("title", name)
-                put("position", nextPosition(database, "bookmark_folders", "parent_id", parentId))
-            })
-        }
+        return db.writableDatabase.transaction { insertFolder(this, name, parentId) }.also { changed() }
+    }
+
+    private fun insertFolder(database: SQLiteDatabase, name: String, parentId: Long): Long {
+        val folders = readFolders(database)
+        require(name.isNotBlank() && name.length <= BookmarkFolders.MAX_NAME && folders.size < BookmarkFolders.MAX_FOLDERS)
+        require(BookmarkFolders.path(parentId, folders).size < BookmarkFolders.MAX_DEPTH)
+        afterTreeValidation?.invoke()
+        return database.insertOrThrow("bookmark_folders", null, ContentValues().apply {
+            put("parent_id", parentId); put("title", name)
+            put("position", nextPosition(database, "bookmark_folders", "parent_id", parentId))
+        })
     }
 
     @Synchronized
@@ -486,7 +536,7 @@ class BookmarkManager(context: Context) {
             update("bookmark_folders", ContentValues().apply {
                 put("title", name); put("parent_id", parentId)
             }, "id = ?", arrayOf(id.toString()))
-        }
+        }.also { changed() }
     }
 
     /** Deleting a folder keeps its contents and moves them up one level. */
@@ -505,10 +555,16 @@ class BookmarkManager(context: Context) {
                     execSQL("UPDATE $table SET $parent = ?, position = ? WHERE id = ?", arrayOf(folder.parentId, position++, child))
                 }
             }
+            // Identical copies collapse onto the existing parent row. Different titles
+            // still surface the existing conflict instead of silently losing a user's edit.
+            delete("bookmarks", """folder_id = ? AND EXISTS (
+                SELECT 1 FROM bookmarks AS parent WHERE parent.folder_id = ?
+                AND parent.url = bookmarks.url AND parent.title = bookmarks.title)""",
+                arrayOf(id.toString(), folder.parentId.toString()))
             appendContents("bookmarks", "folder_id")
             appendContents("bookmark_folders", "parent_id")
             delete("bookmark_folders", "id = ?", arrayOf(id.toString()))
-        }
+        }.also { changed() }
     }
 
     @Synchronized
@@ -522,7 +578,7 @@ class BookmarkManager(context: Context) {
                 update("bookmarks", ContentValues().apply { put("folder_id", folderId); put("position", position++) },
                     "id = ?", arrayOf(id.toString()))
             }
-        }
+        }.also { changed() }
     }
 
     @Synchronized
@@ -532,6 +588,7 @@ class BookmarkManager(context: Context) {
         db.writableDatabase.transaction {
             ids.forEach { deleted += delete("bookmarks", "id = ?", arrayOf(it.toString())) }
         }
+        if (deleted > 0) changed()
         return deleted
     }
 
@@ -552,7 +609,7 @@ class BookmarkManager(context: Context) {
             ids.forEachIndexed { index, row ->
                 execSQL("UPDATE $table SET position = ? WHERE id = ?", arrayOf<Any>(index, row))
             }
-        }
+        }.also { changed() }
     }
 
     /** Indexed prefixes lead; bounded substring fallback preserves Chinese/URL search. */
@@ -574,12 +631,12 @@ class BookmarkManager(context: Context) {
             it.moveToFirst(); it.getLong(0) + if (first) -1 else 1
         }
 
-    private fun findId(database: SQLiteDatabase, url: String): Long =
+    private fun findId(database: SQLiteDatabase, url: String, folderId: Long): Long =
         database.query(
             "bookmarks",
             arrayOf("id"),
-            "url = ?",
-            arrayOf(url),
+            "url = ? AND folder_id = ?",
+            arrayOf(url, folderId.toString()),
             null,
             null,
             null,

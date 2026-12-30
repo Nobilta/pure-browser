@@ -33,7 +33,8 @@ internal class ReaderSession(
         private set
     private var closed = false
 
-    @SuppressLint("SetJavaScriptEnabled")
+    // Client below overrides onRenderProcessGone and returns true; webkit lint constructor check reports anyway.
+    @SuppressLint("SetJavaScriptEnabled", "MissingOnRenderProcessGone")
     fun load(style: ReaderStyle, dark: Boolean) {
         val script = listOf("reader-text.js", "reader.js").joinToString("\n") { asset ->
             com.purebrowser.core.BundledScripts.read(view.context, asset)

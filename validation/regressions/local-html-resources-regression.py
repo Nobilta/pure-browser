@@ -59,15 +59,17 @@ threading.Thread(target=server.serve_forever, daemon=True).start()
 
 def expect_page(text, scroll=False):
     if not a.debug_webview:
+        # A font or activity change replaces the WebView accessibility tree. Reconnect
+        # between snapshots so a wait started on the outgoing window can see the new one.
+        deadline = time.monotonic() + 15
+        while True:
+            root, _ = ux.nodes()
+            target = next((n for n in root.iter('node') if n.get('text') == text), None)
+            if target is not None and (scroll or ux.visible(target)):
+                break
+            assert time.monotonic() < deadline, 'Missing page text: ' + text
+            time.sleep(.2)
         if scroll:
-            deadline = time.monotonic() + 15
-            while True:
-                root, _ = ux.nodes()
-                target = next((n for n in root.iter('node') if n.get('text') == text), None)
-                if target is not None:
-                    break
-                assert time.monotonic() < deadline, 'Missing page text: ' + text
-                time.sleep(.2)
             # At 200% in landscape, the fixture heading fills the short viewport.
             # Require the whole result within the viewport, not a clipped few pixels.
             for _ in range(8):
@@ -90,7 +92,6 @@ def expect_page(text, scroll=False):
                 time.sleep(.3)
             else:
                 raise AssertionError('Page text cannot be scrolled fully into view: ' + text)
-        ux.expect(text, timeout=15)
         return
     deadline = time.monotonic() + 15
     while text not in ux.webview_text():
@@ -202,6 +203,16 @@ result.textContent=getComputedStyle(document.querySelector('h1')).color==='rgb(0
     expect_page('RESOURCES OK')
     expect_page('OUTSIDE 404')
     shot('authorized-resources')
+    if int(ux.adb('shell', 'getprop', 'ro.build.version.sdk')) >= 30:
+        ux.open_tab_grid()
+        root, raw = ux.nodes()
+        states = [n.get('state-desc', '') for n in root.iter('node') if n.get('selected') == 'true']
+        assert any(states), 'Selected tab must expose its position to accessibility services'
+        assert '.local.pure-browser.invalid' not in raw, 'Tab accessibility exposes the virtual host'
+        (a.output / 'local-tab-accessibility.xml').write_text(raw, encoding='utf-8')
+        ux.adb('shell', 'input', 'keyevent', '4')
+        expect_page('RESOURCES OK')
+        record('Selected local tab exposes its accessibility state without the synthetic hostname')
     record('Manual More Tools selection survives recreation; real CSS, JS, image and encoded JSON path load; parent file stays inaccessible')
     ux.adb('shell', 'settings', 'put', 'system', 'font_scale', font)
     expect_page('RESOURCES OK')

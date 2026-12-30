@@ -1,5 +1,6 @@
 package com.purebrowser.network
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.webkit.WebView
 import androidx.webkit.ProxyConfig
@@ -39,12 +40,14 @@ class SecureDnsController(
         override fun supported(): Boolean = WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)
         override suspend fun address(): String? = withContext(Dispatchers.IO) { BrowserNetwork.proxyAddress() }
         override fun runningAddress(): String? = BrowserNetwork.runningProxyAddress()
+        @SuppressLint("RequiresFeature") // apply() only calls setOverride after platform.supported() checks PROXY_OVERRIDE.
         override fun setOverride(address: String, callback: () -> Unit) {
             ProxyController.getInstance().setProxyOverride(
                 ProxyConfig.Builder().addProxyRule(address).removeImplicitRules().build(),
                 context.mainExecutor,
             ) { callback() }
         }
+        @SuppressLint("RequiresFeature") // apply() only calls clearOverride after platform.supported() checks PROXY_OVERRIDE.
         override fun clearOverride(callback: () -> Unit) {
             ProxyController.getInstance().clearProxyOverride(context.mainExecutor) { callback() }
         }

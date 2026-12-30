@@ -5,7 +5,7 @@
 
 ## CI 与本地分工
 
-[CI](../.github/workflows/ci.yml) 在 `pull_request` 时先通过 `detect` 作业判断改动范围，纯文档 PR 仅执行 `docs-only` 快速校验；在 `main` 推送与手动触发时跳过范围检测，始终在 `ubuntu-24.04` 上执行完整发布门禁（快速检查、x86_64 Debug/androidTest 包、lint、clippy、未签名 Release 构建及 DEX / Rust JNI 库与源码指纹校验），并由 `release/gate.py` 强制校验。[跨平台 CI](../.github/workflows/cross-platform.yml) 独立在 `macos-15`（Apple Silicon，仅跑快速检查并跳过 NDK 下载）和 `windows-latest`（快速检查与 ARM64 Debug 包）上运行，于 `main` 非纯文档推送、涉及构建/脚本/工具链的 PR 或手动触发时执行，不阻塞正式版发布。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
+[CI](../.github/workflows/ci.yml) 在 `pull_request` 时先通过 `detect` 作业判断改动范围，纯文档 PR 仅执行 `docs-only` 快速校验；在 `main` 推送与手动触发时跳过范围检测，始终在 `ubuntu-24.04` 上执行完整发布门禁（快速检查、统计 Worker 测试、x86_64 Debug/androidTest 包、lint、clippy、未签名 Release 构建及 DEX / Rust JNI 库与源码指纹校验），并由 `release/gate.py` 强制校验。[跨平台 CI](../.github/workflows/cross-platform.yml) 独立在 `macos-15`（Apple Silicon，仅跑快速检查并跳过 NDK 下载）和 `windows-latest`（快速检查与 ARM64 Debug 包）上运行，于 `main` 非纯文档推送、涉及构建/脚本/工具链的 PR 或手动触发时执行，不阻塞正式版发布。报告和未签名 APK 附件保留 14 天，执行日志见对应 Actions 运行。
 
 0.27.0 过渡包与 0.99.0 接收包已完成发布并冻结于 `v0.27.0` 发行版，主分支不再构建过渡包或接收包。Linux CI 仅对当前正式版 `app-release-unsigned.apk` 执行 `verify_public_entry`、`require_source` 与 `verify_apk_libraries`，对照当前提交的构建输入摘要，检查包名版本、DEX、16 KiB ELF 对齐与 `lib/arm64-v8a/libbrowser_native.so`。`release/bridge.py` 仅保留 `--verify-frozen` 用于在普通正式版发布时核验从 `v0.27.0` 拉取的原样 `update.json`。
 `require_source` 同时核对最终 APK 的全部 `assets/` 条目：除来源资产外，公共生成例外只有 `build-source.json`、AGP 的 `dexopt/baseline.prof` 与 `dexopt/baseline.profm`。复制资产和计算工作区源码摘要时都需要有效的 Git 工作区。若 `git check-ignore` 返回 0（有匹配）或 1（无匹配）以外的状态，或 `app/src/main/assets` 下有被忽略的未跟踪文件，构建会中止。
@@ -16,6 +16,18 @@
 发布说明随发行流程维护：先在 Git 外准备公开变化正文，由 `release/prepare.py` 添加 APK 版本标题并生成附件，发布成功后归入[更新日志](changelog.md)。这样日志对应已经可下载的正式版本。
 实际验证结果保留在生成报告与日志中，交付时说明设备、覆盖范围和未通过项；证据要求见[测试指南](testing.md#证据失败与性能)。
 历史版本从 [GitHub Releases](https://github.com/Nobilta/pure-browser/releases)查阅。
+
+## 统计服务部署
+
+[统计 Worker](../cloudflare/telemetry) 与 APK 独立部署。协议字段变化先通过[本地验证](testing.md#匿名崩溃与版本统计)，再由服务维护者更新 Worker，核对后分发匹配的 APK。仅构建或测试 Android 应用无需 Cloudflare 凭据。
+
+1. 在 `cloudflare/telemetry/` 使用 Wrangler 4。核对 [wrangler.toml](../cloudflare/telemetry/wrangler.toml) 的账号所辖域名、`DB` 绑定、D1 名称及 ID。独立部署需换成自己的数据库与域名，并同步 `TelemetryManager.DEFAULT_ENDPOINT` 和三语 `telemetry_details_body`。先用 `wrangler d1 execute DB --local --file=schema.sql`、`wrangler d1 migrations apply DB --local` 与 `wrangler deploy --dry-run` 在本地检查。
+2. 首次部署由维护者创建 D1 并填写绑定。新库与旧库均在部署 Worker **之前**执行 `wrangler d1 execute DB --remote --file=schema.sql`，初始化 `telemetry_row_counts` 与触发器。确认 `daily`、`crash` 两行分别对应 `daily_stats` 和 `crash_groups` 的实际行数。缺少整个计数表时新版 Worker 无法写入。`schema.sql` 可重复执行，不改变已有主键。
+3. 执行 `wrangler deploy` 部署可同时处理两种主键的 Worker。首次配置或轮换管理凭据时运行 `wrangler secret put ADMIN_TOKEN` 并在提示处输入。该操作会立即发布新版本。凭据不写入配置、仓库、命令参数或 APK。未设置凭据时汇总接口拒绝访问。
+4. 已有旧主键的数据库须等旧 Worker 停止处理请求，用 `wrangler d1 migrations list DB --remote` 核对待执行的迁移，再用 `wrangler d1 migrations apply DB --remote` 应用 [0001_version_identity.sql](../cloudflare/telemetry/migrations/0001_version_identity.sql)。该迁移保留数据并重建主键、索引与触发器，版本名加入统计桶和异常组主键。旧库在迁移前对同码异名冲突返回 503。迁移完成后使用显式旧主键的 Worker 无法再写入，回退时须保留新版兼容写法。新库由 `schema.sql` 直接建立新版主键，无需为本次升级重建表。
+5. 核对目标域名的 `/health`，确认未认证的 `/admin/api/summary` 返回 401，再从 `/admin` 登录，检查汇总查询和 UTC 定时清理配置。用匹配候选包协议的测试数据各写入一次 `/v1/ping` 和 `/v1/crash`，核对 D1 增量，再清理本次测试数据。健康检查本身不访问数据库。旧文本协议请求会被拒绝，旧文本样本不展示。核查存量样本并按保留要求清理，勿把请求原文、IP 或管理凭据写入日志。
+
+命令参数参见 [D1 CLI](https://developers.cloudflare.com/d1/cli-commands/)、[Wrangler 部署命令](https://developers.cloudflare.com/workers/wrangler/commands/workers/)与 [Workers Secrets](https://developers.cloudflare.com/workers/configuration/secrets/)。
 
 ## 配置签名
 
@@ -106,6 +118,12 @@ python3 release/cnb.py verify-public
 | 旧包名，原 GitHub 仓库 | 每个新版 Release 附带原样的过渡版 `update.json`，指向固定 `v0.27.0` 下载 |
 | 新包名，CNB 优先 | 公开固定 `latest.json` 与具体版本 APK |
 | 新包名，GitHub 后备 | 最新稳定 Release、该版本 APK 和 `SHA256SUMS` |
+
+### IzzyOnDroid / F-Droid 元数据准备
+
+`app/build.gradle.kts` 的 `android.dependenciesInfo` 将 `includeInApk` 与 `includeInBundle` 设为 `false`，直接分发的 APK 不携带 Play 加密依赖清单块。
+
+Fastlane 商店元数据位于 `fastlane/metadata/android/` 的 `en-US/` 与 `zh-CN/`：`title.txt`、`short_description.txt`、`full_description.txt`、`changelogs/<newVersionCode>.txt`（当前版本对应 `118.txt`）、`images/icon.png`（432×432 PNG，按自适应图标前景／背景 VectorDrawable 图层离线绘制）与 `images/phoneScreenshots/`（复用 `docs/screenshots/en/` 与 `docs/screenshots/zh/` 的 8 张 PNG）。后续每次发版同步更新 `<newVersionCode>.txt` 变更说明与界面大改后的截图；该目录不随 Release 自动化脚本上传 GitHub，由 IzzyOnDroid 直接索引仓库或上架人员同步读取。`QUERY_ALL_PACKAGES` 权限在本仓库清单注释中有明确用途说明，上架该渠道时需按其审核要求单独核对政策。
 
 ## 发布步骤
 

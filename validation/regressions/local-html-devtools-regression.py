@@ -449,9 +449,10 @@ try:
     back()
     back()
     ux.tap('Refresh')
-    expect_page('SCRIPT AND CSS PASSED')
+    ux.expect('Refresh')
     devtools()
-    command("document.querySelector('#child').getAttribute('data-qa')+'|'+document.querySelector('#child').style.color", 'null|')
+    command("document.querySelector('#result').textContent+'|'+document.querySelector('#child').getAttribute('data-qa')+'|'+document.querySelector('#child').style.color",
+            'SCRIPT AND CSS PASSED|null|')
     record('Reload discards temporary DOM edits')
     command("var xmlNode=document.createElementNS('urn:pure:review','review-node');xmlNode.id='xml-review';xmlNode.textContent='XML element';document.body.prepend(xmlNode);typeof xmlNode.style", 'undefined')
     tool_tab('Elements')

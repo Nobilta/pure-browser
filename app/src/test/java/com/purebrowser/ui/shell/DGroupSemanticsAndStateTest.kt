@@ -322,20 +322,19 @@ class DGroupSemanticsAndStateTest {
                 sharedStorage = expected == ClearProfileCapability.SHARED_FALLBACK
                 pumpAll(controller.get())
                 assertEquals(1, nodesWithText(unmerged(controller.get()), str(R.string.clear_normal_history)).size)
-                assertEquals("Normal browsing history", str(R.string.clear_normal_history))
+                assertEquals("Browsing history", str(R.string.clear_normal_history))
                 assertEquals(1, nodesWithText(unmerged(controller.get()), str(R.string.clear_website_data)).size)
-                val normalNote = str(R.string.clear_scope_normal_note)
                 val isolatedNote = str(R.string.clear_scope_private_isolated_note)
                 val sharedNote = str(R.string.clear_scope_private_shared_note)
-                val presentNotes = listOf(normalNote, isolatedNote, sharedNote).filter { note ->
+                val presentNotes = listOf(isolatedNote, sharedNote).filter { note ->
                     nodesWithText(unmerged(controller.get()), note).isNotEmpty()
                 }
-                val expectedNote = when (expected) {
-                    ClearProfileCapability.NORMAL -> normalNote
-                    ClearProfileCapability.ISOLATED_PRIVATE -> isolatedNote
-                    ClearProfileCapability.SHARED_FALLBACK -> sharedNote
+                val expectedNotes = when (expected) {
+                    ClearProfileCapability.NORMAL -> emptyList()
+                    ClearProfileCapability.ISOLATED_PRIVATE -> listOf(isolatedNote)
+                    ClearProfileCapability.SHARED_FALLBACK -> listOf(sharedNote)
                 }
-                assertEquals(listOf(expectedNote), presentNotes)
+                assertEquals(expectedNotes, presentNotes)
                 val sharedWarningShown = nodesWithText(unmerged(controller.get()), str(R.string.clear_shared_warning)).isNotEmpty()
                 assertEquals(expected == ClearProfileCapability.SHARED_FALLBACK, sharedWarningShown)
             }
@@ -356,7 +355,6 @@ class DGroupSemanticsAndStateTest {
                 )
             }
             pumpAll(controller.get())
-            assertFalse(nodesWithText(unmerged(controller.get()), str(R.string.clear_scope_normal_note)).isNotEmpty())
             assertFalse(nodesWithText(unmerged(controller.get()), str(R.string.clear_scope_private_isolated_note)).isNotEmpty())
             assertEquals(1, nodesWithText(unmerged(controller.get()), str(R.string.clear_scope_private_shared_note)).size)
 
@@ -376,23 +374,22 @@ class DGroupSemanticsAndStateTest {
             return Resources(base.assets, base.displayMetrics, config).getString(id)
         }
         val locales = listOf(
-            Triple(Locale.ENGLISH, "Normal browsing history", listOf("normal-mode", "Normal mode")),
-            Triple(Locale.Builder().setLanguage("zh").setRegion("CN").build(), "普通浏览历史", listOf("普通模式")),
-            Triple(Locale.Builder().setLanguage("zh").setRegion("TW").build(), "一般瀏覽歷史", listOf("一般模式")),
+            Triple(Locale.ENGLISH, "Browsing history", listOf("normal-mode", "Normal mode")),
+            Triple(Locale.Builder().setLanguage("zh").setRegion("CN").build(), "浏览历史", listOf("普通模式")),
+            Triple(Locale.Builder().setLanguage("zh").setRegion("TW").build(), "瀏覽歷史", listOf("一般模式")),
         )
         for ((locale, expectedHistory, markers) in locales) {
             assertEquals(expectedHistory, localized(locale, R.string.clear_normal_history))
             val notes = listOf(
-                localized(locale, R.string.clear_scope_normal_note),
                 localized(locale, R.string.clear_scope_private_isolated_note),
                 localized(locale, R.string.clear_scope_private_shared_note),
             )
-            assertEquals(3, notes.toSet().size)
+            assertEquals(2, notes.toSet().size)
             notes.forEach { note -> assertTrue(note, markers.any { note.contains(it, ignoreCase = true) }) }
             // Isolated note must distinguish private session data and point to per-site settings; shared note explains session history.
-            assertTrue(notes[1], markers.any { notes[1].contains(it, ignoreCase = true) } && notes[1].length > notes[0].length)
-            assertTrue(notes[2], markers.any { notes[2].contains(it, ignoreCase = true) } && (notes[2].contains(localized(locale, R.string.incognito_badge), ignoreCase = true) ||
-                notes[2].contains("incognito", ignoreCase = true) || notes[2].contains("無痕") || notes[2].contains("无痕")))
+            assertTrue(notes[0], markers.any { notes[0].contains(it, ignoreCase = true) })
+            assertTrue(notes[1], markers.any { notes[1].contains(it, ignoreCase = true) } && (notes[1].contains(localized(locale, R.string.incognito_badge), ignoreCase = true) ||
+                notes[1].contains("incognito", ignoreCase = true) || notes[1].contains("無痕") || notes[1].contains("无痕")))
         }
     }
 

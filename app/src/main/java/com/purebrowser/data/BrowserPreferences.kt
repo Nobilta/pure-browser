@@ -37,6 +37,10 @@ data class BrowserPreferences(
      * never restores private tabs or cookies.
      */
     val incognitoEnabled: Boolean = false,
+    /** Local bookmark matches in the omnibar suggestions dropdown. */
+    val bookmarkSuggestionsEnabled: Boolean = true,
+    /** Local normal-mode browsing history matches in the omnibar suggestions dropdown. */
+    val historySuggestionsEnabled: Boolean = true,
     /** Online search suggestions in normal mode; the input is sent to the current engine. */
     val searchSuggestionsEnabled: Boolean = true,
     /**
@@ -47,6 +51,11 @@ data class BrowserPreferences(
     /** Clear ordinary browsing data when the user explicitly exits. */
     val clearOnExit: Boolean = false,
     val clearScope: ClearDataRequest = ClearDataRequest(),
+    /**
+     * Preselected on first use. Reporting starts only after setup in a normal foreground window.
+     * Existing explicit choices survive upgrades and settings imports that omit this key.
+     */
+    val crashAndStatsEnabled: Boolean = true,
     /** Global cap; per-site permission cannot override it. */
     val blockThirdPartyCookies: Boolean = false,
     /**
@@ -90,10 +99,13 @@ class BrowserPreferencesRepository(context: Context) {
         pullToRefresh = prefs.getBoolean("pull_to_refresh", false),
         autoCheckUpdates = prefs.getBoolean("auto_check_updates", true),
         incognitoEnabled = prefs.getBoolean("incognito_enabled", false),
+        bookmarkSuggestionsEnabled = prefs.getBoolean("bookmark_suggestions_enabled", true),
+        historySuggestionsEnabled = prefs.getBoolean("history_suggestions_enabled", true),
         searchSuggestionsEnabled = prefs.getBoolean("search_suggestions_enabled", true),
         privateSearchSuggestionsEnabled = prefs.getBoolean("private_search_suggestions_enabled", false),
         clearScope = scope ?: ClearDataRequest(emptySet()),
         clearOnExit = scope != null && prefs.getBoolean("clear_on_exit", false),
+        crashAndStatsEnabled = prefs.getBoolean("crash_and_stats_enabled", true),
         blockThirdPartyCookies = prefs.getBoolean("block_third_party_cookies", false),
         browserFullscreenEnabled = prefs.getBoolean("browser_fullscreen_enabled", false),
         theme = runCatching { ThemeMode.valueOf(prefs.getString("theme", "SYSTEM").orEmpty()) }
@@ -217,6 +229,12 @@ class BrowserPreferencesRepository(context: Context) {
             pullToRefresh = changed(base.pullToRefresh, target.pullToRefresh, current.pullToRefresh),
             autoCheckUpdates = changed(base.autoCheckUpdates, target.autoCheckUpdates, current.autoCheckUpdates),
             incognitoEnabled = changed(base.incognitoEnabled, target.incognitoEnabled, current.incognitoEnabled),
+            bookmarkSuggestionsEnabled = changed(
+                base.bookmarkSuggestionsEnabled, target.bookmarkSuggestionsEnabled, current.bookmarkSuggestionsEnabled,
+            ),
+            historySuggestionsEnabled = changed(
+                base.historySuggestionsEnabled, target.historySuggestionsEnabled, current.historySuggestionsEnabled,
+            ),
             searchSuggestionsEnabled = changed(
                 base.searchSuggestionsEnabled, target.searchSuggestionsEnabled, current.searchSuggestionsEnabled,
             ),
@@ -226,6 +244,9 @@ class BrowserPreferencesRepository(context: Context) {
             ),
             clearScope = changed(base.clearScope, target.clearScope, current.clearScope),
             clearOnExit = changed(base.clearOnExit, target.clearOnExit, current.clearOnExit),
+            crashAndStatsEnabled = changed(
+                base.crashAndStatsEnabled, target.crashAndStatsEnabled, current.crashAndStatsEnabled,
+            ),
             blockThirdPartyCookies = changed(base.blockThirdPartyCookies, target.blockThirdPartyCookies, current.blockThirdPartyCookies),
             browserFullscreenEnabled = changed(
                 base.browserFullscreenEnabled, target.browserFullscreenEnabled, current.browserFullscreenEnabled,
@@ -276,12 +297,15 @@ class BrowserPreferencesRepository(context: Context) {
             put("pull_to_refresh", value.pullToRefresh)
             put("auto_check_updates", value.autoCheckUpdates)
             put("incognito_enabled", value.incognitoEnabled)
+            put("bookmark_suggestions_enabled", value.bookmarkSuggestionsEnabled)
+            put("history_suggestions_enabled", value.historySuggestionsEnabled)
             put("search_suggestions_enabled", value.searchSuggestionsEnabled)
             put("private_search_suggestions_enabled", value.privateSearchSuggestionsEnabled)
             if (!preserveDamagedClearScope) {
                 put("clear_on_exit", clearOnExit)
                 put("clear_scope", value.clearScope.toJson().toString())
             }
+            put("crash_and_stats_enabled", value.crashAndStatsEnabled)
             put("block_third_party_cookies", value.blockThirdPartyCookies)
             put("browser_fullscreen_enabled", value.browserFullscreenEnabled)
             put("theme", value.theme.name)

@@ -171,7 +171,7 @@ pub fn parse(input: &str) -> Result<Import, &'static str> {
             let url = url.trim();
             if url.encode_utf16().count() > 8_192
                 || !crate::is_valid_http_url(url)
-                || !seen.insert(url.to_owned())
+                || !seen.insert((stack.last().copied().unwrap_or(0), url.to_owned()))
             {
                 skipped += 1;
                 continue;
@@ -413,6 +413,31 @@ mod tests {
             }]
         );
         assert_eq!(result.skipped, 4);
+    }
+    #[test]
+    fn skips_local_html_hosts_before_the_bookmark_limit() {
+        let mut html = String::from(
+            r#"<a href="https://temp.LOCAL.pure-browser.invalid:443/file.html">Local</a>
+               <a href="https://site.test/temp.local.pure-browser.invalid">Web</a>"#,
+        );
+        for i in 1..MAX_BOOKMARKS {
+            html.push_str(&format!("<a href=https://site.test/{i}>Page</a>"));
+        }
+        let result = parse(&html).unwrap();
+        assert_eq!(result.skipped, 1);
+        assert_eq!(result.entries.len(), MAX_BOOKMARKS);
+        assert_eq!(result.entries[0].title, "Web");
+    }
+
+    #[test]
+    fn keeps_the_same_url_in_distinct_folders() {
+        let result = parse(
+            r#"<DL><DT><H3>First</H3><DL><DT><A HREF="https://site.test">A</A></DL>
+        <DT><H3>Second</H3><DL><DT><A HREF="https://site.test">B</A></DL></DL>"#,
+        )
+        .unwrap();
+        assert_eq!(result.entries.len(), 2);
+        assert_ne!(result.entries[0].folder_id, result.entries[1].folder_id);
     }
     #[test]
     fn ignores_comments_script_style_and_unclosed_anchors() {

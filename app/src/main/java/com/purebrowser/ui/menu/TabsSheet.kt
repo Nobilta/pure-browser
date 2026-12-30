@@ -188,10 +188,13 @@ fun TabsSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             itemsIndexed(filtered, key = { _, item -> item.tab.id }) { _, item ->
+                val textResources = com.purebrowser.ui.shell.localizedResources()
+                val tabPosition = tabs.indexOfFirst { it.id == item.tab.id }.let { if (it >= 0) it + 1 else 1 }
                 val tab = item.tab
                 TabGridCard(
                     modifier = userItemMotion(),
                     content = item,
+                    positionDescription = textResources.getString(R.string.tab_position_index, tabPosition, tabs.size),
                     isSelected = tab.id == currentId,
                     onSelect = { onSelectTab(tab.id) },
                     onClose = { onCloseTab(tab.id) },
@@ -216,6 +219,7 @@ private data class TabCardContent(
 private fun TabGridCard(
     modifier: Modifier = Modifier,
     content: TabCardContent,
+    positionDescription: String = "",
     isSelected: Boolean,
     onSelect: () -> Unit,
     onClose: () -> Unit,
@@ -290,7 +294,11 @@ private fun TabGridCard(
                     )
                     .semantics {
                         selected = isSelected
-                        if (pinnedState != null) stateDescription = pinnedState
+                        val tabHost = if (content.isLocalFile) "" else UrlUtils.hostOf(content.url).orEmpty()
+                        val combinedState = listOf(positionDescription, tabHost, pinnedState.orEmpty())
+                            .filter { it.isNotBlank() }
+                            .joinToString(", ")
+                        if (combinedState.isNotEmpty()) stateDescription = combinedState
                     },
             ) {
                 Column(Modifier.fillMaxWidth().padding(4.dp)) {

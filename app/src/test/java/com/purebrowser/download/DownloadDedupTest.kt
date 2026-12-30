@@ -376,6 +376,147 @@ class DownloadDedupTest {
         assertEquals(1, handler.downloads.value.count { it.url == url() })
     }
 
+    @Test fun returningFromSpecificAppOffersConfirmationWithoutRepeatingAutomaticLaunch() {
+        var launches = 0
+        fun click() = coordinator.submitDirectExternal(request(url()), recipient = "app") { launches++; true }
+        click()
+        assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, click())
+        assertNull(coordinator.pending.value)
+        coordinator.onBrowserResumed()
+        assertTrue(click() is DownloadRequestCoordinator.SubmitResult.Confirm)
+        assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, click())
+        val retry = requireNotNull(coordinator.pending.value).request
+        assertEquals(1, launches)
+        assertTrue(coordinator.launchPendingExternally(retry, retry.filename) { launches++; true })
+        assertEquals(2, launches)
+        assertNull(coordinator.pending.value)
+        coordinator.onBrowserResumed()
+        click()
+        coordinator.rejectPending()
+        assertTrue(click() is DownloadRequestCoordinator.SubmitResult.Intercepted)
+        assertEquals(2, launches)
+    }
+
+    @Test fun returningFromChooserAllowsTheSameLinkAgain() {
+        var launches = 0
+        fun click() = coordinator.submitDirectExternal(request(url()), chooser = true) { launches++; true }
+        click()
+        assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, click())
+        coordinator.onChooserReturned()
+        click()
+        assertEquals(2, launches)
+    }
+
+    @Test fun changingRecipientAndImmediateChooserReturnAllowAnotherHandoff() {
+        val launches = mutableListOf<String>()
+        fun submit(recipient: String, chooser: Boolean = false) =
+            coordinator.submitDirectExternal(request(url()), chooser = chooser, recipient = recipient) {
+                launches += recipient
+                if (chooser) coordinator.onChooserReturned()
+                true
+            }
+        submit("first")
+        submit("first")
+        submit("second")
+        submit("chooser", true)
+        assertEquals(listOf("first", "second", "chooser"), launches)
+        coordinator.startDocument("initial")
+        submit("chooser", true)
+        assertEquals(4, launches.size)
+    }
+
+    @Test fun aSecondLinkCannotReplaceTheOpenSystemChooser() {
+        val launches = mutableListOf<String>()
+        fun click(suffix: String) = coordinator.submitDirectExternal(request(url(suffix)), chooser = true) {
+            launches += it.url
+            true
+        }
+        click("?first")
+        click("?second")
+        assertEquals(listOf(url("?first")), launches)
+        coordinator.onChooserReturned()
+        click("?first")
+        coordinator.startDocument("initial")
+        click("?second")
+        assertEquals(listOf(url("?first"), url("?first")), launches)
+        coordinator.onChooserReturned()
+        click("?second")
+        assertEquals(url("?second"), launches.last())
+    }
+
+    @Test fun directExternalHandoffsDeduplicateWithinOneDocumentWithoutSpendingExtraBudget() {
+        val launches = mutableListOf<String>()
+        fun submit(suffix: String) = coordinator.submitDirectExternal(request(url(suffix))) {
+            launches += it.url
+            true
+        }
+        assertTrue(submit("#first") is DownloadRequestCoordinator.SubmitResult.Confirm)
+        repeat(4) { assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, submit("#repeat")) }
+        assertTrue(submit("?next=1") is DownloadRequestCoordinator.SubmitResult.Confirm)
+        assertTrue(submit("?next=2") is DownloadRequestCoordinator.SubmitResult.Confirm)
+        assertTrue(submit("?next=3") is DownloadRequestCoordinator.SubmitResult.Intercepted)
+        assertEquals(3, launches.size)
+        assertTrue(coordinator.submitFromUser(request(url())) is DownloadRequestCoordinator.SubmitResult.Confirm)
+        coordinator.rejectPending()
+        coordinator.selectTab("other")
+        assertTrue(submit("") is DownloadRequestCoordinator.SubmitResult.Confirm)
+        coordinator.selectTab("initial")
+        assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, submit(""))
+        coordinator.startDocument("initial")
+        assertTrue(submit("") is DownloadRequestCoordinator.SubmitResult.Confirm)
+        assertEquals(5, launches.size)
+    }
+
+    @Test fun backgroundingBeforeMetadataIsReadyKeepsTheRequestForItsPage() {
+        lateinit var completeMetadata: () -> Unit
+        coordinator = DownloadRequestCoordinator(handler) { completeMetadata = it }
+        val original = request(url())
+        var resumed = true
+        var launches = 0
+        coordinator.submitDirectExternal(original, canLaunch = { resumed }) {
+            launches++
+            true
+        }
+        resumed = false
+        completeMetadata()
+        assertEquals(0, launches)
+        assertSame(original, coordinator.pending.value?.request)
+        coordinator.selectTab("other")
+        assertNull(coordinator.pending.value)
+        coordinator.selectTab("initial")
+        assertSame(original, coordinator.pending.value?.request)
+    }
+
+    @Test fun directDispatchHonorsRestoredCopiesAndDoesNotLaunchBehindAnotherTab() {
+        seedCompleted()
+        val waiting = mutableListOf<() -> Unit>()
+        coordinator = DownloadRequestCoordinator(handler) { waiting += it }
+        fun submit(target: String) = coordinator.submitDirectExternal(request(target)) { error("Unexpected launch") }
+        submit(url())
+        assertEquals(DownloadRequestCoordinator.SubmitResult.Suppressed, submit(url()))
+        waiting.removeAt(0).invoke()
+        assertTrue(coordinator.pending.value!!.isNewCopy)
+        coordinator.rejectPending()
+        submit(url("?background"))
+        coordinator.selectTab("other")
+        waiting.removeAt(0).invoke()
+        assertNull(coordinator.pending.value)
+        coordinator.selectTab("initial")
+        assertEquals(url("?background"), coordinator.pending.value!!.request.url)
+        coordinator.rejectPending()
+        submit(url("?navigated"))
+        coordinator.startDocument("initial")
+        waiting.removeAt(0).invoke()
+        assertNull(coordinator.pending.value)
+    }
+
+    @Test fun directDispatchOffersDuplicatePromptForUnfinishedBuiltInTask() = runBlocking {
+        val id = (handler.enqueueOrGetExisting(url(), null, null, null) as DownloadHandler.EnqueueOutcome.Started).id
+        awaitDownloading(id)
+        coordinator.submitDirectExternal(request(url())) { error("An active task must prompt") }
+        assertTrue(coordinator.pending.value!!.isDuplicate)
+    }
+
     @Test fun cancellingNeverSuppressesLaterRequestsForTheSameUrl() {
         assertTrue(coordinator.submit(request(url())) is DownloadRequestCoordinator.SubmitResult.Confirm)
         coordinator.rejectPending()

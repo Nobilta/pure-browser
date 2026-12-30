@@ -2,6 +2,8 @@ package com.purebrowser.ui.download
 
 import android.app.Application
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.net.Uri
 import android.os.Looper
 import android.view.View
@@ -16,6 +18,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.text.AnnotatedString
 import com.purebrowser.R
 import com.purebrowser.download.DownloadDestinationMode
 import com.purebrowser.download.DownloadHandler
@@ -54,6 +57,30 @@ import org.robolectric.shadows.ShadowDialog
 @Config(sdk = [34], application = Application::class, qualifiers = "w360dp-h900dp-mdpi")
 class DownloadConfirmDirectoryTest {
     private val folderError = R.string.ui_unable_to_keep_write_access_to_this_folder
+
+    @Test fun threeDownloadActionsLeaveFilenameEditableWhenKeyboardShrinksDialog() = ui { fixture ->
+        var handedOff: String? = null
+        fixture.render(DownloadSettings(destinationMode = DownloadDestinationMode.SYSTEM_DOWNLOADS)) { name, chooser ->
+            assertTrue(chooser)
+            handedOff = name
+        }
+        fixture.await { fixture.selectionDone() }
+        val actions = listOf(R.string.download_confirm_action, R.string.download_use_external, R.string.action_cancel)
+        actions.forEach { id ->
+            val bounds = fixture.clickableText(fixture.string(id)).boundsInRoot
+            assertTrue("Clipped action ${fixture.string(id)}: $bounds", bounds.height >= 48f)
+        }
+        fun filename() = fixture.nodes().single { it.config.contains(SemanticsActions.SetText) }
+        assertTrue(filename().config[SemanticsActions.RequestFocus].action!!.invoke())
+        fixture.limitDialogHeight(192)
+        assertTrue("Filename hidden: ${filename().boundsInRoot}", filename().boundsInRoot.height >= 48f)
+        assertTrue(filename().config[SemanticsProperties.Focused])
+        assertTrue(filename().config[SemanticsActions.SetText].action!!.invoke(AnnotatedString("edited.bin")))
+        fixture.frame()
+        actions.forEach { id -> fixture.scrollAndClick(fixture.string(id)) }
+        assertNotNull(fixture.confirmed)
+        assertEquals("edited.bin", handedOff)
+    }
 
     @Test fun expiredCustomGrantDoesNotShowFolderErrorWhileSystemDownloadsIsSelected() = ui { fixture ->
         val tree = Uri.parse("content://provider/tree/primary%3AFilms")
@@ -179,22 +206,60 @@ class DownloadConfirmDirectoryTest {
                 .commit()
         }
 
-        fun render(settings: DownloadSettings) {
+        fun render(settings: DownloadSettings, onExternalDownload: ((String, Boolean) -> Unit)? = null) {
             view.setContent {
                 PureBrowserTheme {
                     DownloadConfirmDialog(request = request, isNewCopy = false, settings = settings,
-                        directory = selection, onConfirm = { _, _, destination -> confirmed = destination }, onCancel = {})
+                        directory = selection, onConfirm = { _, _, destination -> confirmed = destination },
+                        onCancel = {}, onExternalDownload = onExternalDownload)
                 }
             }
             activity.setContentView(view)
             frame()
         }
 
-        fun clickText(text: String) {
+        fun clickableText(text: String): SemanticsNode {
             val node = nodes().firstOrNull { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == text } == true }
                 ?: throw AssertionError("Missing text: $text")
-            val clickable = generateSequence(node) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
-            clickable.config[SemanticsActions.OnClick].action!!.invoke()
+            return generateSequence(node) { it.parent }.first { it.config.contains(SemanticsActions.OnClick) }
+        }
+
+        fun clickText(text: String) {
+            clickableText(text).config[SemanticsActions.OnClick].action!!.invoke()
+            frame()
+        }
+
+        private var dialogHeight: Int? = null
+
+        fun limitDialogHeight(height: Int) {
+            dialogHeight = height
+            ShadowDialog.getLatestDialog().window!!.setLayout(360, height)
+            frame()
+        }
+
+        fun scrollAndClick(label: String) {
+            val button = clickableText(label)
+            val scroll = generateSequence(button) { it.parent }.first { it.config.contains(SemanticsActions.ScrollBy) }
+            val range = scroll.config[SemanticsProperties.VerticalScrollAxisRange]
+            assertTrue(range.maxValue() > 0f)
+            val dy = button.positionInRoot.y + button.size.height / 2f - scroll.boundsInRoot.center.y
+            assertTrue(scroll.config[SemanticsActions.ScrollBy].action!!.invoke(0f, dy))
+            // ScrollBy animates on the Android frame clock as well as the test recomposer.
+            repeat(60) {
+                scheduler.advanceTimeBy(16)
+                shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofMillis(16))
+                frame()
+            }
+            // Compose defers scroll placement to draw. Measuring a same-sized decor alone
+            // can leave the semantics bounds at the pre-scroll coordinates in Robolectric.
+            val decor = ShadowDialog.getLatestDialog().window!!.decorView
+            val bitmap = Bitmap.createBitmap(decor.width, decor.height, Bitmap.Config.ARGB_8888)
+            try { decor.draw(Canvas(bitmap)) } finally { bitmap.recycle() }
+            val target = clickableText(label)
+            val bounds = target.boundsInRoot
+            assertTrue("Clipped $label: $bounds at ${target.positionInRoot}, viewport ${scroll.boundsInRoot}, " +
+                "scroll ${range.value()}/${range.maxValue()}, dy=$dy", bounds.height >= 48f)
+            assertTrue(target.config[SemanticsActions.OnClick].action!!.invoke())
             frame()
         }
 
@@ -245,6 +310,14 @@ class DownloadConfirmDirectoryTest {
             view.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY))
             view.layout(0, 0, 360, 900)
+            dialogHeight?.let { height ->
+                // Constrain the actual dialog window, independent of the Activity's size.
+                val decor = ShadowDialog.getLatestDialog().window!!.decorView
+                decor.forceLayout()
+                decor.measure(View.MeasureSpec.makeMeasureSpec(360, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY))
+                decor.layout(0, 0, 360, height)
+            }
         }
 
         fun nodes(): List<SemanticsNode> {

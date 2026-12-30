@@ -25,6 +25,7 @@ import com.purebrowser.site.SiteSettingsRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
@@ -140,12 +141,52 @@ class SettingsTransfer(
 ) {
     private val appContext = context.applicationContext
 
+    internal class ImportInProgress : IllegalStateException("Import in progress")
+
     companion object {
         private const val TAG = "SettingsTransfer"
         private val MIGRATION_GROUPS = listOf("library", "shortcuts", "scripts", "preferences", "tabs", "downloadRecords", "language")
 
         /** One import at a time, across every SettingsTransfer instance. */
         private val importLock = Mutex()
+        // A confirmed import waits for a cloud write that already owns the library.
+        private val libraryLock = Mutex()
+        @Volatile internal var importGeneration = 0L
+            private set
+        internal val importing get() = importLock.isLocked
+
+        internal suspend fun <T : Any> withCloudLibrary(afterUpload: Boolean = false, action: suspend () -> T): T {
+            // A completed remote write needs its identity mapping even after a settings-only import.
+            // The caller verifies the library revision and target while holding this same lock.
+            if (afterUpload) return libraryLock.withLock { action() }
+            val generation = importGeneration
+            if (importLock.isLocked) throw ImportInProgress()
+            return libraryLock.withLock {
+                if (importLock.isLocked || importGeneration != generation) throw ImportInProgress()
+                action()
+            }
+        }
+
+        internal suspend fun <T : Any> tryWithCloudLibrary(action: suspend () -> T): T? {
+            if (importLock.isLocked || !libraryLock.tryLock()) return null
+            return try { action() } finally { libraryLock.unlock() }
+        }
+    }
+
+    /** Only persisted normal tabs can be read by a job without a window. Absent is not empty. */
+    internal suspend fun collectScheduledBackup(version: String): MigrationExport {
+        if (!HomeRepository(appContext).loadSettings().restoreLastSession) {
+            return collectMigration(version, android.os.Bundle(), partial = true,
+                selectedGroups = SettingsBackup.ALL_GROUPS.toSet() - "tabs").also {
+                check(it.failedGroups.isEmpty() && it.backup.missingGroups == listOf("tabs"))
+            }
+        }
+        val prefs = appContext.getSharedPreferences("normal_tabs", Context.MODE_PRIVATE).all
+        val tabs = android.os.Bundle().apply {
+            putString("tabs", requireNotNull(prefs["tabs"] as? String))
+            putInt("current", requireNotNull(prefs["current"] as? Int))
+        }
+        return collectMigration(version, tabs)
     }
 
     /**
@@ -347,10 +388,13 @@ class SettingsTransfer(
                     dohDomains = value.secureDns.domains,
                     autoCheckUpdates = value.autoCheckUpdates,
                     incognitoEnabled = value.incognitoEnabled,
+                    bookmarkSuggestionsEnabled = value.bookmarkSuggestionsEnabled,
+                    historySuggestionsEnabled = value.historySuggestionsEnabled,
                     searchSuggestionsEnabled = value.searchSuggestionsEnabled,
                     privateSearchSuggestionsEnabled = value.privateSearchSuggestionsEnabled,
                     clearOnExit = value.clearOnExit,
                     clearScope = value.clearScope,
+                    crashAndStatsEnabled = value.crashAndStatsEnabled,
                     blockThirdPartyCookies = value.blockThirdPartyCookies,
                     browserFullscreenEnabled = value.browserFullscreenEnabled,
                     video = BackupVideo(
@@ -384,6 +428,14 @@ class SettingsTransfer(
                     directoryModeHint = value.destinationMode.name,
                     maxConcurrentDownloads = value.maxConcurrentDownloads,
                     speedLimitKib = value.speedLimitKib,
+                    externalMode = value.externalMode.name,
+                    externalPackageName = value.externalPackageName,
+                    externalActivityName = value.externalActivityName,
+                    externalAppLabel = value.externalAppLabel,
+                    externalProtocol = value.externalProtocol.name,
+                    externalSkipConfirm = value.externalSkipConfirm,
+                    externalPassHeaders = value.externalPassHeaders,
+                    externalPassCookies = value.externalPassCookies,
                 ) },
                 filtering = filterSnapshot?.let { snapshot ->
                     val subscriptions = snapshot.subscriptions
@@ -533,33 +585,36 @@ class SettingsTransfer(
                 rejectedBeforeWrite = true, importBusy = true,
                 displayApplied = emptyList(), displayFailed = displayGroups(carried, backup))
         }
-        try {
-            // Validation runs on IO with the writes. It reads the search engine store, which may
-            // still have to reach disk, and the caller is a process-scoped coroutine on the main
-            // dispatcher — see App.runSettingsImport.
-            return withContext(NonCancellable + Dispatchers.IO) {
-                // Nothing is written until every group passes validation: a file with a good
-                // browser group and a bad search template must not apply half of itself.
-                val invalid = validateForApply(backup) + if (backup.passwords != null && passwords == null) listOf("passwords") else emptyList()
-                if (invalid.isNotEmpty()) {
-                    // Nothing was written, so every group the file carries is still unmigrated.
-                    ApplyResult(applied = emptyList(), failed = invalid,
-                        unmigrated = importGroups(backup, passwords != null || backup.passwords != null),
-                        rejectedBeforeWrite = true,
-                        displayApplied = emptyList(), displayFailed = displayGroups(invalid, backup))
-                } else {
-                    // Once a file has been validated its groups are written to completion, even if
-                    // the caller's scope is cancelled: cancellation is observed at the first
-                    // suspension point inside a group, which is after earlier groups have
-                    // committed, and the caller then never receives an ApplyResult to explain what
-                    // happened. Finishing is only safe because the repositories this writes through
-                    // outlive the caller — see App.bookmarks — and because the lock above
-                    // serialises imports.
-                    applyValidated(backup, passwords)
-                }
+        return try {
+            libraryLock.withLock {
+                try {
+                    validateAndApply(backup, passwords)
+                } finally { importGeneration++ }
             }
-        } finally {
-            importLock.unlock()
+        } finally { importLock.unlock() }
+    }
+
+    private suspend fun validateAndApply(
+        backup: SettingsBackup, passwords: com.purebrowser.password.PasswordStore.PreparedImport?,
+    ): ApplyResult = withContext(NonCancellable + Dispatchers.IO) {
+        // Nothing is written until every group passes validation: a file with a good
+        // browser group and a bad search template must not apply half of itself.
+        val invalid = validateForApply(backup) + if (backup.passwords != null && passwords == null) listOf("passwords") else emptyList()
+        if (invalid.isNotEmpty()) {
+            // Nothing was written, so every group the file carries is still unmigrated.
+            ApplyResult(applied = emptyList(), failed = invalid,
+                unmigrated = importGroups(backup, passwords != null || backup.passwords != null),
+                rejectedBeforeWrite = true,
+                displayApplied = emptyList(), displayFailed = displayGroups(invalid, backup))
+        } else {
+            // Once a file has been validated its groups are written to completion, even if
+            // the caller's scope is cancelled: cancellation is observed at the first
+            // suspension point inside a group, which is after earlier groups have
+            // committed, and the caller then never receives an ApplyResult to explain what
+            // happened. Finishing is only safe because the repositories this writes through
+            // outlive the caller — see App.bookmarks — and because the lock above
+            // serialises imports.
+            applyValidated(backup, passwords)
         }
     }
 
@@ -599,6 +654,8 @@ class SettingsTransfer(
                     browser.dohProvider?.let { next = next.copy(secureDns = next.secureDns.copy(provider = com.purebrowser.network.SecureDnsProvider.valueOf(it))) }
                     browser.autoCheckUpdates?.let { next = next.copy(autoCheckUpdates = it) }
                     browser.incognitoEnabled?.let { next = next.copy(incognitoEnabled = it) }
+                    browser.bookmarkSuggestionsEnabled?.let { next = next.copy(bookmarkSuggestionsEnabled = it) }
+                    browser.historySuggestionsEnabled?.let { next = next.copy(historySuggestionsEnabled = it) }
                     browser.searchSuggestionsEnabled?.let { next = next.copy(searchSuggestionsEnabled = it) }
                     browser.privateSearchSuggestionsEnabled?.let { next = next.copy(privateSearchSuggestionsEnabled = it) }
                     browser.clearOnExit?.let { enabled ->
@@ -607,6 +664,7 @@ class SettingsTransfer(
                         next = next.copy(clearOnExit = enabled, clearScope = legacyScope)
                     }
                     browser.clearScope?.let { next = next.copy(clearScope = it) }
+                    browser.crashAndStatsEnabled?.let { next = next.copy(crashAndStatsEnabled = it) }
                     browser.blockThirdPartyCookies?.let { next = next.copy(blockThirdPartyCookies = it) }
                     browser.browserFullscreenEnabled?.let { next = next.copy(browserFullscreenEnabled = it) }
                     browser.video?.let { video ->
@@ -652,6 +710,14 @@ class SettingsTransfer(
                     downloads.threadCount, downloads.unmeteredOnly,
                     downloads.directoryModeHint == DownloadDestinationMode.SYSTEM_DOWNLOADS.name,
                     downloads.maxConcurrentDownloads, downloads.speedLimitKib,
+                    externalMode = downloads.externalMode,
+                    externalPackageName = downloads.externalPackageName,
+                    externalActivityName = downloads.externalActivityName,
+                    externalAppLabel = downloads.externalAppLabel,
+                    externalProtocol = downloads.externalProtocol,
+                    externalSkipConfirm = downloads.externalSkipConfirm,
+                    externalPassHeaders = downloads.externalPassHeaders,
+                    externalPassCookies = downloads.externalPassCookies,
                 )
             }.onSuccess { applied += "downloads" }.onFailure { noteFailure("downloads", it) }
         }
@@ -760,10 +826,17 @@ class SettingsTransfer(
                 try { action(); applied += group }
                 catch (error: Exception) { noteFailure(group, error) }
             }
-            restore("library") { LibraryBackup.restore(appContext, data.library) }
+            restore("library") {
+                com.purebrowser.cloud.CloudSyncCoordinator.saveMutex.withLock {
+                    LibraryBackup.restore(appContext, data.library)
+                }
+            }
             restore("shortcuts") { HomeRepository(appContext).importShortcuts(data.shortcuts) }
             restore("scripts") { app.userScripts.importScripts(data.scripts) }
-            restore("preferences") { BrowserMigrationCodec.restorePreferences(appContext, data) }
+            restore("preferences") {
+                BrowserMigrationCodec.restorePreferences(appContext, data,
+                    hasTelemetryChoice = settings.browser?.crashAndStatsEnabled != null && "browser" in applied)
+            }
             restore("tabs") { importedTabs = BrowserMigrationCodec.restoreTabs(appContext, data) }
             restore("downloadRecords") { app.downloadHandler.importRecords(data.downloads) }
             if ("language" !in missing) {

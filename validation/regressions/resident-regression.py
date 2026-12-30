@@ -31,11 +31,11 @@ def main():
             if last and condition(last): return last
             time.sleep(.3)
         raise AssertionError((key, name, last))
-    def tabs():
-        root, _ = ux.nodes()
-        prefixes = [d['tabs_count'].split('%1$d')[0] for d in ux._translations]
-        button = next(n for n in root.iter('node') if ux.visible(n) and any(n.get('content-desc','').startswith(p) for p in prefixes))
-        ux.tap_node(button)
+    def new_tab():
+        expected = ux.tab_count() + 1
+        ux.adb('shell','input','keycombination','113','48')  # Ctrl+T
+        ux.tab_count(expected=expected)
+
     def fixture_tap(label, target, name='A'):
         url = base + 'resident-fixture.html?case=' + key + '&name=' + name
         if name == 'A': url += '#step1'
@@ -50,13 +50,12 @@ def main():
         wait('A',lambda r:r['spa']==1 and not r['paused'] and r['time']>0)
         web_tap('Scroll article')
         before = wait('A',lambda r:r['scroll']>=1000)
-        ux.adb('shell','input','keycombination','113','48')  # Ctrl+T
-        time.sleep(.7)
+        new_tab()
         ux.launch(base+'resident-fixture.html?case='+key+'&name=B')
         wait('B',lambda r:r['ready']=='complete')
         # The tab list no longer labels residency; the document comparison below is what
         # actually proves the page was retained.
-        tabs(); ux.tap('Resident A')
+        ux.open_tab_grid(); ux.tap('Resident A')
         switched = time.time()
         after = wait('A',lambda r:r['ready']=='complete',since=switched)
         for field in ('token','started','draft','spa','state'):
@@ -109,7 +108,7 @@ def main():
         opened = time.time()
         fixture_tap('Open popup child', 'popup')
         wait('Popup', lambda r: r['ready'] == 'complete', since=opened)
-        tabs()
+        ux.open_tab_grid()
         root, _ = ux.nodes()
         rows = [n for n in root.iter('node') if ux.match(n, 'Resident Popup') is not None and ux.match(n, 'Close tab') is not None]
         row = min(rows, key=lambda n: len(list(n.iter('node'))))
@@ -163,11 +162,11 @@ def main():
         loading_tabs = {}
         for finish_in_background in (True, False):
             name = 'LoadBehind' if finish_in_background else 'ReturnEarly'
-            ux.adb('shell','input','keycombination','113','48')
+            new_tab()
             ux.launch(base+'resident-fixture.html?case='+key+'&name='+name+'&hold=1')
             pending = wait(name, lambda r: r['ready'] != 'complete')
             wait(name+'-requested', lambda r: True)
-            ux.adb('shell','input','keycombination','113','48')
+            new_tab()
             other = name + 'Foreground'
             ux.launch(base+'resident-fixture.html?case='+key+'&name='+other)
             wait(other, lambda r: r['ready']=='complete' and r['visible'])
@@ -180,7 +179,7 @@ def main():
                 release_asset(name)
                 completed = wait(name+'-loaded', lambda r: r['ready']=='complete', since=released_at)
                 assert ux.match(ux.web_view(), title) is not None, 'Wrong foreground after loading ' + name
-            tabs()
+            ux.open_tab_grid()
             ux.tap('Resident '+name)
             if not finish_in_background:
                 still_pending = wait(name, lambda r: r['visible'] and r['ready'] != 'complete', since=time.time())

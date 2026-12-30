@@ -53,14 +53,14 @@ class MainActivityHistoryWiringTest {
         fun add(url: String) {
             MainActivity::class.java.getDeclaredMethod("addToHistory", String::class.java, String::class.java)
                 .apply { isAccessible = true }.invoke(activity, url, "Visited")
-            val job = activity.lifecycleScope.coroutineContext[Job]!!.children.single()
+            val lifecycleJob = activity.lifecycleScope.coroutineContext[Job]!!
             val deadline = System.nanoTime() + 5_000_000_000L
-            while (!job.isCompleted && System.nanoTime() < deadline) {
+            while (lifecycleJob.children.any() && System.nanoTime() < deadline) {
                 shadowOf(Looper.getMainLooper()).idle()
                 Thread.sleep(10)
             }
             shadowOf(Looper.getMainLooper()).idle()
-            assertTrue("history writer did not finish", job.isCompleted)
+            assertTrue("history writer did not finish", lifecycleJob.children.none())
         }
 
         private fun set(name: String, value: Any) {

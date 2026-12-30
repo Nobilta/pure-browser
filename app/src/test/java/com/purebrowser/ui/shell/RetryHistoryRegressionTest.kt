@@ -99,10 +99,10 @@ class RetryHistoryRegressionTest {
     private fun failInitialLoad(url: String) {
         val view = pages.current!!
         view.loadUrl(url)
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageError(url, -2, "net::ERR_CONNECTION_REFUSED")
-        currentActivity.onPageFinished(url, false, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageError(currentActivity.webView, url, -2, "net::ERR_CONNECTION_REFUSED")
+        currentActivity.onPageFinished(currentActivity.webView, url, false, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNotNull("Failure overlay must be visible before retry", state.pageFailure)
         assertNull(pages.readyTabId)
         assertEquals(0, historyVisits(url))
@@ -119,13 +119,13 @@ class RetryHistoryRegressionTest {
         assertEquals("Old overlay retained until replacement commits", true, state.pageFailure != null)
 
         // Observed Chromium order for the retry: finish first, then visible commit.
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageFinished(url, true, false)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageFinished(currentActivity.webView, url, true, false)
         assertEquals(tabId, pages.readyTabId)
         assertNotNull("Overlay is still present until visible commit", state.pageFailure)
         pumpUntil("retry history recorded") { historyVisits(url) == 1 }
 
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNull(state.pageFailure)
         assertEquals(tabId, pages.readyTabId)
         main.idleFor(Duration.ofMillis(300))
@@ -140,12 +140,12 @@ class RetryHistoryRegressionTest {
         failInitialLoad(url)
         val tabId = tabs.currentTab!!.id
         invokeRetry()
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNull(state.pageFailure)
         assertEquals(tabId, pages.readyTabId)
 
-        currentActivity.onPageFinished(url, true, false)
+        currentActivity.onPageFinished(currentActivity.webView, url, true, false)
         pumpUntil("commit-before-finish retry history recorded") { historyVisits(url) == 1 }
         assertEquals(tabId, pages.readyTabId)
     }
@@ -158,18 +158,18 @@ class RetryHistoryRegressionTest {
         failInitialLoad(url)
         invokeRetry()
         // Late callbacks from the previous failed error document arrive before retry's onPageStarted.
-        currentActivity.onPageFinished(url, false, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageFinished(currentActivity.webView, url, false, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         main.idleFor(Duration.ofMillis(100))
         assertNotNull("Late commit from old error load must not dismiss retry overlay", state.pageFailure)
         assertNull(pages.readyTabId)
         assertEquals(0, historyVisits(url))
 
         // Retry itself fails again.
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageError(url, -3, "net::ERR_TIMED_OUT")
-        currentActivity.onPageFinished(url, false, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageError(currentActivity.webView, url, -3, "net::ERR_TIMED_OUT")
+        currentActivity.onPageFinished(currentActivity.webView, url, false, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         main.idleFor(Duration.ofMillis(200))
         assertNotNull(state.pageFailure)
         assertNull(pages.readyTabId)
@@ -177,9 +177,9 @@ class RetryHistoryRegressionTest {
 
         // Second retry succeeds; history recorded exactly once.
         invokeRetry()
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageFinished(url, true, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageFinished(currentActivity.webView, url, true, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         pumpUntil("history after second retry") { historyVisits(url) == 1 }
         assertNull(state.pageFailure)
         assertEquals(tabs.currentTab!!.id, pages.readyTabId)
@@ -192,15 +192,15 @@ class RetryHistoryRegressionTest {
         val url = "https://retry-between.example/"
         failInitialLoad(url)
         invokeRetry()
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageFinished(url, false, false)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageFinished(currentActivity.webView, url, false, false)
         assertNotNull(state.pageFailure)
         val view = pages.current!!
         tabs.createTab("https://second.example/", select = false)
         switchTab(1)
         switchTab(0)
         assertSame(view, pages.current)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNull(state.pageFailure)
         pumpUntil("one visit after retry") { historyVisits(url) == 1 }
     }
@@ -212,9 +212,9 @@ class RetryHistoryRegressionTest {
 
         failInitialLoad(url)
         invokeRetry()
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageFinished(url, true, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageFinished(currentActivity.webView, url, true, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNull(state.pageFailure)
         assertEquals(tabs.currentTab!!.id, pages.readyTabId)
 
@@ -243,9 +243,9 @@ class RetryHistoryRegressionTest {
         failInitialLoad(url)
         val tabId = tabs.currentTab!!.id
         invokeRetry()
-        currentActivity.onPageStarted(url)
-        currentActivity.onPageFinished(url, true, false)
-        currentActivity.onPageCommitVisible(url)
+        currentActivity.onPageStarted(currentActivity.webView, url)
+        currentActivity.onPageFinished(currentActivity.webView, url, true, false)
+        currentActivity.onPageCommitVisible(currentActivity.webView, url)
         assertNull(state.pageFailure)
         assertEquals(tabId, pages.readyTabId)
         main.idleFor(Duration.ofMillis(500))

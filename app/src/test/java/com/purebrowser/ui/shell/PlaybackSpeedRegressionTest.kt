@@ -84,8 +84,7 @@ class PlaybackSpeedRegressionTest {
         }
         pumpBriefly(100)
         val pages = field("pages") as BrowserPageHost
-        pages.ownerTabId = session.normalTabs.currentTab?.id
-        if (!incognito) pages.ownerTabId = pages.ownerTabId ?: tabManager().currentTab?.id
+        pages.setForeground(pages.current, tabManager().currentTab?.id)
         return pages to tabManager()
     }
 
@@ -95,7 +94,7 @@ class PlaybackSpeedRegressionTest {
     private fun tabManager(): TabManager = field("tabManager") as TabManager
 
     private fun installTracker(pages: BrowserPageHost, view: WebView): Pair<MediaPlaybackTracker, RecordingProxy> {
-        pages.ownerTabId = tabManager().currentTab?.id
+        pages.setForeground(view, tabManager().currentTab?.id)
         pages.media.install(view) { v, tracker, signal ->
             MainActivity::class.java.getDeclaredMethod(
                 "applyMediaSignal", WebView::class.java,
@@ -140,6 +139,17 @@ class PlaybackSpeedRegressionTest {
     private fun applyManualSpeed(speed: Float) {
         MainActivity::class.java.getDeclaredMethod("applyPlaybackSpeed", Float::class.javaPrimitiveType)
             .apply { isAccessible = true }.invoke(activity, speed)
+    }
+
+    @Test fun speedChangeDuringTabSelectionDoesNotReachTheDepartingPlayer() {
+        val (pages, _) = openWindow(preferredSpeed = 1f)
+        val view = activity.webView
+        val (tracker, proxy) = installTracker(pages, view)
+        postState(tracker, proxy, playing = false)
+        activity.tabManager.createTab("https://next.example/")
+        assertSame(view, pages.current)
+        applyManualSpeed(1.5f)
+        assertTrue(rateCommands(proxy).isEmpty())
     }
 
     @Test fun manualSpeedChosenWhilePausedBeforeFirstPlayIsNotOverwrittenByDefault() {

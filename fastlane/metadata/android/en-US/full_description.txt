@@ -1,0 +1,14 @@
+Pure Browser is a lightweight, open-source Android browser built on the system WebView with Kotlin, Jetpack Compose, and a native Rust ad-filtering engine. No accounts, no news feed, and no third-party analytics or crash SDKs; includes opt-out self-hosted anonymous crash reports and ID-free version counts (completely silent in incognito).
+
+Features:
+- Clean home page with one-tap search engine switching and custom engines
+- Flexible top or bottom address bar, dark mode, and pinned tabs
+- Reader mode with offline background narration
+- Bilingual viewport translation (built-in or DeepL / Azure / LibreTranslate, keys stored in Android Keystore)
+- On-device Developer Tools: network, console, storage, and DOM inspector
+- In-app Secure DNS (DoH) with per-domain routing, no VPN slot required
+- Local HTML/Markdown viewing and downloads through compatible external apps
+- Encrypted local backups and optional daily or weekly WebDAV snapshots
+- Two-way XBEL bookmark sync with desktop tools such as Floccus, and HTML bookmark import
+
+Requires Android 10+ on a 64-bit ARM device. WebDAV backup and sync connect only to servers you configure (HTTPS required unless you explicitly allow HTTP for that server).

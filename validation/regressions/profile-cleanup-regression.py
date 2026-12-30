@@ -215,7 +215,7 @@ def main(argv=None):
             selected('clear_cookies_only', True)
             selected('clear_all_website_data', False)
             ux.tap(label('clear_normal_history'))
-            ux.expect(label('clear_history_period'), present=False)
+            ux.expect(label('clear_last_hour'), present=False)
             screenshot('cookies-only')
             confirm_clear()
             ux.launch(url)
@@ -254,7 +254,7 @@ def main(argv=None):
         open_settings_clear()
         ux.tap(label('clear_cookies_only'))
         root, _ = ux.nodes()
-        if ux.match(root, label('clear_history_period')) is None:
+        if ux.match(root, label('clear_last_hour')) is None:
             ux.tap(label('clear_normal_history'))
         ux.tap(label('clear_last_hour'))
         ux.tap(label('clear_on_exit'))

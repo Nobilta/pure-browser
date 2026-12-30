@@ -450,6 +450,7 @@ private fun SpeedPanel(
             Text(stringResource(R.string.ui_current_playback_speed), Modifier.weight(1f),
                 style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(PlaybackSpeed.label(shown),
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                 color = MaterialTheme.colorScheme.onSurface)
         }
@@ -467,7 +468,7 @@ private fun SpeedPanel(
             valueRange = PlaybackSpeed.MIN..PlaybackSpeed.MAX,
             steps = 0,
             modifier = Modifier.fillMaxWidth().height(48.dp).browserFocusRing(CircleShape).testTag("player_speed_slider")
-                .semantics { contentDescription = heading },
+                .semantics { contentDescription = heading; stateDescription = PlaybackSpeed.label(shown) },
         )
         Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.SpaceBetween) {
             Text(PlaybackSpeed.label(PlaybackSpeed.MIN), style = MaterialTheme.typography.bodySmall,

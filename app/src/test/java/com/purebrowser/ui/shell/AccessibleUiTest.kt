@@ -12,6 +12,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.Density
@@ -560,6 +561,128 @@ class AccessibleUiTest {
         assertNotNull(host.currentSnackbarData)
     }
 
+    @OptIn(ExperimentalMaterial3Api::class)
+    @Test fun browserSheetWindowDragPastThresholdAndBackKeepsSnackbarOwnership() = ui(width = 360, height = 640) {
+        val host = SnackbarHostState()
+        val windows = SnackbarWindows(managedTimeout = true)
+        var sheetStateRef: androidx.compose.material3.SheetState? = null
+        var sheetOpen by mutableStateOf(true)
+        render {
+            CompositionLocalProvider(
+                LocalSnackbarHostState provides host,
+                LocalSnackbarWindows provides windows,
+            ) {
+                SnackbarAutoDismiss(host)
+                SwipeDismissSnackbarHost(host)
+                if (sheetOpen) {
+                    val sheetState = androidx.compose.material3.rememberBottomSheetState(
+                        initialValue = SheetValue.Expanded,
+                        enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+                    )
+                    sheetStateRef = sheetState
+                    BrowserSheetWindow(
+                        sheetState = sheetState,
+                        chrome = SheetChrome(
+                            maxWidth = 640.dp,
+                            containerColor = MaterialTheme.colorScheme.surfaceContainer,
+                            gestures = true,
+                            dismissEnabled = true,
+                        ),
+                        onDismissRequest = { sheetOpen = false },
+                    ) {
+                        androidx.compose.foundation.layout.Box(
+                            Modifier.fillMaxWidth().height(360.dp),
+                        ) {
+                            androidx.compose.material3.Text(
+                                "Sheet content",
+                                modifier = Modifier.testTag("sheet_drag_body"),
+                            )
+                            SheetSnackbar()
+                        }
+                    }
+                }
+            }
+        }
+        repeat(10) { advance(16) }
+        val sheetState = requireNotNull(sheetStateRef)
+        assertEquals(SheetValue.Expanded, sheetState.currentValue)
+
+        scope.launch { host.showSnackbar(FeedbackMessage("Sheet ordinary", important = false)) }
+        repeat(4) { advance(16) }
+        assertEquals("Sheet ordinary", host.currentSnackbarData?.visuals?.message)
+
+        val dialogView = android.view.inspector.WindowInspector.getGlobalWindowViews().first {
+            it.isAttachedToWindow && it !== view.rootView
+        }
+        fun dialogNodes(): List<SemanticsNode> {
+            val result = mutableListOf<SemanticsNode>()
+            fun collect(node: SemanticsNode) { result += node; node.children.forEach(::collect) }
+            fun walk(target: View) {
+                if (target is ViewRootForTest) collect(target.semanticsOwner.unmergedRootSemanticsNode)
+                if (target is android.view.ViewGroup) for (i in 0 until target.childCount) walk(target.getChildAt(i))
+            }
+            walk(dialogView)
+            return result
+        }
+        fun hasSnackbarText(list: List<SemanticsNode>) = list.any { node ->
+            node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "Sheet ordinary" } == true
+        }
+        assertTrue("Snackbar must render inside the sheet window before drag", hasSnackbarText(dialogNodes()))
+
+        val bodyNode = dialogNodes().first {
+            it.config.getOrNull(SemanticsProperties.TestTag) == "sheet_drag_body"
+        }
+        val startX = bodyNode.boundsInWindow.center.x.coerceAtLeast(180f)
+        val startY = bodyNode.boundsInWindow.top + 24f
+        val downTime = android.os.SystemClock.uptimeMillis()
+        var eventTime = downTime
+        fun sendTouch(action: Int, y: Float) {
+            eventTime += 16L
+            val ev = android.view.MotionEvent.obtain(downTime, eventTime, action, startX, y, 0)
+            try {
+                dialogView.dispatchTouchEvent(ev)
+            } finally {
+                ev.recycle()
+            }
+            advance(16)
+        }
+
+        // Drag down past the dismiss threshold until targetValue flips to Hidden while currentValue is still Expanded.
+        sendTouch(android.view.MotionEvent.ACTION_DOWN, startY)
+        var y = startY
+        var crossedThreshold = false
+        for (step in 1..20) {
+            y += 20f
+            sendTouch(android.view.MotionEvent.ACTION_MOVE, y)
+            if (sheetState.targetValue == SheetValue.Hidden && sheetState.currentValue == SheetValue.Expanded) {
+                crossedThreshold = true
+                break
+            }
+        }
+        assertTrue(
+            "Expected drag to cross dismiss threshold (current=${sheetState.currentValue}, target=${sheetState.targetValue})",
+            crossedThreshold,
+        )
+        // Ordinary snackbar must NOT be dismissed or lose sheet ownership during preview.
+        assertEquals("Sheet ordinary", host.currentSnackbarData?.visuals?.message)
+        assertTrue("Snackbar must remain owned by the sheet window past threshold", hasSnackbarText(dialogNodes()))
+
+        // Drag back above threshold without releasing.
+        var returned = false
+        while (y > startY) {
+            y = (y - 20f).coerceAtLeast(startY)
+            sendTouch(android.view.MotionEvent.ACTION_MOVE, y)
+            if (sheetState.targetValue == SheetValue.Expanded) returned = true
+        }
+        assertTrue("Expected dragging back to return targetValue to Expanded", returned)
+        sendTouch(android.view.MotionEvent.ACTION_UP, startY)
+        repeat(20) { advance(16) }
+
+        assertEquals(SheetValue.Expanded, sheetState.currentValue)
+        assertEquals("Sheet ordinary", host.currentSnackbarData?.visuals?.message)
+        assertTrue("Snackbar must remain visible inside the sheet window after spring-back", hasSnackbarText(dialogNodes()))
+    }
+
     @Test fun ordinaryToastInsideSheetDismissesOnSheetCloseWhileUndoPreservesRemainingTime() = ui {
         val host = SnackbarHostState()
         val windows = SnackbarWindows(managedTimeout = true)
@@ -836,10 +959,14 @@ class AccessibleUiTest {
             var securityCalls = 0
             try {
                 render {
-                    BrowserScreen(state, web, {}, {}, {}, {}, {}, {}, {}, {}, 1,
-                        onFindQueryChange = {}, onFindNext = {}, onFindPrevious = {}, onFindClose = {},
-                        onSecurityClick = { securityCalls++ },
-                        onOpenSiteSettings = if (available) ({ settingsCalls++ }) else null)
+                    BrowserScreen(
+                        state = state,
+                        webView = web,
+                        navigation = BrowserNavigationActions(
+                            onSecurityClick = { securityCalls++ },
+                            onOpenSiteSettings = if (available) ({ settingsCalls++ }) else null,
+                        ),
+                    )
                 }
                 val entries = nodes().filter { node -> node.config.getOrNull(SemanticsProperties.Text)?.any {
                     it.text == context.getString(R.string.site_settings)
@@ -863,10 +990,16 @@ class AccessibleUiTest {
         try {
             render {
                 CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
-                    BrowserScreen(BrowserState(), web, {}, {}, {}, {}, {}, {}, {}, {}, 1,
-                        onFindQueryChange = {}, onFindNext = {}, onFindPrevious = {}, onFindClose = {},
-                        translationVisible = true, translationTranslating = true, mediaCount = 1,
-                        onStopTranslation = { stopped = true })
+                    BrowserScreen(
+                        state = BrowserState(),
+                        webView = web,
+                        pageTools = BrowserPageToolsConfig(
+                            translationVisible = true,
+                            translationTranslating = true,
+                            mediaCount = 1,
+                            onStopTranslation = { stopped = true },
+                        ),
+                    )
                 }
             }
             repeat(30) { advance(16) }
@@ -1107,7 +1240,7 @@ class AccessibleUiTest {
         val scope = CoroutineScope(SupervisorJob() + StandardTestDispatcher(scheduler) + clock)
         private val recomposer = Recomposer(scope.coroutineContext)
         private val activity = Robolectric.buildActivity(ComponentActivity::class.java).setup()
-        private val view = ComposeView(activity.get())
+        val view = ComposeView(activity.get())
         private val bitmap = android.graphics.Bitmap.createBitmap(width, height, android.graphics.Bitmap.Config.ARGB_8888)
         init {
             scope.launch { recomposer.runRecomposeAndApplyChanges() }

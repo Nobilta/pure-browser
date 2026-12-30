@@ -47,7 +47,7 @@ fun BrowserGroupCard(
 }
 
 @Composable
-fun BrowserGroupDivider(inset: Dp = 16.dp, modifier: Modifier = Modifier) {
+fun BrowserGroupDivider(modifier: Modifier = Modifier, inset: Dp = 16.dp) {
     HorizontalDivider(
         modifier = modifier.padding(horizontal = inset),
         thickness = 0.5.dp,

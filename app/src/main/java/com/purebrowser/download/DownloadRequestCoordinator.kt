@@ -44,7 +44,9 @@ class DownloadRequestCoordinator(
     data class Confirmation(val request: Request, val isNewCopy: Boolean,
         val directory: DownloadHandler.DirectorySelection,
         /** A task for this identity is unfinished; confirming starts another copy of it. */
-        val isDuplicate: Boolean = false)
+        val isDuplicate: Boolean = false,
+        /** The last manual handoff from this confirmation failed to launch. */
+        val externalUnavailable: Boolean = false)
     sealed class SubmitResult {
         data class Confirm(val request: Request) : SubmitResult()
         /** A direct user action gets local feedback, never automatic sheet navigation. */
@@ -56,6 +58,8 @@ class DownloadRequestCoordinator(
     private class Document {
         var pending: Confirmation? = null
         var preparing: Request? = null
+        // Bounded by the same implicit budget. Never retain a handed-off request or its cookies.
+        val externalHandoffs = mutableMapOf<Pair<String, String>, Long>()
         val request get() = pending?.request ?: preparing
         var intercepted = 0
         var budget = MAX_IMPLICIT_DIALOGS
@@ -69,6 +73,9 @@ class DownloadRequestCoordinator(
         }
     }
     private val documents = mutableMapOf<String, Document>()
+    // The Android result has no link identity. Keep one chooser until it returns, even across navigation.
+    private var chooserOpen = false
+    private var foreground = 0L
     private val cancelledOrigins = linkedSetOf<String>()
     private var tabId = "initial"
     private val document: Document get() = documents.getOrPut(tabId) { Document() }
@@ -103,9 +110,51 @@ class DownloadRequestCoordinator(
     /** Long-press actions bypass page suppression/budgets, but still require confirmation. */
     fun submitFromUser(request: Request): SubmitResult = submitOwned(request, explicit = true)
 
-    private fun submitOwned(request: Request, explicit: Boolean): SubmitResult {
+    private class ExternalHandoff(val chooser: Boolean, val recipient: String, val canLaunch: () -> Boolean, val launch: (Request) -> Boolean)
+
+    /** Use the same pending slot, duplicate check, and implicit budget as a built-in download. */
+    fun submitDirectExternal(
+        request: Request, chooser: Boolean = false, recipient: String = "", canLaunch: () -> Boolean = { true }, launch: (Request) -> Boolean,
+    ): SubmitResult = submitOwned(request, explicit = false, external = ExternalHandoff(chooser, recipient, canLaunch, launch))
+
+    fun onChooserReturned() {
+        chooserOpen = false
+    }
+
+    fun onBrowserResumed() {
+        foreground++
+    }
+
+    /**
+     * Keep the original response, confirmation and its one-off
+     * directory grant until the receiver accepts the handoff, so a failed launch preserves edits.
+     */
+    internal fun launchPendingExternally(request: Request, filename: String, launch: () -> Boolean): Boolean {
+        val state = document
+        val confirmation = state.pending?.takeIf { it.request === request } ?: return false
+        val launched = launch()
+        if (launched) {
+            state.close()
+            request.sourceOrigin?.let(cancelledOrigins::remove)
+        } else if (!confirmation.externalUnavailable || request.filename != filename) {
+            // StateFlow retains the old reference for equal values. Keep the same request
+            // in the document too, so another retry passes the ownership check above.
+            state.pending = confirmation.copy(
+                request = request.copy(filename = filename),
+                externalUnavailable = true,
+            )
+        }
+        publish()
+        return launched
+    }
+
+    private fun submitOwned(
+        request: Request,
+        explicit: Boolean,
+        external: ExternalHandoff? = null,
+    ): SubmitResult {
         request.response?.let(handler::prepareResponse)
-        val result = submit(request, explicit)
+        val result = submit(request, explicit, external)
         if (result !is SubmitResult.Confirm) {
             request.response?.close()
             request.pageFileSource?.cancel()
@@ -113,9 +162,15 @@ class DownloadRequestCoordinator(
         return result
     }
 
-    private fun submit(request: Request, explicit: Boolean): SubmitResult {
+    private fun submit(request: Request, explicit: Boolean, external: ExternalHandoff?): SubmitResult {
         val state = document
         val identity = request.identity
+        if (external?.chooser == true && chooserOpen) return SubmitResult.Suppressed
+        // A specific app does not report whether it kept the download. Collapse callbacks until
+        // we return, then offer a confirmation for repeats without auto-launching it again.
+        val handedOff = if (external != null && !external.chooser)
+            state.externalHandoffs[identity to external.recipient] else null
+        if (handedOff == foreground) return SubmitResult.Suppressed
         if (state.request?.let { it.identity == identity && it.isPrivate == request.isPrivate } == true) {
             return SubmitResult.Suppressed
         }
@@ -126,19 +181,37 @@ class DownloadRequestCoordinator(
         if (!explicit && state.budget <= 0) return interceptNotice(awaitingConfirmation = false)
         if (!explicit) state.budget--
         state.preparing = request
-        afterMetadataLoaded { prepareConfirmation(state) }
+        afterMetadataLoaded {
+            if (state.preparing === request) prepareConfirmation(state, request, external.takeIf { handedOff == null })
+        }
         return SubmitResult.Confirm(request)
     }
 
-    private fun prepareConfirmation(state: Document) {
-        val request = state.preparing ?: return // Navigation or tab closure discarded this document.
-        state.preparing = null
+    private fun prepareConfirmation(state: Document, request: Request, external: ExternalHandoff?) {
         val existing = handler.existingTaskFor(request.identity, request.isPrivate)
         // A newer completed record can coexist with an unfinished copy.
         val completed = existing?.second == DownloadStatus.COMPLETED
         val duplicate = if (completed) {
             handler.existingTaskFor(request.identity, request.isPrivate, includeCompleted = false) != null
         } else existing != null
+        // If the page or Activity lost the foreground while metadata loaded, retain its confirmation.
+        if (external != null && existing == null && state === documents[tabId] &&
+            !(external.chooser && chooserOpen) && external.canLaunch()) {
+            var launched = false
+            if (external.chooser) chooserOpen = true
+            try {
+                launched = external.launch(request)
+                if (launched) {
+                    if (!external.chooser) state.externalHandoffs[request.identity to external.recipient] = foreground
+                    request.sourceOrigin?.let(cancelledOrigins::remove)
+                }
+            } finally {
+                if (external.chooser && !launched) chooserOpen = false
+                state.close()
+            }
+            return
+        }
+        state.preparing = null
         state.pending = Confirmation(request, isNewCopy = completed && !duplicate,
             directory = handler.directorySelection(), isDuplicate = duplicate)
         if (state === documents[tabId]) publish()

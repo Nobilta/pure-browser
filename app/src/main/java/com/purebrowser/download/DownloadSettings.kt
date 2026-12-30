@@ -52,6 +52,14 @@ data class DownloadSettings(
     val maxConcurrentDownloads: Int = DEFAULT_CONCURRENT_DOWNLOADS,
     /** Zero means unlimited; shared across tasks, including their parallel connections. */
     val speedLimitKib: Int = 0,
+    val externalMode: ExternalDownloaderMode = ExternalDownloaderMode.INTERNAL,
+    val externalPackageName: String = "",
+    val externalActivityName: String = "",
+    val externalAppLabel: String = "",
+    val externalProtocol: ExternalLaunchProtocol = ExternalLaunchProtocol.AUTO,
+    val externalSkipConfirm: Boolean = false,
+    val externalPassHeaders: Boolean = true,
+    val externalPassCookies: Boolean = false,
 ) {
     val destinationLabel: String get() = DownloadDestination.labelFor(destinationMode, customDirectoryLabel)
 
@@ -59,6 +67,17 @@ data class DownloadSettings(
         DownloadDestination(destinationMode, customTreeUri.takeIf { destinationMode == DownloadDestinationMode.CUSTOM_DIRECTORY }, destinationLabel)
 
     fun displayDestinationLabel(resources: Resources): String = localizeDownloadDirectory(resources, destinationLabel)
+
+    fun externalConfig(): ExternalDownloadConfig = ExternalDownloadConfig(
+        mode = externalMode,
+        packageName = externalPackageName,
+        activityName = externalActivityName,
+        protocol = ExternalLaunchProtocol.AUTO,
+        skipConfirmDialog = externalMode != ExternalDownloaderMode.INTERNAL,
+        passHeaders = true,
+        passCookies = externalPassCookies && externalMode == ExternalDownloaderMode.SPECIFIC_APP &&
+            externalPackageName.isNotBlank(),
+    )
 }
 
 /** Small SharedPreferences boundary used by both the settings UI and download engine. */
@@ -103,6 +122,13 @@ class DownloadSettingsRepository(context: Context) {
             DownloadDestinationMode.SYSTEM_DOWNLOADS
         }
 
+        val pkg = prefs.getString(KEY_EXTERNAL_PACKAGE, "").orEmpty().take(150)
+        val label = if (pkg.isEmpty()) "" else try {
+            val pm = appContext.packageManager
+            pm.getApplicationInfo(pkg, 0).loadLabel(pm).toString().take(120)
+        } catch (_: android.content.pm.PackageManager.NameNotFoundException) {
+            ""
+        }
         return DownloadSettings(
             unmeteredOnly = unmeteredOnly,
             maxConcurrentDownloads = maxConcurrentDownloads,
@@ -113,6 +139,16 @@ class DownloadSettingsRepository(context: Context) {
             threadCount = normalizeThreadCount(
                 prefs.getInt(KEY_THREAD_COUNT, DEFAULT_DOWNLOAD_THREADS),
             ),
+            externalMode = runCatching { ExternalDownloaderMode.valueOf(prefs.getString(KEY_EXTERNAL_MODE, null).orEmpty()) }
+                .getOrDefault(ExternalDownloaderMode.INTERNAL),
+            externalPackageName = pkg,
+            externalActivityName = prefs.getString(KEY_EXTERNAL_ACTIVITY, "").orEmpty().take(200),
+            externalAppLabel = label,
+            externalProtocol = runCatching { ExternalLaunchProtocol.valueOf(prefs.getString(KEY_EXTERNAL_PROTOCOL, null).orEmpty()) }
+                .getOrDefault(ExternalLaunchProtocol.AUTO),
+            externalSkipConfirm = prefs.getBoolean(KEY_EXTERNAL_SKIP_CONFIRM, false),
+            externalPassHeaders = prefs.getBoolean(KEY_EXTERNAL_PASS_HEADERS, true),
+            externalPassCookies = prefs.getBoolean(KEY_EXTERNAL_PASS_COOKIES, false),
         )
     }
 
@@ -120,17 +156,98 @@ class DownloadSettingsRepository(context: Context) {
     fun importSettings(
         threadCount: Int?, unmeteredOnly: Boolean?, useSystemDirectory: Boolean,
         maxConcurrentDownloads: Int? = null, speedLimitKib: Int? = null,
+        externalMode: String? = null, externalPackageName: String? = null,
+        externalActivityName: String? = null, externalAppLabel: String? = null,
+        externalProtocol: String? = null, externalSkipConfirm: Boolean? = null,
+        externalPassHeaders: Boolean? = null, externalPassCookies: Boolean? = null,
     ) {
         require(threadCount == null || threadCount in MIN_DOWNLOAD_THREADS..MAX_DOWNLOAD_THREADS)
         require(maxConcurrentDownloads == null || maxConcurrentDownloads in 1..MAX_CONCURRENT_DOWNLOADS)
         require(speedLimitKib == null || speedLimitKib in 0..MAX_SPEED_LIMIT_KIB)
+        externalMode?.let { ExternalDownloaderMode.valueOf(it) }
+        externalProtocol?.let { ExternalLaunchProtocol.valueOf(it) }
+        require(externalPackageName == null || (externalPackageName.length <= 150 && isExternalPackageCharsValid(externalPackageName)))
+        require(externalActivityName == null || (externalActivityName.length <= 200 && isExternalActivityCharsValid(externalActivityName)))
+        require(externalAppLabel == null || externalAppLabel.length <= 120)
+        val oldPackage = prefs.getString(KEY_EXTERNAL_PACKAGE, "").orEmpty()
+        val pkg = externalPackageName ?: oldPackage
+        val activity = externalActivityName ?: if (pkg == oldPackage) prefs.getString(KEY_EXTERNAL_ACTIVITY, "").orEmpty() else ""
+        val mode = externalMode ?: prefs.getString(KEY_EXTERNAL_MODE, ExternalDownloaderMode.INTERNAL.name)
+        val targetChanged = externalMode != null || externalPackageName != null || externalActivityName != null
+        val specific = mode == ExternalDownloaderMode.SPECIFIC_APP.name
+        // Even a dormant target is reused when the user switches back to a specific app.
+        val invalidTarget = targetChanged && if (pkg.isBlank()) specific || activity.isNotEmpty()
+            else pkg == appContext.packageName || downloaderHandlers(appContext, pkg).none {
+                activity.isEmpty() || it.activityInfo.name == android.content.ComponentName.createRelative(pkg, activity).className
+            }
+        val sameRecipient = !invalidTarget && sameExternalRecipient(mode, pkg, activity)
         prefs.commitConfirmed(buildMap {
             threadCount?.let { put(KEY_THREAD_COUNT, it) }
             unmeteredOnly?.let { put("unmetered_only", it) }
             maxConcurrentDownloads?.let { put(KEY_CONCURRENT, it) }
             speedLimitKib?.let { put(KEY_SPEED_LIMIT, it) }
             if (useSystemDirectory) put(KEY_DESTINATION_MODE, DownloadDestinationMode.SYSTEM_DOWNLOADS.name)
+            if (targetChanged) {
+                put(KEY_EXTERNAL_MODE, if (specific && invalidTarget) ExternalDownloaderMode.INTERNAL.name else mode)
+                put(KEY_EXTERNAL_PACKAGE, if (invalidTarget) "" else pkg)
+                put(KEY_EXTERNAL_ACTIVITY, if (invalidTarget) "" else activity)
+            }
+            externalProtocol?.let { put(KEY_EXTERNAL_PROTOCOL, it) }
+            externalSkipConfirm?.let { put(KEY_EXTERNAL_SKIP_CONFIRM, it) }
+            externalPassHeaders?.let { put(KEY_EXTERNAL_PASS_HEADERS, it) }
+            if (!sameRecipient || externalPassCookies == false) put(KEY_EXTERNAL_PASS_COOKIES, false)
         })
+    }
+
+    private fun sameExternalRecipient(mode: String?, packageName: String?, activity: String?): Boolean =
+        mode == ExternalDownloaderMode.SPECIFIC_APP.name && !packageName.isNullOrBlank() &&
+            mode == prefs.getString(KEY_EXTERNAL_MODE, null) &&
+            packageName == prefs.getString(KEY_EXTERNAL_PACKAGE, null) &&
+            activity.orEmpty() == prefs.getString(KEY_EXTERNAL_ACTIVITY, "").orEmpty()
+
+    fun setExternalMode(mode: ExternalDownloaderMode): DownloadSettings {
+        prefs.edit {
+            if (mode != ExternalDownloaderMode.SPECIFIC_APP || mode.name != prefs.getString(KEY_EXTERNAL_MODE, null)) {
+                putBoolean(KEY_EXTERNAL_PASS_COOKIES, false)
+            }
+            putString(KEY_EXTERNAL_MODE, mode.name)
+        }
+        return load()
+    }
+
+    fun setExternalTarget(packageName: String, activityName: String?): DownloadSettings {
+        require(packageName.isNotEmpty() && packageName != appContext.packageName && packageName.length <= 150 && isExternalPackageCharsValid(packageName)) { "Invalid downloader package" }
+        prefs.edit {
+            if (!sameExternalRecipient(ExternalDownloaderMode.SPECIFIC_APP.name, packageName, activityName)) {
+                putBoolean(KEY_EXTERNAL_PASS_COOKIES, false)
+            }
+            putString(KEY_EXTERNAL_MODE, ExternalDownloaderMode.SPECIFIC_APP.name)
+            putString(KEY_EXTERNAL_PACKAGE, packageName)
+            putString(KEY_EXTERNAL_ACTIVITY, activityName.orEmpty().take(200))
+        }
+        return load()
+    }
+
+    fun setExternalProtocol(protocol: ExternalLaunchProtocol): DownloadSettings {
+        prefs.edit { putString(KEY_EXTERNAL_PROTOCOL, protocol.name) }
+        return load()
+    }
+
+    fun setExternalSkipConfirm(enabled: Boolean): DownloadSettings {
+        prefs.edit { putBoolean(KEY_EXTERNAL_SKIP_CONFIRM, enabled) }
+        return load()
+    }
+
+    fun setExternalPassHeaders(enabled: Boolean): DownloadSettings {
+        prefs.edit { putBoolean(KEY_EXTERNAL_PASS_HEADERS, enabled) }
+        return load()
+    }
+
+    fun setExternalPassCookies(enabled: Boolean): DownloadSettings {
+        val specific = prefs.getString(KEY_EXTERNAL_MODE, null) == ExternalDownloaderMode.SPECIFIC_APP.name &&
+            !prefs.getString(KEY_EXTERNAL_PACKAGE, null).isNullOrBlank()
+        prefs.edit { putBoolean(KEY_EXTERNAL_PASS_COOKIES, enabled && specific) }
+        return load()
     }
 
     fun useSystemDownloads(): DownloadSettings {
@@ -223,6 +340,13 @@ class DownloadSettingsRepository(context: Context) {
         private const val KEY_THREAD_COUNT = "thread_count"
         private const val KEY_CONCURRENT = "max_concurrent_downloads"
         private const val KEY_SPEED_LIMIT = "speed_limit_kib"
+        private const val KEY_EXTERNAL_MODE = "external_mode"
+        private const val KEY_EXTERNAL_PACKAGE = "external_package"
+        private const val KEY_EXTERNAL_ACTIVITY = "external_activity"
+        private const val KEY_EXTERNAL_PROTOCOL = "external_protocol"
+        private const val KEY_EXTERNAL_SKIP_CONFIRM = "external_skip_confirm"
+        private const val KEY_EXTERNAL_PASS_HEADERS = "external_pass_headers"
+        private const val KEY_EXTERNAL_PASS_COOKIES = "external_pass_cookies"
         private const val MAX_DIRECTORY_LABEL_LENGTH = 120
 
         fun normalizeThreadCount(value: Int): Int = value.coerceIn(
@@ -231,6 +355,12 @@ class DownloadSettingsRepository(context: Context) {
         )
     }
 }
+
+internal fun isExternalPackageCharsValid(pkg: String): Boolean =
+    pkg.isEmpty() || pkg.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '_' }
+
+internal fun isExternalActivityCharsValid(activity: String): Boolean =
+    activity.all { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '.' || it == '_' || it == '$' }
 
 const val MIN_DOWNLOAD_THREADS = 1
 const val MAX_DOWNLOAD_THREADS = 16

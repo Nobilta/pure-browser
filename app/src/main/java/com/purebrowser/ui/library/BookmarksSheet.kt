@@ -62,7 +62,7 @@ fun BookmarksSheet(
     onSelectBookmark: (String) -> Unit, onOpenNewTab: (String) -> Unit,
     homepageUrls: Set<String>, onAddToHome: (Bookmark) -> Unit,
     onEditBookmark: (Bookmark) -> Unit, onCopy: (String) -> Unit,
-    onDeleteBookmark: (String) -> Unit,
+    onDeleteBookmark: (Bookmark) -> Unit,
     onDeleteBookmarks: (Set<Long>) -> Unit,
     onDismiss: () -> Unit,
     onImport: () -> Unit, onExport: () -> Unit, transferBusy: Boolean,
@@ -79,7 +79,16 @@ fun BookmarksSheet(
     val editingFolder = editingFolderId?.let { id -> library.folders.firstOrNull { it.id == id } }
     fun closeFolderEditor() { folderEditor = false; editingFolderId = null; folderName = "" }
     var movingBookmarks by remember { mutableStateOf<Set<Long>>(emptySet()) }
+    var copying by remember { mutableStateOf<Bookmark?>(null) }
     var movingFolder by remember { mutableStateOf<BookmarkFolder?>(null) }
+    copying?.let { source ->
+        BookmarkFolderPicker(library.folders, library.folders, onSelect = { target ->
+            copying = null
+            if (target != source.folderId) library.mutate {
+                check(copyBookmark(source.id, target))
+            }
+        }, onDismiss = { copying = null }, title = stringResource(R.string.bookmark_copy_to))
+    }
     var deleteFolder by remember { mutableStateOf<BookmarkFolder?>(null) }
     val folders = library.folders
     // Selection is checked against the currently loaded bookmarks: a restore or refresh may
@@ -269,8 +278,9 @@ fun BookmarksSheet(
                                             onClick = { menu = false; onAddToHome(bookmark) },
                                         )
                                         BrowserDropdownMenuItem(text = { Text(stringResource(R.string.bookmarks_move)) }, onClick = { menu = false; movingBookmarks = setOf(bookmark.id) })
+                                        BrowserDropdownMenuItem(text = { Text(stringResource(R.string.bookmark_copy_to)) }, onClick = { menu = false; copying = bookmark })
                                         BrowserDropdownMenuItem(text = { Text(stringResource(R.string.context_copy_link)) }, onClick = { menu = false; onCopy(bookmark.url) })
-                                        BrowserDropdownMenuItem(text = { Text(stringResource(R.string.cd_delete), color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onDeleteBookmark(bookmark.url) })
+                                        BrowserDropdownMenuItem(text = { Text(stringResource(R.string.cd_delete), color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; onDeleteBookmark(bookmark) })
                                     }
                                 }
                             }
@@ -349,15 +359,15 @@ private fun BookmarkDragHandle(key: Long, drag: BookmarkDragState, enabled: Bool
 }
 
 @Composable
-private fun BookmarkFolderPicker(choices: List<BookmarkFolder>, all: List<BookmarkFolder>, onSelect: (Long) -> Unit, onDismiss: () -> Unit) {
+internal fun BookmarkFolderPicker(choices: List<BookmarkFolder>, all: List<BookmarkFolder>, onSelect: (Long) -> Unit, onDismiss: () -> Unit, title: String = stringResource(R.string.bookmarks_move_to), root: String = stringResource(R.string.bookmarks_root)) {
     val rows = remember(choices, all) {
         val paths = BookmarkFolders.paths(all)
         choices.map { it to paths.getValue(it.id).joinToString(" / ") { folder -> folder.title } }
             .sortedBy { it.second }
     }
-    BrowserAlertDialog(onDismissRequest = onDismiss, title = { Text(stringResource(R.string.bookmarks_move_to)) },
+    BrowserAlertDialog(onDismissRequest = onDismiss, title = { Text(title) },
         text = { LazyColumn(Modifier.heightIn(max = 400.dp), contentPadding = PaddingValues(vertical = 4.dp)) {
-            item { BrowserTextButton(onClick = { onSelect(0) }) { Text(stringResource(R.string.bookmarks_root)) } }
+            item { BrowserTextButton(onClick = { onSelect(0) }) { Text(root) } }
             items(rows, key = { it.first.id }) { (folder, path) ->
                 BrowserTextButton(onClick = { onSelect(folder.id) }) { Text(path) }
             }

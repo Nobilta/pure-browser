@@ -9,6 +9,8 @@ import com.purebrowser.data.BookmarkHtml
 import com.purebrowser.data.ImportedHistory
 import com.purebrowser.download.MAX_DOWNLOAD_THREADS
 import com.purebrowser.download.MIN_DOWNLOAD_THREADS
+import com.purebrowser.download.isExternalActivityCharsValid
+import com.purebrowser.download.isExternalPackageCharsValid
 import com.purebrowser.filter.FilterController
 import com.purebrowser.filter.FilterListFormat
 import com.purebrowser.filter.FilterSubscriptions
@@ -77,10 +79,13 @@ object SettingsBackupCodec {
             browser.dohDomains?.let { group.put("dohDomains", it) }
             browser.autoCheckUpdates?.let { group.put("autoCheckUpdates", it) }
             browser.incognitoEnabled?.let { group.put("incognitoEnabled", it) }
+            browser.bookmarkSuggestionsEnabled?.let { group.put("bookmarkSuggestionsEnabled", it) }
+            browser.historySuggestionsEnabled?.let { group.put("historySuggestionsEnabled", it) }
             browser.searchSuggestionsEnabled?.let { group.put("searchSuggestionsEnabled", it) }
             browser.privateSearchSuggestionsEnabled?.let { group.put("privateSearchSuggestionsEnabled", it) }
             browser.clearScope?.let { group.put("clearScope", it.toJson()) }
             browser.clearOnExit?.let { group.put("clearOnExit", it) }
+            browser.crashAndStatsEnabled?.let { group.put("crashAndStatsEnabled", it) }
             browser.blockThirdPartyCookies?.let { group.put("blockThirdPartyCookies", it) }
             browser.browserFullscreenEnabled?.let { group.put("browserFullscreenEnabled", it) }
             browser.video?.let { video ->
@@ -123,6 +128,14 @@ object SettingsBackupCodec {
             downloads.directoryModeHint?.let { group.put("directoryModeHint", it) }
             downloads.maxConcurrentDownloads?.let { group.put("maxConcurrentDownloads", it) }
             downloads.speedLimitKib?.let { group.put("speedLimitKib", it) }
+            downloads.externalMode?.let { group.put("externalMode", it) }
+            downloads.externalPackageName?.let { group.put("externalPackageName", it) }
+            downloads.externalActivityName?.let { group.put("externalActivityName", it) }
+            downloads.externalAppLabel?.let { group.put("externalAppLabel", it) }
+            downloads.externalProtocol?.let { group.put("externalProtocol", it) }
+            downloads.externalSkipConfirm?.let { group.put("externalSkipConfirm", it) }
+            downloads.externalPassHeaders?.let { group.put("externalPassHeaders", it) }
+            downloads.externalPassCookies?.let { group.put("externalPassCookies", it) }
             settings.put("downloads", group)
         }
 
@@ -771,6 +784,8 @@ object SettingsBackupCodec {
             },
             autoCheckUpdates = optionalBoolean(group, "autoCheckUpdates"),
             incognitoEnabled = optionalBoolean(group, "incognitoEnabled"),
+            bookmarkSuggestionsEnabled = optionalBoolean(group, "bookmarkSuggestionsEnabled"),
+            historySuggestionsEnabled = optionalBoolean(group, "historySuggestionsEnabled"),
             searchSuggestionsEnabled = optionalBoolean(group, "searchSuggestionsEnabled"),
             privateSearchSuggestionsEnabled = optionalBoolean(group, "privateSearchSuggestionsEnabled"),
             clearScope = optionalObject(group, "clearScope")?.let {
@@ -778,6 +793,7 @@ object SettingsBackupCodec {
                 catch (error: Exception) { throw SettingsBackupException("Invalid browsing data scope: ${error.message}") }
             },
             clearOnExit = optionalBoolean(group, "clearOnExit"),
+            crashAndStatsEnabled = optionalBoolean(group, "crashAndStatsEnabled"),
             blockThirdPartyCookies = optionalBoolean(group, "blockThirdPartyCookies"),
             browserFullscreenEnabled = optionalBoolean(group, "browserFullscreenEnabled"),
             video = optionalObject(group, "video")?.let { video ->
@@ -863,12 +879,40 @@ object SettingsBackupCodec {
         if (threads != null && threads !in MIN_DOWNLOAD_THREADS..MAX_DOWNLOAD_THREADS) {
             throw SettingsBackupException("Download thread count out of range")
         }
+        val externalMode = optionalString(group, "externalMode")
+        if (externalMode != null && externalMode !in setOf("INTERNAL", "CHOOSER", "SPECIFIC_APP")) {
+            throw SettingsBackupException("Unknown external downloader mode: $externalMode")
+        }
+        val externalProtocol = optionalString(group, "externalProtocol")
+        if (externalProtocol != null && externalProtocol !in setOf("AUTO", "VIEW", "SEND")) {
+            throw SettingsBackupException("Unknown external launch protocol: $externalProtocol")
+        }
+        val externalPkg = optionalString(group, "externalPackageName")
+        if (externalPkg != null && (externalPkg.length > 150 || !isExternalPackageCharsValid(externalPkg))) {
+            throw SettingsBackupException("Invalid external downloader package")
+        }
+        val externalActivity = optionalString(group, "externalActivityName")
+        if (externalActivity != null && (externalActivity.length > 200 || !isExternalActivityCharsValid(externalActivity))) {
+            throw SettingsBackupException("Invalid external downloader activity")
+        }
+        val externalLabel = optionalString(group, "externalAppLabel")
+        if (externalLabel != null && externalLabel.length > 120) {
+            throw SettingsBackupException("External downloader label too long")
+        }
         return BackupDownloads(
             threadCount = threads,
             unmeteredOnly = optionalBoolean(group, "unmeteredOnly"),
             directoryModeHint = hint,
             maxConcurrentDownloads = concurrent,
             speedLimitKib = speed,
+            externalMode = externalMode,
+            externalPackageName = externalPkg,
+            externalActivityName = externalActivity,
+            externalAppLabel = externalLabel,
+            externalProtocol = externalProtocol,
+            externalSkipConfirm = optionalBoolean(group, "externalSkipConfirm"),
+            externalPassHeaders = optionalBoolean(group, "externalPassHeaders"),
+            externalPassCookies = optionalBoolean(group, "externalPassCookies"),
         )
     }
 

@@ -66,6 +66,8 @@ class LibrarySnapshotTest {
                 2, "Bookmark", "https://example.test/other", JSONObject.NULL, 100L, 2L, 0L))) },
             true,
         )
+        parity(mutated { it.getJSONArray("bookmarks").put(JSONArray(listOf(
+            2, "Root copy", "https://example.test/a", JSONObject.NULL, 100, 0, 0))) }, true)
         val invalid = listOf(
             mutated { it.getJSONArray("bookmark_folders").getJSONArray(0).put(2, " ") },
             mutated { it.getJSONArray("bookmark_folders").getJSONArray(0).put(1, 99) },
@@ -82,7 +84,7 @@ class LibrarySnapshotTest {
             mutated { it.getJSONArray("bookmarks").getJSONArray(0).put(1, "x".repeat(SqlLike.MAX_URL_LENGTH + 1)) },
             mutated { it.getJSONArray("bookmarks").getJSONArray(0).put(5, 99) },
             mutated { it.getJSONArray("bookmarks").getJSONArray(0).put(0, 0) },
-            mutated { it.getJSONArray("bookmarks").put(JSONArray(listOf(2, "Dup", "https://example.test/a", JSONObject.NULL, 100, 0, 0))) },
+            mutated { it.getJSONArray("bookmarks").put(JSONArray(listOf(2, "Dup", "https://example.test/a", JSONObject.NULL, 100, 2, 0))) },
             mutated { it.getJSONArray("bookmarks").getJSONArray(0).put(6, "position") },
             mutated { it.getJSONArray("history").getJSONArray(0).put(2, "javascript:void(0)") },
             mutated { it.getJSONArray("history").getJSONArray(0).put(3, -1) },

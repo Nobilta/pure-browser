@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<resources>
+<resources xmlns:tools="http://schemas.android.com/tools">
+    <!-- Non-quantity count/format strings (two-number summaries, limits, fixed merge wording) intentionally use strings rather than plurals; PluralsCandidate suppressed per item. -->
     <string name="downloads_cleared_partial">Items cleared: %1$d; files that could not be deleted: %2$d.</string>
     <string name="cast_network_error">Unable to reach the device. Check your network and try again.</string>
     <string name="video_progress">%1$s / %2$s</string>
@@ -162,6 +163,11 @@
     <string name="ui_add_filter_list">Add filter list</string>
     <string name="ui_search">Search: %1$s</string>
     <string name="suggestion_visit_site">Visit %1$s</string>
+    <string name="omnibar_suggestions_title">Address bar suggestions</string>
+    <string name="omnibar_suggestions_bookmarks">Bookmarks</string>
+    <string name="omnibar_suggestions_history">Browsing history</string>
+    <string name="omnibar_suggestions_online">Online suggestions</string>
+    <string name="omnibar_suggestions_off">Off</string>
     <string name="ui_online_search_suggestions">Online search suggestions</string>
     <string name="ui_private_search_suggestions">Online suggestions in private mode</string>
     <string name="ui_system_downloads_folder">System Downloads folder</string>
@@ -380,7 +386,7 @@
     <string name="filter_rule_group_all_sites">All sites</string>
     <string name="filter_rule_group_unknown">Other rules</string>
     <string name="filter_rule_group_count">(%1$d)</string>
-    <string name="filter_rule_group_show_all">Show all %1$d rules</string>
+    <string name="filter_rule_group_show_all" tools:ignore="PluralsCandidate">Show all %1$d rules</string>
     <string name="filter_user_rule_failed">Could not be saved, so nothing changed</string>
     <string name="filter_user_rule_hidden">Hidden on this page. It comes back when the page is reloaded.</string>
     <string name="filter_user_rule_hidden_none">That image is not on the page any more.</string>
@@ -525,11 +531,9 @@
     <string name="exit_current_site">Leave site and go home</string>
     <string name="clear_shared_warning">This also clears private website data.</string>
     <string name="clear_all_website_data">Cookies, cache and website storage</string>
-    <string name="clear_history_period">History time range</string>
     <string name="clear_website_data">Website data</string>
     <string name="clear_cookies_only">Cookies only</string>
-    <string name="clear_normal_history">Normal browsing history</string>
-    <string name="clear_scope_normal_note">Applies to normal-mode website data, browsing history and permissions.</string>
+    <string name="clear_normal_history">Browsing history</string>
     <string name="clear_scope_private_isolated_note">Only normal-mode website data, browsing history and permissions are cleared. Current incognito tabs and website data are unaffected and are cleared when incognito ends. To clear only one site, use its site settings.</string>
     <string name="clear_scope_private_shared_note">Browsing history and permissions apply to normal mode only. Incognito history lives only in this session and is cleared when incognito ends.</string>
     <string name="clear_site_permissions">Remembered site permissions and app launches</string>
@@ -612,7 +616,7 @@
     <string name="filter_exception_match">Matched an exception rule</string>
     <string name="filter_block_match">Matched a blocking rule</string>
     <string name="filter_no_match">No matching network rule found</string>
-    <string name="filter_refused_count">Too many rules: %1$d could not be enabled. Turn off some subscriptions and try again.</string>
+    <string name="filter_refused_count" tools:ignore="PluralsCandidate">Too many rules: %1$d could not be enabled. Turn off some subscriptions and try again.</string>
     <string name="filter_explain_failed">Unable to analyze this request. Reload the filter lists and try again.</string>
     <string name="picture_in_picture">Picture in picture</string>
     <string name="background_playback">Background playback and picture-in-picture</string>
@@ -730,8 +734,8 @@
     <string name="filter_pending_download">Not downloaded</string>
     <string name="settings_import_filter_updates">First rule downloads: %1$d. Check progress in filtering settings.</string>
     <string name="settings_import_language_skipped">App language was skipped (follows system on Android 10–12).</string>
-    <string name="settings_import_bookmarks_note">Bookmarks: merge %1$d into %2$d saved; keep existing duplicates</string>
-    <string name="settings_import_history_note">History: merge %1$d into %2$d saved; keep the latest visit</string>
+    <string name="settings_import_bookmarks_note" tools:ignore="PluralsCandidate">Bookmarks: merge %1$d into %2$d saved; keep existing duplicates</string>
+    <string name="settings_import_history_note" tools:ignore="PluralsCandidate">History: merge %1$d into %2$d saved; keep the latest visit</string>
     <string name="settings_import_library_added">Added — bookmarks: %1$d; history entries: %2$d</string>
     <string name="site_permission_not_remembered">Your choice applies this time, but could not be remembered. Check or reset website settings.</string>
     <string name="privacy_cleanup_title">Browsing data cleanup</string>
@@ -989,7 +993,7 @@
     <string name="dev_storage_clear_confirm">Clear this storage for %1$s?</string>
     <string name="dev_storage_cookie_clear_confirm">Remove all cookies visible to the current address? Other cookies are not affected.</string>
     <string name="dev_storage_remove_confirm">Remove %1$s from storage for this page?</string>
-    <string name="dev_storage_remove_selected_confirm">Remove %1$d selected entries from storage for this page?</string>
+    <string name="dev_storage_remove_selected_confirm" tools:ignore="PluralsCandidate">Remove %1$d selected entries from storage for this page?</string>
     <string name="dev_storage_select">Select storage entries</string>
     <string name="dev_storage_cookie_not_removable">This cookie has no domain or path, so it cannot be removed.</string>
     <string name="dev_dom_inspect">Inspect element</string>
@@ -1255,7 +1259,7 @@
     <string name="script_keep_editing">Keep editing</string>
     <string name="migration_replace_action">Replace and restore</string>
     <string name="speech_use_online_voice">Use online voice</string>
-    <string name="filter_name_too_long">Use %1$d characters or fewer</string>
+    <string name="filter_name_too_long" tools:ignore="PluralsCandidate">Use %1$d characters or fewer</string>
     <string name="incognito_switch_unavailable">Incognito mode could not be switched. The previous mode was kept.</string>
     <string name="local_html_source">View source</string>
     <string name="local_html_wrap">Wrap lines</string>
@@ -1270,8 +1274,8 @@
     <string name="backup_translation_reading">Translation and reading</string>
     <string name="backup_translation_keys">Includes translation service API keys</string>
     <string name="backup_without_files">Excludes downloaded files</string>
-    <string name="backup_select_partial">Select all (%1$d full, %2$d partial)</string>
-    <string name="backup_items_selected">%1$d of %2$d selected</string>
+    <string name="backup_select_partial" tools:ignore="PluralsCandidate">Select all (%1$d full, %2$d partial)</string>
+    <string name="backup_items_selected" tools:ignore="PluralsCandidate">%1$d of %2$d selected</string>
     <string name="backup_select_next">Next</string>
     <string name="backup_precheck_title">Back up browser data</string>
     <string name="backup_cannot_save">Cannot back up</string>
@@ -1290,4 +1294,113 @@
     <string name="settings_backup_failed">Backup failed</string>
     <string name="settings_backup_not_saved">No backup was saved.</string>
     <string name="backup_partial_notice">Some data could not be read. You can back up the readable groups.</string>
+    <string name="home_switch_search_engine">Switch search engine, current: %1$s</string>
+    <string name="tab_position_index">Tab %1$d of %2$d</string>
+    <string name="external_downloader_system_choice">System app chooser</string>
+    <string name="download_with_external_app">Download with %1$s</string>
+    <string name="download_with_builtin">Use built-in downloader</string>
+    <string name="download_use_external">Use external downloader</string>
+    <string name="external_incognito_notice">The app will see the download URL. Cookies and the referring page stay private.</string>
+    <string name="external_downloader_title">Downloader</string>
+    <string name="external_mode_internal">Built-in downloader</string>
+    <string name="external_mode_chooser">Choose app every time</string>
+    <string name="external_mode_specific">Specific external app</string>
+    <string name="external_target_not_selected">Not selected</string>
+    <string name="external_target_app_title">External downloader app</string>
+    <string name="external_pass_cookies_title">Pass Cookie header</string>
+    <string name="external_pass_cookies_summary">Only for the selected app</string>
+    <string name="external_downloader_none_found">No external downloaders found on this device</string>
+    <string name="external_downloader_chooser_title">Open download with</string>
+    <string name="external_fallback_page_file">Page or in-memory files must be saved with the built-in downloader</string>
+    <string name="external_fallback_unsupported_url">This link scheme cannot be handed to an external downloader</string>
+    <string name="external_downloader_unavailable_fallback">Unable to open the external downloader</string>
+    <string name="cloud_sync_title">Cloud backup &amp; sync</string>
+    <string name="cloud_sync_subtitle">WebDAV encrypted backups and bookmark file sync</string>
+    <string name="webdav_server_section">WebDAV server</string>
+    <string name="webdav_url_label">Server URL</string>
+    <string name="webdav_username_label">Username</string>
+    <string name="webdav_password_label">Password</string>
+    <string name="webdav_password_saved_hint">Saved</string>
+    <string name="webdav_test_connection">Test</string>
+    <string name="webdav_save_connection">Save</string>
+    <string name="webdav_server_collapse">Collapse</string>
+    <string name="cloud_backup_section">Browser backup</string>
+    <string name="cloud_backup_keep_label">Backups to keep</string>
+    <string name="cloud_backup_upload">Back up now</string>
+    <string name="cloud_backup_refresh">Refresh</string>
+    <string name="cloud_backup_empty">No backups</string>
+    <string name="cloud_backup_restore">Restore</string>
+    <string name="cloud_backup_delete">Delete</string>
+    <string name="cloud_backup_delete_confirm">Delete this cloud snapshot? This cannot be undone.</string>
+    <string name="cloud_backup_password_title">Backup encryption password</string>
+    <string name="cloud_backup_password_notice">Keep this password for restoring backups.</string>
+    <string name="cloud_password_keystore_error">Android Keystore cannot decrypt saved credentials. Clear corrupted credentials and enter them again.</string>
+    <string name="cloud_clear_corrupted_secrets">Clear corrupted saved credentials</string>
+    <string name="webdav_cleartext_confirm_title">Use unencrypted HTTP?</string>
+    <string name="webdav_cleartext_confirm_msg">This URL uses plain HTTP. Credentials and data are not encrypted in transit; use only on a trusted LAN.</string>
+    <string name="bookmark_sync_section">Bookmark sync</string>
+    <string name="bookmark_sync_path_label">Bookmark file</string>
+    <string name="bookmark_sync_path_hint">bookmarks.xbel or bookmarks.html</string>
+    <string name="floccus_passphrase_label">File passphrase (optional)</string>
+    <string name="floccus_passphrase_saved_hint">Saved</string>
+    <string name="floccus_passphrase_clear">Clear passphrase</string>
+    <string name="bookmark_strategy_label">Sync mode</string>
+    <string name="bookmark_strategy_merge">Download only</string>
+    <string name="bookmark_strategy_mirror">Replace local bookmarks</string>
+    <string name="bookmark_auto_sync_label">Auto-sync</string>
+    <string name="bookmark_sync_now">Sync now</string>
+    <string name="bookmark_mirror_confirm_title">Replace local bookmarks?</string>
+    <string name="bookmark_mirror_confirm_msg" tools:ignore="PluralsCandidate">Local bookmarks will be replaced with %1$d cloud entries (%2$d skipped). Browsing history is kept. Continue?</string>
+    <string name="cloud_last_sync_never">Never synced</string>
+    <string name="cloud_last_sync_at">Last sync: %1$s · %2$s</string>
+    <string name="webdav_status_connected">Connection succeeded</string>
+    <string name="webdav_status_saved">Settings saved</string>
+    <string name="webdav_status_missing_fields">Enter server URL and username first</string>
+    <string name="webdav_status_missing_password">Enter the WebDAV password first</string>
+    <string name="webdav_status_invalid_config">Invalid server URL or path</string>
+    <string name="cloud_upload_done" tools:ignore="PluralsCandidate">Encrypted snapshot uploaded (%1$d old snapshots removed)</string>
+    <string name="cloud_snapshot_deleted">Snapshot deleted</string>
+    <string name="webdav_error_auth">Check your username and password</string>
+    <string name="webdav_error_generic">WebDAV request failed: %1$s</string>
+    <string name="bookmark_file_missing">Remote bookmark file not found: %1$s</string>
+    <string name="bookmark_sync_no_path">Enter a remote bookmark file path first</string>
+    <string name="bookmark_sync_lock_held">Another device is syncing. Try again later.</string>
+    <string name="bookmark_sync_unchanged">Already up to date</string>
+    <string name="bookmark_sync_merged" tools:ignore="PluralsCandidate">Added %1$d · Skipped %2$d</string>
+    <string name="bookmark_sync_mirrored" tools:ignore="PluralsCandidate">Mirrored %1$d bookmarks (%2$d skipped)</string>
+    <string name="cloud_mirror_confirm_action">Replace local</string>
+    <string name="bookmark_auto_mirror_skipped">Sync manually to replace bookmarks</string>
+    <string name="bookmark_sync_empty_file">Bookmark file contains no importable bookmarks or folders</string>
+    <string name="download_with_chooser">Download with another app</string>
+    <string name="cloud_restore_cancelled_background">Restore cancelled because the app went to background</string>
+    <string name="telemetry_section_title">Diagnostics</string>
+    <string name="telemetry_toggle_title">Anonymous crash &amp; version stats</string>
+    <string name="telemetry_details_title">What gets sent</string>
+    <string name="telemetry_details_body">Reporting starts after setup and only runs in the foreground in normal mode. Reports go to https://pb.net-api.indevs.in with the app version, Android API level, WebView major version and CPU architecture.\n\nVersion counts\nAt most once per UTC day, the app sends its language group and flags for the first report this month and the first report from this app data. A first report can follow an upgrade.\n\nCrash reports\nReports include an error category, a screen category and up to 48 Java frames with class, method and line number. They exclude error messages, file names and system traces. Native crashes and unresponsive apps are counted only when the previous session is confirmed to have been in normal mode.\n\nNo device ID, visited addresses, search terms, cookies, passwords or sync settings are sent. The service uses a temporary IP hash in memory for rate limits. It does not write IP addresses to the database.\n\nIncognito mode stops reporting and local crash recording. Turning this setting off also clears unsent reports.</string>
+    <string name="bookmark_copy_to">Copy to folder</string>
+    <string name="bookmark_two_way">Two-way sync</string>
+    <string name="bookmark_scope">Sync folder</string>
+    <string name="bookmark_scope_all">All bookmarks</string>
+    <string name="bookmark_scope_missing">Choose a folder</string>
+    <string name="bookmark_sync_checked" tools:ignore="PluralsCandidate">Synced %1$d bookmarks</string>
+    <string name="bookmark_sync_review">Review changes</string>
+    <string name="bookmark_sync_many" tools:ignore="PluralsCandidate">Sync will remove or replace the URLs of %1$d local bookmarks. Continue?</string>
+    <string name="bookmark_sync_pause">Open bookmark sync to confirm changes</string>
+    <string name="bookmark_sync_invalid">Check the bookmark file and passphrase</string>
+    <string name="bookmark_sync_unsupported">Use XBEL for two-way sync</string>
+    <string name="bookmark_sync_server">Server cannot safely update this file</string>
+    <string name="bookmark_sync_changed">Bookmarks changed. Try syncing again.</string>
+    <string name="bookmark_sync_missing_ids">Remote bookmarks have missing or reused IDs. Write the file once with a desktop tool such as Floccus, or link it again.</string>
+    <string name="bookmark_conflicts">Recovered bookmarks</string>
+    <string name="cloud_auto">Automatic backups</string>
+    <string name="cloud_interval">Frequency</string>
+    <string name="cloud_daily">Daily</string>
+    <string name="cloud_weekly">Weekly</string>
+    <string name="cloud_last_backup">Last backup</string>
+    <string name="cloud_auto_authorize">Save this password encrypted on this device for automatic backups?</string>
+    <string name="cloud_save_failed">Could not save changes</string>
+    <string name="webdav_cannot_connect">Could not connect to the server</string>
+    <string name="bookmark_folder_duplicate">This folder already contains that address</string>
+    <string name="cloud_unlock_needed">Unlock your passwords to finish the backup</string>
+    <string name="cloud_backup_retry">Backup failed. Will retry later.</string>
 </resources>

@@ -165,7 +165,6 @@ class MainActivityNavigationTest {
                 val pages = MainActivity::class.java.getDeclaredField("pages")
                     .apply { isAccessible = true }.get(activity) as BrowserPageHost
                 pages.current?.let(pages::discard)
-                pages.current = null
                 @Suppress("UNCHECKED_CAST")
                 val failed = MainActivity::class.java.getDeclaredField("profileUnavailable\$delegate")
                     .apply { isAccessible = true }.get(activity) as androidx.compose.runtime.MutableState<Boolean>
@@ -392,14 +391,13 @@ class MainActivityNavigationTest {
             try {
                 MainActivity::class.java.getDeclaredField("pages").apply { isAccessible = true }.set(activity, pages)
                 MainActivity::class.java.getDeclaredField("tabManager").apply { isAccessible = true }.set(activity, tabs)
-                pages.current = view
-                pages.ownerTabId = tabs.currentTab!!.id
+                pages.setForeground(view, tabs.currentTab!!.id)
                 assertTrue(activity.isCurrentWebView(view))
                 tabs.createTab("https://next.example/")
                 assertFalse(activity.isCurrentWebView(view))
                 BrowserWebViewClient(activity).doUpdateVisitedHistory(view, "https://previous.example/", false)
                 assertEquals("https://next.example/", tabs.currentTab!!.url)
-                pages.ownerTabId = tabs.currentTab!!.id
+                pages.setForeground(view, tabs.currentTab!!.id)
                 assertTrue(activity.isCurrentWebView(view))
             } finally { view.destroy(); tabs.cleanup() }
         }
@@ -413,14 +411,16 @@ class MainActivityNavigationTest {
         MainActivity::class.java.getDeclaredField("tabManager")
             .apply { isAccessible = true }.set(activity, tabs)
         BrowserPageHost(activity) {}.use { pages ->
+            val source = pages.acquire({}, { false })
+            pages.setForeground(source, tabs.currentTab!!.id)
             try {
                 MainActivity::class.java.getDeclaredField("pages")
                     .apply { isAccessible = true }.set(activity, pages)
                 state.onNavigationRequested("https://dead.invalid")
-                activity.onPageError("https://previous.example/", -2, "Previous failure")
+                activity.onPageError(source, "https://previous.example/", -2, "Previous failure")
                 assertNull(state.pageFailure)
                 assertTrue(state.isLoading)
-                activity.onPageError("https://dead.invalid/", -2, "DNS failure")
+                activity.onPageError(source, "https://dead.invalid/", -2, "DNS failure")
                 assertEquals("https://dead.invalid/", state.pageFailure?.url)
                 assertFalse(state.isLoading)
                 state.onPageFinished("https://dead.invalid/", false, false)
@@ -448,8 +448,7 @@ class MainActivityNavigationTest {
             }
             BrowserPageHost(activity) {}.use { pages ->
                 try {
-                    pages.current = view
-                    pages.ownerTabId = tabs.currentTab!!.id
+                    pages.setForeground(view, tabs.currentTab!!.id)
                     install("pages", pages)
                     install("tabManager", tabs)
                     state.onPageStarted(previous)
@@ -508,7 +507,7 @@ class MainActivityNavigationTest {
             val pages = MainActivity::class.java.getDeclaredField("pages")
                 .apply { isAccessible = true }.get(activity) as BrowserPageHost
             val oldTabId = tabs.currentTab!!.id
-            pages.ownerTabId = oldTabId
+            pages.setForeground(pages.current, oldTabId)
             fun setState(name: String, value: Boolean) {
                 val field = com.purebrowser.translate.TranslationController::class.java.declaredFields
                     .first { it.name.startsWith(name) && androidx.compose.runtime.MutableState::class.java.isAssignableFrom(it.type) }
@@ -534,11 +533,11 @@ class MainActivityNavigationTest {
             assertFalse(translation.sessionActive)
 
             // Initial empty about:blank finish on the fresh popup WebView must not flash Home.
-            activity.onPageFinished("about:blank", false, false)
+            activity.onPageFinished(activity.webView, "about:blank", false, false)
             assertTrue(tabs.isCurrentTabHomeSuppressed)
 
             // Once the real target URL begins loading, suppression clears cleanly.
-            activity.onPageStarted("https://popup-target.example/page")
+            activity.onPageStarted(activity.webView, "https://popup-target.example/page")
             assertFalse(tabs.isCurrentTabHomeSuppressed)
         } finally {
             controller.pause().stop().destroy()
@@ -554,6 +553,8 @@ class MainActivityNavigationTest {
         MainActivity::class.java.getDeclaredField("tabManager")
             .apply { isAccessible = true }.set(activity, tabs)
         BrowserPageHost(activity) {}.use { pages ->
+            val source = pages.acquire({}, { false })
+            pages.setForeground(source, tabs.currentTab!!.id)
             try {
                 MainActivity::class.java.getDeclaredField("pages")
                     .apply { isAccessible = true }.set(activity, pages)
@@ -564,14 +565,14 @@ class MainActivityNavigationTest {
                 pages.readyTabId = tabs.currentTab!!.id
                 MainActivity::class.java.getDeclaredField("lastMainFrameNavigationUrl")
                     .apply { isAccessible = true }.set(activity, "https://broken-link.invalid/")
-                activity.onPageError("https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_HOST_LOOKUP, "net::ERR_NAME_NOT_RESOLVED")
+                activity.onPageError(source, "https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_HOST_LOOKUP, "net::ERR_NAME_NOT_RESOLVED")
                 assertEquals("https://broken-link.invalid/", state.pageFailure?.url)
                 assertEquals("https://broken-link.invalid/", state.currentUrl)
                 assertNull("Failed navigation must clear stale readyTabId", pages.readyTabId)
 
                 // 2. Chromium fires late onPageStarted + onPageCommitVisible for its built-in error document.
                 assertTrue(state.isErrorDocumentCallback("https://broken-link.invalid/"))
-                activity.onPageStarted("https://broken-link.invalid/")
+                activity.onPageStarted(source, "https://broken-link.invalid/")
                 state.onPageCommitVisible("https://broken-link.invalid/")
                 assertNotNull("Late error-document start/commit must not clear PageRecovery", state.pageFailure)
 
@@ -580,13 +581,13 @@ class MainActivityNavigationTest {
                     override fun getUrl() = "https://broken-link.invalid/"
                 }
                 try {
-                    pages.current = departingView
+                    pages.setForeground(departingView, tabs.currentTab!!.id)
                     state.onNavigationRequested("https://next-dest.example/")
-                    activity.onPageError("https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                    activity.onPageError(departingView, "https://broken-link.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
                     assertEquals("https://next-dest.example/", state.currentUrl)
                     assertTrue(state.isLoading)
                 } finally {
-                    pages.current = null
+                    pages.setForeground(source, tabs.currentTab!!.id)
                     departingView.destroy()
                 }
 
@@ -601,7 +602,7 @@ class MainActivityNavigationTest {
                 tabs.currentTab!!.suppressHomeDashboard = true
                 tabs.notifyChanged()
                 state.onPageStarted("about:blank")
-                activity.onPageError("https://popup-dead.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                activity.onPageError(source, "https://popup-dead.invalid/", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
                 assertEquals("https://popup-dead.invalid/", state.pageFailure?.url)
                 assertFalse(tabs.isCurrentTabHomeSuppressed)
 
@@ -609,19 +610,19 @@ class MainActivityNavigationTest {
                 state.pageFailure = null
                 state.onPageStarted("https://live.example/")
                 state.onPageFinished("https://live.example/", false, false)
-                activity.onPageError("https://cancelled.example/", android.webkit.WebViewClient.ERROR_UNKNOWN, "")
+                activity.onPageError(source, "https://cancelled.example/", android.webkit.WebViewClient.ERROR_UNKNOWN, "")
                 assertNull(state.pageFailure)
                 assertEquals("https://live.example/", state.currentUrl)
 
                 state.onPageStarted("https://new.example/")
-                activity.onPageError("https://live.example/", android.webkit.WebViewClient.ERROR_CONNECT, "late error")
+                activity.onPageError(source, "https://live.example/", android.webkit.WebViewClient.ERROR_CONNECT, "late error")
                 assertTrue(state.isLoading)
                 assertEquals("https://new.example/", state.currentUrl)
                 assertNull(state.pageFailure)
 
                 // 6. Internal HSTS/HTTPS upgrade failure during explicit pending navigation is accepted.
                 state.onNavigationRequested("http://hsts.invalid/path?q=1")
-                activity.onPageError("https://hsts.invalid/path?q=1", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
+                activity.onPageError(source, "https://hsts.invalid/path?q=1", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED")
                 assertEquals("https://hsts.invalid/path?q=1", state.pageFailure?.url)
                 assertEquals("https://hsts.invalid/path?q=1", state.currentUrl)
 
@@ -632,13 +633,13 @@ class MainActivityNavigationTest {
                 state.onPageStarted("https://form.example/")
                 state.onPageFinished("https://form.example/", false, false)
                 state.onProgressChanged(10)
-                activity.onPageError("https://submit.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
+                activity.onPageError(source, "https://submit.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
                 assertEquals("https://submit.invalid/post", state.pageFailure?.url)
                 assertEquals("https://submit.invalid/post", state.currentUrl)
 
                 state.pageFailure = null
                 state.onPageStarted("https://other.example/")
-                activity.onPageError("https://stale-post.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
+                activity.onPageError(source, "https://stale-post.invalid/post", android.webkit.WebViewClient.ERROR_CONNECT, "net::ERR_CONNECTION_REFUSED", isPost = true)
                 assertNull(state.pageFailure)
                 assertEquals("https://other.example/", state.currentUrl)
             } finally {

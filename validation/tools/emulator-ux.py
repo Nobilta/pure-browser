@@ -2,6 +2,7 @@
 """ADB/UIAutomator helpers for repeatable signed-APK regression on a local emulator."""
 import argparse
 import base64
+from contextlib import contextmanager
 from functools import lru_cache
 import json
 import os
@@ -83,6 +84,34 @@ def resource_labels(name):
     the control actually uses instead.
     """
     return {values[name] for values in _translations if name in values}
+
+
+def open_tab_grid():
+    root, _ = nodes()
+    prefixes = tuple(label.split('%1$d')[0] for label in resource_labels('tabs_count'))
+    button = next(n for n in root.iter('node') if visible(n) and
+                  n.get('content-desc', '').startswith(prefixes))
+    tap_node(button)
+    expect(_translations[0]['tabs_search'])
+
+
+def tab_count(expected=None, timeout=4):
+    # TabsButton appends a localized badge to the private toolbar's accessibility name.
+    templates = [values['tabs_count'] + suffix for values in _translations
+                 for suffix in ('', ' · ' + values['incognito_badge'])]
+    patterns = [re.compile(re.escape(label).replace(re.escape('%1$d'), r'(\d+)')) for label in templates]
+    deadline = time.monotonic() + timeout
+    while True:
+        root, _ = nodes()
+        for node in root.iter('node'):
+            if visible(node):
+                for pattern in patterns:
+                    for label in ('content-desc', 'text'):
+                        count = pattern.fullmatch(node.get(label, ''))
+                        if count and (expected is None or int(count[1]) == expected):
+                            return int(count[1])
+        if expected is None or time.monotonic() >= deadline:
+            raise AssertionError('Tab count is not visible' if expected is None else f'Expected {expected} tabs')
 
 
 def prefixed_labels(prefix, name):
@@ -222,6 +251,45 @@ def run_cleanup(steps):
         except Exception as error:  # noqa: BLE001 - later resources still need restoration
             errors.append({'step': name, 'error': repr(error)})
     return errors
+
+
+def finish_cleanup(steps):
+    """Attempt every cleanup, keeping a failing scenario's original exception visible."""
+    errors = run_cleanup(steps)
+    if errors:
+        message = 'Cleanup failed: ' + repr(errors)
+        if sys.exc_info()[0] is None:
+            raise RuntimeError(message)
+        print(message, file=sys.stderr, flush=True)
+
+
+@contextmanager
+def debug_app_session(serial, package, reverse_port=None):
+    """Start and finish with a clean Debug app on a dedicated emulator. Keep shared mappings."""
+    global ADB, PACKAGE
+    if not re.fullmatch(r'emulator-\d+', serial) or package != 'com.purebrowser.debug':
+        raise ValueError('Requires com.purebrowser.debug on a dedicated emulator')
+    ADB = ['adb', '-s', serial]
+    PACKAGE = package
+    if adb('shell', 'getprop', 'ro.kernel.qemu') != '1':
+        raise ValueError('Requires a dedicated emulator')
+    if not adb('shell', 'run-as', package, 'id', '-u').isdigit():
+        raise RuntimeError('Cannot verify run-as for the Debug APK')
+    sdk = adb('shell', 'getprop', 'ro.build.version.sdk')
+
+    def clear():
+        if adb('shell', 'pm', 'clear', package) != 'Success':
+            raise RuntimeError('Cannot clear Debug app data')
+
+    cleanup = []
+    try:
+        if reverse_port is not None and acquire_reverse(reverse_port):
+            cleanup.append(('reverse', lambda: adb('reverse', '--remove', f'tcp:{reverse_port}')))
+        clear()
+        cleanup.insert(0, ('debug-data', clear))
+        yield sdk
+    finally:
+        finish_cleanup(cleanup)
 
 
 def set_text(text):
@@ -1041,9 +1109,11 @@ def launch(url=None):
         # Only a launcher open presents onboarding; an external URL leaves it for later.
         # A fresh install opens the one-time welcome dialog. Dismiss it once so the rest of the
         # suite starts from the browser, without adding a UI dump to every launch.
-        root, _ = nodes()
-        if match(root, _translations[0]["onboarding_skip_all"]) is not None:
-            tap(_translations[0]["onboarding_skip_all"])
+        skip = _translations[0]["onboarding_skip_all"]
+        # am start -W can return before the first accessibility tree is populated.
+        root, _ = nodes(await_labels=[skip, _translations[0]["cd_menu"]])
+        if match(root, skip) is not None:
+            tap(skip)
         _onboarding_checked = True
 
 

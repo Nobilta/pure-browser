@@ -73,6 +73,8 @@ pub(crate) fn is_valid_http_url(value: &str) -> bool {
         || host == ".."
         || host.contains('%')
         || host.chars().any(|c| FORBIDDEN_HOST_CHARS.contains(&c))
+        // Match LocalHtmlDocument.isLocalUrl before the HTML parser counts accepted bookmarks.
+        || host.to_ascii_lowercase().ends_with(".local.pure-browser.invalid")
     {
         return false;
     }

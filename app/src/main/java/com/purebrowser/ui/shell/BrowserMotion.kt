@@ -1,5 +1,6 @@
 package com.purebrowser.ui.shell
 
+import android.annotation.SuppressLint
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.ui.Alignment
@@ -150,6 +151,7 @@ internal object BrowserMotion {
  * user-managed rows ask for it. Placement is a spring because a row's neighbours are usually still
  * moving when it lands, and the fades are short enough not to lag behind them.
  */
+@SuppressLint("ModifierFactoryExtensionFunction") // Modifier.animateItem is a LazyItemScope member extension, so this factory must keep the LazyItemScope receiver.
 @Composable
 internal fun LazyItemScope.userItemMotion(): Modifier = Modifier.animateItem(
     fadeInSpec = BrowserMotion.itemFadeIn(),
@@ -158,6 +160,7 @@ internal fun LazyItemScope.userItemMotion(): Modifier = Modifier.animateItem(
 )
 
 /** The same motion for editable shortcut cells, including moves across grid rows. */
+@SuppressLint("ModifierFactoryExtensionFunction") // Modifier.animateItem is a LazyGridItemScope member extension, so this factory must keep the LazyGridItemScope receiver.
 @Composable
 internal fun LazyGridItemScope.userItemMotion(): Modifier = Modifier.animateItem(
     fadeInSpec = BrowserMotion.itemFadeIn(),

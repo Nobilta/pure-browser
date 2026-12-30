@@ -5,7 +5,6 @@ import base64
 import importlib.util
 import json
 from pathlib import Path
-import re
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -58,17 +57,6 @@ def check_playback(serial):
                       and any(n.get('content-desc', '').startswith(prefix) for prefix in prefixes))
         ux.tap_node(button)
         ux.expect('Choose media to cast')
-
-    def tab_count():
-        patterns = [re.compile(re.escape(label).replace('%1\\$d', r'(\d+)'))
-                    for label in ux.resource_labels('tabs_count')]
-        for node in ux.nodes()[0].iter('node'):
-            for key in ('text', 'content-desc'):
-                for pattern in patterns:
-                    found = pattern.fullmatch(node.get(key, ''))
-                    if found:
-                        return int(found[1])
-        raise AssertionError('Tab count is not visible')
 
     try:
         ux.launch('http://127.0.0.1:8875/cast-play-fixture.html')
@@ -140,7 +128,7 @@ def check_playback(serial):
         for source in ('stream-secondary.m3u8?token=stream', 'cast-sample.mpd?token=dash%2Bsource'):
             ux.tap('Refresh sources')
             ux.tap('Play primary')
-            count = tab_count()
+            count = ux.tab_count()
             cast()
             activate(source.split('?')[0], 'download_confirm_action')
             ux.expect('Download file?')
@@ -152,7 +140,7 @@ def check_playback(serial):
             root = ux.nodes()[0]
             if ux.match(root, 'Download file?') is not None:
                 ux.tap('Cancel')
-            assert tab_count() == count + 1, 'Manifest Play did not open a new tab'
+            assert ux.tab_count() == count + 1, 'Manifest Play did not open a new tab'
             # The browsing address bar shows the page title/host. Inspect the edit value
             # to verify that navigation preserved the complete manifest URL.
             ux.tap('Edit address')
@@ -165,7 +153,7 @@ def check_playback(serial):
             ux.expect('Edit address')
             back()
             ux.expect('Cast playback fixture')
-            assert tab_count() == count, 'Back did not close the media child tab'
+            assert ux.tab_count() == count, 'Back did not close the media child tab'
             record(source.split('?')[0] + ': Download opens confirmation; Play opens the full URL in a new tab; Back returns')
     except Exception as error:
         result['error'] = str(error)

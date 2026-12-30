@@ -3,6 +3,8 @@ package com.purebrowser.core
 import android.app.Activity
 import android.app.Application
 import android.webkit.WebView
+import com.purebrowser.site.SiteSettings
+import com.purebrowser.tabs.TabState
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -68,11 +70,41 @@ class BrowserPageHostTest {
             })
             assertEquals(listOf("release", "evict"), events)
             assertNotSame(released.single(), view)
-            host.current = view
+            host.setForeground(view, null)
             host.close()
             assertNull(host.current)
             assertEquals(2, released.size)
             assertTrue(shadowOf(view).wasDestroyCalled())
+        } finally { host.close(); activity.pause().stop().destroy() }
+    }
+
+    @Test fun backgroundOpenerLossAndLateCallbacksLeaveThePopupAndReplacementAlone() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup()
+        val released = mutableListOf<WebView>()
+        val host = BrowserPageHost(activity.get()) { released += it }
+        try {
+            fun page(id: String) = BrowserPageHost.ParkedPage(TabState(id), host.acquire({}, { false }),
+                WorkerDocument(), SiteSettings(), filtering = true)
+            val opener = page("opener")
+            val child = page("child")
+            host.popups.connect(opener.tab.id, opener, child.tab.id, child)
+            opener.background = true
+            host.setForeground(child.view, child.tab.id)
+            host.publishDocument(child.tab.id, child.document)
+            assertEquals(BrowserPageHost.RendererLoss.BACKGROUND, host.releaseRenderer(opener.view, child.tab.id))
+            assertFalse(opener.background)
+            assertNull(host.resident(opener.tab.id))
+            assertTrue(host.requests.owns(child.view))
+            assertNull(host.popups[child.tab.id])
+            assertSame(child.view, host.selectedView(child.tab.id))
+
+            val replacement = host.acquire({}, { false })
+            host.setForeground(replacement, opener.tab.id)
+            assertEquals(BrowserPageHost.RendererLoss.RELEASED, host.releaseRenderer(opener.view, opener.tab.id))
+            assertSame(replacement, host.selectedView(opener.tab.id))
+            assertEquals(listOf(opener.view), released)
+            assertEquals(BrowserPageHost.RendererLoss.SELECTED, host.releaseRenderer(replacement, opener.tab.id))
+            assertNull(host.current)
         } finally { host.close(); activity.pause().stop().destroy() }
     }
 
@@ -84,8 +116,7 @@ class BrowserPageHostTest {
             val opener = host.acquire({}, { false })
             val popup = host.acquire({}, { false })
             host.holdForPopup(opener, popup)
-            host.current = popup
-            host.ownerTabId = "popup"
+            host.setForeground(popup, "popup")
             host.close()
             assertEquals(setOf(opener, popup), released.toSet())
             assertFalse(shadowOf(opener).wasDestroyCalled())

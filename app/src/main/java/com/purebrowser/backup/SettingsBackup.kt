@@ -79,10 +79,13 @@ data class BackupBrowser(
     val pullToRefresh: Boolean? = null,
     val autoCheckUpdates: Boolean? = null,
     val incognitoEnabled: Boolean? = null,
+    val bookmarkSuggestionsEnabled: Boolean? = null,
+    val historySuggestionsEnabled: Boolean? = null,
     val searchSuggestionsEnabled: Boolean? = null,
     val privateSearchSuggestionsEnabled: Boolean? = null,
     val clearOnExit: Boolean? = null,
     val clearScope: com.purebrowser.privacy.ClearDataRequest? = null,
+    val crashAndStatsEnabled: Boolean? = null,
     val blockThirdPartyCookies: Boolean? = null,
     val browserFullscreenEnabled: Boolean? = null,
     val video: BackupVideo? = null,
@@ -132,6 +135,14 @@ data class BackupDownloads(
     val directoryModeHint: String? = null,
     val maxConcurrentDownloads: Int? = null,
     val speedLimitKib: Int? = null,
+    val externalMode: String? = null,
+    val externalPackageName: String? = null,
+    val externalActivityName: String? = null,
+    val externalAppLabel: String? = null,
+    val externalProtocol: String? = null,
+    val externalSkipConfirm: Boolean? = null,
+    val externalPassHeaders: Boolean? = null,
+    val externalPassCookies: Boolean? = null,
 )
 
 data class BackupFiltering(

@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%2010%2B%20%C2%B7%20arm64--v8a-3ddc84)](#install-and-migrate)
 
-Pure Browser is a ~3.4 MB open-source Android browser built on the system WebView with Kotlin, Jetpack Compose, and a native Rust ad-filtering engine. There is no account system, no news feed, and no telemetry: your tabs, bookmarks, history, passwords, and settings stay on your device.
+Pure Browser is a ~3.4 MB open-source Android browser built on the system WebView with Kotlin, Jetpack Compose, and a native Rust ad-filtering engine. It has no account system, news feed, or third-party analytics SDK. Tabs, bookmarks, history, passwords, and settings stay on your device by default. You can review or turn off [anonymous crash reports and version statistics](docs/features.md#匿名崩溃与版本统计).
 
 **[Download latest](https://github.com/Nobilta/pure-browser/releases/latest)** · [Main features](#main-features) · [Power tools](#power-tools-and-privacy) · [Install and migrate](#install-and-migrate) · [Report an issue](https://github.com/Nobilta/pure-browser/issues)
 
@@ -27,12 +27,12 @@ The parts you use most in daily browsing. See the [feature guide](docs/features.
 
 <table>
 <tr>
-<td width="38%" valign="top"><img src="docs/screenshots/en/home.png" width="210" alt="Home page and address bar"></td>
+<td width="38%" valign="top"><img src="docs/screenshots/en/home.png" width="210" alt="Home search box and engine switcher showing Bing"></td>
 <td valign="top">
 
 <h3>Clean home page and flexible address bar</h3>
 
-Keep the home page down to a search bar and your own shortcuts. First-run setup selects Bing by default, and you can switch or add custom web search and reverse image search engines. Place the address bar at the top (auto-hiding on scroll or pinned) or keep it at the bottom. Dark mode, automatic page darkening, browser fullscreen, and optional pull-to-refresh live in appearance settings, while custom user agents can be set per site.
+Keep the home page down to a search bar and your own shortcuts. Bing is selected by default. With the address bar at the top, tap the engine name on the right of the home search box to switch engines. Pure Browser remembers your choice. You can also add custom web and reverse image search engines. The top address bar hides on scroll by default. Pin it or move it to the bottom to keep it visible. Appearance settings include dark mode, automatic page darkening, browser fullscreen and optional pull-to-refresh. You can set a custom user agent per site.
 
 </td>
 </tr>
@@ -145,13 +145,15 @@ No cloud account needed. In **Settings → Backup and restore**, pick any subset
 - Supports **HTTP(S), FTP, and on-demand HLS video**, with pre-download filename/folder selection, status filters, multi-select batch actions, concurrency, and speed limits.
 - When an expiring download link stops working, **replace the URL and resume after verifying file integrity** instead of starting over.
 - Save loaded pages as MHTML archives, plain article text, or PDF via Android print.
+- Use the built-in downloader by default, choose a **third-party downloader** each time, or select an app such as ADM or 1DM. Regular browsing passes the referring page and user agent when available. Cookie sharing is off by default and requires your permission for a specific app. Changing the app or mode resets that permission. In Incognito, the app sees the download URL but receives neither cookies nor the referring page. If a manual handoff from the built-in prompt fails, you can still download with your chosen filename and folder.
 
 ### Clear privacy and security boundaries
 
 - **Named external app prompts**: before handing a link to another app, Pure Browser resolves and shows the target app name (e.g., *"Open \<App\>?"*) and strips unsafe intent extras and flags.
-- **No silent background downloads**: site download permissions offer only **Ask** and **Block**.
+- Sites have only **Ask** and **Block** download permissions. **Built-in downloads and Incognito always ask for confirmation in the browser.** When you enable an external downloader, regular browsing sends eligible download links directly to the app, once per link on that page for a specific app. Returning from the system chooser lets you choose again.
 - **Local encrypted passwords, never auto-submitted**: optional master password; autofill activates only on top-level HTTPS pages with script isolation, lets you choose among multiple accounts, and never submits forms automatically.
 - **Honest Incognito boundaries**: Incognito history, tabs, and pins clear on exit, while explicitly saved bookmarks, settings, and accepted downloads remain. When an older Android WebView lacks multi-profile isolation, the Incognito tab panel shows a persistent notice (see [compatibility limits](docs/incognito-policy.md#兼容范围)).
+- **Anonymous crash reports and version statistics** are selected by default. Reporting starts after setup and runs only in the foreground in normal mode. Version statistics are sent at most once per UTC day. Crash reports exclude error messages, file names, device IDs, and browsing content. Incognito pauses both reporting and local crash recording. Review the details or turn reporting off during setup or under **Settings → Privacy and data → Diagnostics**.
 
 ## Install and migrate
 
@@ -165,12 +167,15 @@ Starting with 1.0.0, you can have both the new app and the old app installed.
 | Using the old app | Install `PureBrowser-v0.27.0-migration.apk` over the old app. Open it, follow the prompt to install the bundled receiver and transfer your data, then upgrade the receiver with the latest `PureBrowser-v<version>-release.apk`. |
 | New app already installed, data is still in the old app | Install the 0.27.0 migration APK over the old app and choose **Export backup**. Select groups, set a password and save the file. In the new app, open **Settings → Backup and restore → Restore browser backup**, choose the file and review the preview before restoring. |
 
+Connect your WebDAV server in **Settings → Backup and restore → Cloud backup & sync** to upload encrypted snapshots manually or authorize the device to save your backup password for daily or weekly backups. Review the contents of a snapshot before restoring it.
+
+Sync all bookmarks or a selected folder both ways with desktop tools such as Floccus through a shared XBEL file, in plain text or the Floccus passphrase-encrypted format. You can also import XBEL or Netscape HTML by merging bookmarks or confirming replacement of your entire local collection. Connection credentials and saved passphrases are encrypted on the device and excluded from backups.
+
 Verify your data in the new app before uninstalling the old one, and keep your backup password safe. Restoring replaces local data for the groups present in the backup. Website sessions and storage, site and system permissions, and incognito sessions do not migrate; downloads migrate records only, so keep the downloaded files separately. See [backup and migration](docs/features.md#浏览器备份与迁移).
 
 Install future updates over the existing version. Use **Settings → About and updates** to check manually or turn off startup checks. The app checks the file hash, package name, version, signature and device compatibility before installing; for manual downloads, compare against the matching `SHA256SUMS` file.
 
 [Changelog](docs/changelog.md) · [Distribution guide](docs/releasing.md#平台职责与切换准备)
-
 ## Build from source
 
 The project uses Kotlin, Jetpack Compose and Rust, and builds on macOS, Linux and Windows (run scripts from Git Bash on Windows). Follow the [development setup guide](docs/building.md#环境与版本来源) to install the JDK, Android SDK/NDK, Rust, Node.js and Python.

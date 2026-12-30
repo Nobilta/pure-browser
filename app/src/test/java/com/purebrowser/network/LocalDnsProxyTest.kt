@@ -12,6 +12,9 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LocalDnsProxyTest {
+    // Explicit backlog above the 64-connection burst; Windows defaults ServerSocket(0) to 50.
+    private fun newOriginServer() = ServerSocket(0, 128)
+
     @Test fun secondAttemptUsesTheOtherAddressFamilyWithoutDroppingAddresses() {
         val v6 = InetAddress.getByName("2001:db8::1")
         val other6 = InetAddress.getByName("2001:db8::2")
@@ -52,7 +55,7 @@ class LocalDnsProxyTest {
         for (response in listOf(
             "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
             "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nOK\r\n0\r\nX-End: yes\r\n\r\n",
-        )) ServerSocket(0).use { origin ->
+        )) newOriginServer().use { origin ->
             val received = java.util.concurrent.CompletableFuture<String>()
             val server = thread(isDaemon = true) {
                 origin.accept().use { socket ->
@@ -78,7 +81,7 @@ class LocalDnsProxyTest {
     }
 
     @Test fun upgradeRequires101AndThenPreservesEagerBytes() {
-        for (accepted in listOf(false, true)) ServerSocket(0).use { origin ->
+        for (accepted in listOf(false, true)) newOriginServer().use { origin ->
             val received = java.util.concurrent.CompletableFuture<String>()
             thread(isDaemon = true) {
                 origin.accept().use { socket ->
@@ -135,7 +138,7 @@ class LocalDnsProxyTest {
     }
 
     @Test fun largeHeadersPreserveEagerTunnelBytes() {
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             val count = 40
             val body = ByteArray(4096) { (it % 251).toByte() }
             val finished = CountDownLatch(1)
@@ -180,7 +183,7 @@ class LocalDnsProxyTest {
     }
 
     @Test fun aNormalConnectionBurstQueuesAndCompletesWithoutDroppingClients() {
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             val entered = CountDownLatch(8)
             val proceed = CountDownLatch(1)
             val accepted = java.util.concurrent.CopyOnWriteArrayList<Socket>()
@@ -204,7 +207,7 @@ class LocalDnsProxyTest {
     }
 
     @Test fun httpPostKeepsBodyAndTargetAndDropsProxyCredentials() {
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             val done = CountDownLatch(1)
             var received = ""
             var body = ""
@@ -240,7 +243,7 @@ class LocalDnsProxyTest {
 
     @Test fun connectStreamsOpaqueBytesAndPreservesHalfCloseWithBackpressure() {
         val payload = ByteArray(1024 * 1024) { (it % 251).toByte() }
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             val done = CountDownLatch(1)
             var received = byteArrayOf()
             thread(isDaemon = true) {
@@ -280,7 +283,7 @@ class LocalDnsProxyTest {
     }
 
     @Test fun closingProxyReleasesEstablishedTunnels() {
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             origin.soTimeout = 3_000
             val failed = java.util.concurrent.atomic.AtomicBoolean()
             LocalDnsProxy(onFailure = { failed.set(true) }) { listOf(InetAddress.getLoopbackAddress()) }.use { proxy ->
@@ -304,7 +307,7 @@ class LocalDnsProxyTest {
     @Test fun interruptedRelayRetiresTheProxyAndReportsFailure() {
         val failures = java.util.concurrent.atomic.AtomicInteger()
         val notified = CountDownLatch(1)
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             origin.soTimeout = 3_000
             LocalDnsProxy(onFailure = { failures.incrementAndGet(); notified.countDown() }) {
                 listOf(InetAddress.getLoopbackAddress())
@@ -358,7 +361,7 @@ class LocalDnsProxyTest {
     @Test fun slowResolverBeyondDeadlineEventuallyReleasesWorkersForSubsequentRequests() {
         val release = CountDownLatch(1)
         val started = CountDownLatch(8)
-        ServerSocket(0).use { origin ->
+        newOriginServer().use { origin ->
             val server = thread(isDaemon = true) {
                 origin.accept().use { socket ->
                     socket.soTimeout = 3_000

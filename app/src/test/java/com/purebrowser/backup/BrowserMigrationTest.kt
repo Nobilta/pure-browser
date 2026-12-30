@@ -42,6 +42,32 @@ class BrowserMigrationTest {
         app.history.close()
     }
 
+    @Test fun scheduledBackupDistinguishesUnselectedMissingAndEmptySessions() = runBlocking {
+        val home = HomeRepository(app)
+        val prefs = app.getSharedPreferences("normal_tabs", Context.MODE_PRIVATE)
+        home.importSettings(null, null, false)
+        val partial = app.settingsTransfer.collectScheduledBackup("test").backup
+        assertEquals(listOf("tabs"), partial.missingGroups)
+        val tabs = TabManager()
+        try {
+            tabs.createTab("https://keep.test/", title = "Keep")
+            val target = tabs.snapshotMetadata().getString("tabs")
+            prefs.edit().putString("tabs", target).putInt("current", 1).commit()
+            val prepared = app.passwords.prepareImport(requireNotNull(partial.passwords))
+            assertTrue(app.settingsTransfer.apply(partial, prepared).failed.isEmpty())
+            assertEquals(target, prefs.getString("tabs", null))
+        } finally { tabs.cleanup() }
+        home.importSettings(null, null, true)
+        prefs.edit().clear().commit()
+        assertThrows(IllegalArgumentException::class.java) {
+            runBlocking { app.settingsTransfer.collectScheduledBackup("test") }
+        }
+        prefs.edit().putString("tabs", "[]").putInt("current", -1).commit()
+        val complete = app.settingsTransfer.collectScheduledBackup("test").backup
+        assertTrue(complete.missingGroups.isEmpty())
+        assertEquals("[]", complete.migration!!.tabSnapshot().getString("tabs"))
+    }
+
     @Test fun nonFiniteSpeechRateUsesReaderDefaultOnExport() = runBlocking {
         app.getSharedPreferences("reader_speech", Context.MODE_PRIVATE).edit().putFloat("rate", Float.NaN).commit()
         val result = app.settingsTransfer.collectMigration(

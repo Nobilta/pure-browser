@@ -20,8 +20,8 @@ val keystoreProps = Properties().apply {
     if (f.exists()) f.inputStream().use { load(it) }
 }
 
-val newVersionCode = 117
-val newVersionName = "1.1.0"
+val newVersionCode = 118
+val newVersionName = "1.2.0"
 
 android {
     namespace = "com.purebrowser"
@@ -81,6 +81,12 @@ android {
         ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:.*:CVS:thumbs.db:picasa.ini:*~:PublicSuffixDatabase.list"
         // Keep dependency translations aligned with the languages this browser offers.
         localeFilters += listOf("en", "zh", "b+zh+Hant")
+    }
+
+    dependenciesInfo {
+        // Direct / IzzyOnDroid distribution does not attach Play dependency metadata.
+        includeInApk = false
+        includeInBundle = false
     }
 
     buildFeatures {
@@ -144,7 +150,10 @@ android {
         // A browser touches a lot of deprecated-but-necessary WebView surface.
         warningsAsErrors = false
         abortOnError = true
-        disable += setOf("GradleDependency")
+        // GradleDependency / AndroidGradlePluginVersion: versions pinned by lockfiles and CI matrix.
+        // OldTargetApi: targetSdk intentionally stays 35 (see gradle/libs.versions.toml DLNA local-network note).
+        // ChromeOsAbiSupport: release ships arm64-v8a only by policy; ChromeOS uses ARM translation.
+        disable += setOf("GradleDependency", "AndroidGradlePluginVersion", "OldTargetApi", "ChromeOsAbiSupport")
     }
 
     testOptions {
@@ -393,86 +402,100 @@ tasks.withType<org.gradle.api.tasks.testing.Test>().configureEach {
 // plain sdk=34 / Application sandbox (with no method-level @Config overrides) can therefore run in
 // several forked JVMs, while multi-@Config / custom-Application / custom-shadow / non-Robolectric
 // classes stay in one serial JVM exactly as `testDebugUnitTest` runs them.
-// `testDebugUnitTest` itself is unchanged for `--tests` filtering; `testDebugUnitTestFast` runs both halves.
+// `testDebugUnitTest` itself is unchanged for `--tests` filtering; `testDebugUnitTestFast` runs three
+// disjoint buckets in parallel: plain Robolectric classes (multi-fork), App::class Robolectric classes
+// (dedicated single fork), and the remaining serial/JNI/multi-SDK classes (single fork).
 // Using a Gradle ValueSource ensures Configuration Cache re-evaluates the source scan on every build
 // and invalidates automatically when test files are added, deleted, renamed, or change @Config.
-abstract class PlainRobolectricTestsSource :
-    org.gradle.api.provider.ValueSource<List<String>, PlainRobolectricTestsSource.Parameters> {
+abstract class RobolectricTestGroupsSource :
+    org.gradle.api.provider.ValueSource<Map<String, List<String>>, RobolectricTestGroupsSource.Parameters> {
     interface Parameters : org.gradle.api.provider.ValueSourceParameters {
         val testSourceDir: org.gradle.api.file.DirectoryProperty
     }
 
-    override fun obtain(): List<String> {
+    override fun obtain(): Map<String, List<String>> {
         val root = parameters.testSourceDir.get().asFile
-        if (!root.isDirectory) return emptyList()
+        if (!root.isDirectory) return mapOf("parallel" to emptyList(), "app" to emptyList())
         val runWithPattern = Regex("""@RunWith\s*\(\s*RobolectricTestRunner::class\s*\)""")
         val configCallPattern = Regex("""@Config\s*\(""")
         val declarationPattern = Regex(
-            """@Config\(([^)]*)\)\s*\r?\n\s*(?:internal |private )?(?:open )?class (\w+)""",
+            """@Config\(([^)]*)\)\s*\r?\n(?:\s*@\w[\w.]*(?:\([^)]*\))?\s*\r?\n)*\s*(?:internal |private )?(?:open )?class (\w+)""",
         )
         val plainConfig = Regex(
             """\s*sdk\s*=\s*\[34],\s*application\s*=\s*(?:android\.app\.)?Application::class(?:,\s*qualifiers\s*=\s*"[^"]*")?\s*""",
         )
+        val appConfig = Regex(
+            """\s*sdk\s*=\s*\[34]\s*,\s*application\s*=\s*(?:com\.purebrowser\.)?App::class(?:\s*,\s*(?:qualifiers\s*=\s*"[^"]*"|shadows\s*=\s*\[[^\]]*]))*\s*,?\s*""",
+            RegexOption.DOT_MATCHES_ALL,
+        )
         val packagePattern = Regex("""^package\s+([\w.]+)""", RegexOption.MULTILINE)
-        return root.walkTopDown()
-            .filter { it.isFile && it.extension == "kt" }
-            .mapNotNull { source ->
-                val text = source.readText()
-                if (runWithPattern.findAll(text).count() != 1) return@mapNotNull null
-                // Any method-level @Config (e.g. App::class, shadows, or another SDK) creates a second
-                // Robolectric sandbox classloader and must stay out of the parallel JNI-bearing pool.
-                if (configCallPattern.findAll(text).count() != 1) return@mapNotNull null
-                val declaration = declarationPattern.find(text) ?: return@mapNotNull null
-                if (!plainConfig.matches(declaration.groupValues[1])) return@mapNotNull null
-                val pkg = packagePattern.find(text)?.groupValues?.get(1) ?: return@mapNotNull null
-                pkg + "." + declaration.groupValues[2]
+        val parallel = mutableListOf<String>()
+        val app = mutableListOf<String>()
+        for (source in root.walkTopDown().filter { it.isFile && it.extension == "kt" }) {
+            val text = source.readText()
+            if (runWithPattern.findAll(text).count() != 1) continue
+            // Any method-level @Config creates a second Robolectric sandbox classloader inside the class
+            // and stays in the serial bucket.
+            if (configCallPattern.findAll(text).count() != 1) continue
+            val declaration = declarationPattern.find(text) ?: continue
+            val pkg = packagePattern.find(text)?.groupValues?.get(1) ?: continue
+            val fqn = pkg + "." + declaration.groupValues[2]
+            val configArgs = declaration.groupValues[1]
+            when {
+                plainConfig.matches(configArgs) -> parallel += fqn
+                appConfig.matches(configArgs) -> app += fqn
             }
-            .sorted()
-            .toList()
+        }
+        return mapOf("parallel" to parallel.sorted(), "app" to app.sorted())
     }
 }
 
-val plainRobolectricTestsProvider = providers.of(PlainRobolectricTestsSource::class) {
+val robolectricTestGroupsProvider = providers.of(RobolectricTestGroupsSource::class) {
     parameters.testSourceDir.set(layout.projectDirectory.dir("src/test/java"))
 }
 
 afterEvaluate {
     val baseline = tasks.named<org.gradle.api.tasks.testing.Test>("testDebugUnitTest")
-    fun clone(name: String, parallel: Boolean) = tasks.register<org.gradle.api.tasks.testing.Test>(name) {
-        group = "verification"
-        val source = baseline.get()
-        val plainTests = plainRobolectricTestsProvider.get()
-        // Keep Test's native classpath/testClassesDirs sensitivities intact, and add ONLY AGP's
-        // Robolectric resource/asset/manifest/config outputs so resource/asset/manifest-only edits
-        // invalidate up-to-date and build-cache checks cleanly.
-        inputs.files(
-            tasks.named("mergeDebugAssets"),
-            tasks.named("processDebugUnitTestManifest"),
-            tasks.named("packageDebugUnitTestForUnitTest"),
-            tasks.named("generateDebugUnitTestConfig"),
-        ).withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
-        testClassesDirs = source.testClassesDirs
-        classpath = source.classpath
-        // AGP hands Robolectric its resource/manifest locations through the baseline task.
-        systemProperties(source.systemProperties)
-        jvmArgs(source.jvmArgs ?: emptyList<String>())
-        jvmArgumentProviders.addAll(source.jvmArgumentProviders)
-        maxHeapSize = "1024m"
-        maxParallelForks = if (parallel) (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4) else 1
-        check(plainTests.isNotEmpty()) { "plainRobolectricTests matched no test classes" }
-        if (parallel) {
-            plainTests.forEach { filter.includeTestsMatching(it) }
-            filter.isFailOnNoMatchingTests = true
-        } else {
-            plainTests.forEach { filter.excludeTestsMatching(it) }
+    fun clone(name: String, maxForks: Int, include: List<String>?, exclude: List<String>?) =
+        tasks.register<org.gradle.api.tasks.testing.Test>(name) {
+            group = "verification"
+            val source = baseline.get()
+            // Keep Test's native classpath/testClassesDirs sensitivities intact, and add ONLY AGP's
+            // Robolectric resource/asset/manifest/config outputs so resource/asset/manifest-only edits
+            // invalidate up-to-date and build-cache checks cleanly.
+            inputs.files(
+                tasks.named("mergeDebugAssets"),
+                tasks.named("processDebugUnitTestManifest"),
+                tasks.named("packageDebugUnitTestForUnitTest"),
+                tasks.named("generateDebugUnitTestConfig"),
+            ).withPathSensitivity(org.gradle.api.tasks.PathSensitivity.RELATIVE)
+            testClassesDirs = source.testClassesDirs
+            classpath = source.classpath
+            // AGP hands Robolectric its resource/manifest locations through the baseline task.
+            systemProperties(source.systemProperties)
+            jvmArgs(source.jvmArgs ?: emptyList<String>())
+            jvmArgumentProviders.addAll(source.jvmArgumentProviders)
+            maxHeapSize = "1024m"
+            maxParallelForks = maxForks
+            if (include != null) {
+                check(include.isNotEmpty()) { "$name matched no test classes" }
+                include.forEach { filter.includeTestsMatching(it) }
+                filter.isFailOnNoMatchingTests = true
+            }
+            exclude?.forEach { filter.excludeTestsMatching(it) }
         }
-    }
-    val parallelTests = clone("testDebugUnitTestParallel", parallel = true)
-    val serialTests = clone("testDebugUnitTestSerial", parallel = false)
+    val groups = robolectricTestGroupsProvider.get()
+    val plainTests = groups.getValue("parallel")
+    val appTests = groups.getValue("app")
+    check(plainTests.intersect(appTests.toSet()).isEmpty()) { "Test groups must be disjoint" }
+    val parallelForks = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(1, 4)
+    val parallelTests = clone("testDebugUnitTestParallel", maxForks = parallelForks, include = plainTests, exclude = null)
+    val appClassTests = clone("testDebugUnitTestApp", maxForks = 1, include = appTests, exclude = null)
+    val serialTests = clone("testDebugUnitTestSerial", maxForks = 1, include = null, exclude = plainTests + appTests)
     tasks.register("testDebugUnitTestFast") {
         group = "verification"
-        description = "Runs the same unit tests as testDebugUnitTest, plain Robolectric classes in parallel forks."
-        dependsOn(parallelTests, serialTests)
+        description = "Runs the same unit tests as testDebugUnitTest across disjoint parallel, App, and serial buckets."
+        dependsOn(parallelTests, appClassTests, serialTests)
     }
 }
 

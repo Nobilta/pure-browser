@@ -69,26 +69,24 @@ class MainActivityConsoleWiringTest {
         val logs = field(activity, "consoleLogs") as ConsoleLogStore
         val viewA = pages.current!!
         val ownerTabId = session.normalTabs.currentTab!!.id
-        pages.ownerTabId = ownerTabId
+        pages.setForeground(viewA, ownerTabId)
         logs.setVisible(viewA, true)
 
         // Tab A emits a line into its own buffer.
-        assertTrue(activity.onConsoleMessage(ConsoleMessage("from-a", "a.js", 1, ConsoleMessage.MessageLevel.LOG)))
+        assertTrue(activity.onConsoleMessage(activity.webView, ConsoleMessage("from-a", "a.js", 1, ConsoleMessage.MessageLevel.LOG)))
         assertEquals(listOf("from-a"), logs.snapshot(viewA).map { it.message })
 
         // Switching to tab B's WebView routes new lines to B, not A.
         val viewB = acquireFreshPage(activity)
         logs.setVisible(viewB, true)
-        pages.current = viewB
-        pages.ownerTabId = "tab-b"
-        activity.onConsoleMessage(ConsoleMessage("from-b", "b.js", 2, ConsoleMessage.MessageLevel.WARNING))
+        pages.setForeground(viewB, "tab-b")
+        activity.onConsoleMessage(activity.webView, ConsoleMessage("from-b", "b.js", 2, ConsoleMessage.MessageLevel.WARNING))
         assertEquals(listOf("from-b"), logs.snapshot(viewB).map { it.message })
         assertEquals(listOf("from-a"), logs.snapshot(viewA).map { it.message })
 
         // Returning to parked A restores A's buffer without clearing it or showing B's lines.
         // BufferedLog publishes to entriesFor on a 150 ms delay while visible, so flush it first.
-        pages.current = viewA
-        pages.ownerTabId = ownerTabId
+        pages.setForeground(viewA, ownerTabId)
         main.idleFor(Duration.ofMillis(200))
         assertEquals(listOf("from-a"), logs.entriesFor(viewA).value.map { it.message })
         assertEquals(listOf("from-b"), logs.entriesFor(viewB).value.map { it.message })
@@ -99,19 +97,18 @@ class MainActivityConsoleWiringTest {
         assertEquals(listOf("from-b"), logs.snapshot(viewB).map { it.message })
 
         // A real document start on A clears A's old document lines, leaving background B alone.
-        activity.onPageStarted("https://example.test/next-document")
+        activity.onPageStarted(activity.webView, "https://example.test/next-document")
         assertTrue(logs.snapshot(viewA).isEmpty())
         assertEquals(listOf("from-b"), logs.snapshot(viewB).map { it.message })
 
         // B can keep logging after A navigates; discarding B's WebView releases B's buffer.
-        activity.onConsoleMessage(ConsoleMessage("b-second", "b.js", 3, ConsoleMessage.MessageLevel.LOG)) // current is A
+        activity.onConsoleMessage(activity.webView, ConsoleMessage("b-second", "b.js", 3, ConsoleMessage.MessageLevel.LOG)) // current is A
         assertEquals(listOf("b-second"), logs.snapshot(viewA).map { it.message })
-        pages.current = viewB
-        activity.onConsoleMessage(ConsoleMessage("b-third", "b.js", 4, ConsoleMessage.MessageLevel.LOG))
+        pages.setForeground(viewB, "tab-b")
+        activity.onConsoleMessage(activity.webView, ConsoleMessage("b-third", "b.js", 4, ConsoleMessage.MessageLevel.LOG))
         assertEquals(listOf("from-b", "b-third"), logs.snapshot(viewB).map { it.message })
         // Close background B while A remains the current page, matching closing an inactive tab.
-        pages.current = viewA
-        pages.ownerTabId = ownerTabId
+        pages.setForeground(viewA, ownerTabId)
         pages.discard(viewB)
         assertTrue("Released WebView buffer must be empty", logs.entriesFor(viewB).value.isEmpty())
         assertEquals(listOf("b-second"), logs.snapshot(viewA).map { it.message })
@@ -138,8 +135,7 @@ class MainActivityConsoleWiringTest {
         val logs = field(activity, "consoleLogs") as ConsoleLogStore
         val viewA = pages.current!!
         val tabAId = session.normalTabs.currentTab!!.id
-        pages.current = viewA
-        pages.ownerTabId = tabAId
+        pages.setForeground(viewA, tabAId)
         logs.setVisible(viewA, true)
         val clientA = viewA.webChromeClient as BrowserChromeClient
 
@@ -147,8 +143,7 @@ class MainActivityConsoleWiringTest {
         val tabBId = session.normalTabs.createTab("https://b.example.test/", select = true)
         val viewB = acquireFreshPage(activity)
         logs.setVisible(viewB, true)
-        pages.current = viewB
-        pages.ownerTabId = tabBId
+        pages.setForeground(viewB, tabBId)
         val clientB = viewB.webChromeClient as BrowserChromeClient
         assertTrue("Precondition: B is the current WebView", activity.isCurrentWebView(viewB))
 
@@ -160,8 +155,7 @@ class MainActivityConsoleWiringTest {
         assertFalse("Released A must fail isCurrentWebView", activity.isCurrentWebView(viewA))
         assertTrue("B stays current after releasing A", activity.isCurrentWebView(viewB))
 
-        // BrowserChromeClient gates on its own sourceView (A), then forwards to Activity, which
-        // archives into pages.current (B). A stale A callback must be stopped by that gate.
+        // Only the selected source reaches the console store after the old view is released.
         assertTrue(clientA.onConsoleMessage(ConsoleMessage("stale-from-a", "a.js", 1, ConsoleMessage.MessageLevel.LOG)))
         assertTrue(clientB.onConsoleMessage(ConsoleMessage("from-b", "b.js", 2, ConsoleMessage.MessageLevel.WARNING)))
         main.idleFor(Duration.ofMillis(200))

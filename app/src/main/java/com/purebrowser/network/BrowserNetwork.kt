@@ -19,6 +19,10 @@ object BrowserNetwork {
             .retryOnConnectionFailure(false).build()
     }
 
+    /** Keep each service's timeouts and redirect policy while sharing the user's DNS route. */
+    internal fun routed(client: okhttp3.OkHttpClient): okhttp3.OkHttpClient =
+        if (settings.enabled) client.newBuilder().proxy(proxy()).build() else client
+
     internal fun newCall(request: okhttp3.Request, connectTimeoutSeconds: Long, readTimeoutSeconds: Long): okhttp3.Call =
         cancellableClient.newBuilder()
             .apply { if (settings.enabled) proxy(proxy()) }

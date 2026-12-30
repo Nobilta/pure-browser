@@ -1,0 +1,16 @@
+name = "pure-browser-telemetry"
+main = "src/worker.js"
+compatibility_date = "2025-12-01"
+workers_dev = false
+
+routes = [
+  { pattern = "pb.net-api.indevs.in", custom_domain = true }
+]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "pure-browser-telemetry"
+database_id = "c9e2ab53-1b0c-4065-b76d-63029a228315"
+
+[triggers]
+crons = ["0 3 * * *"]

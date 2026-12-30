@@ -127,6 +127,7 @@ import com.purebrowser.core.UrlUtils
 import com.purebrowser.core.classifyResourceType
 import com.purebrowser.core.WebViewConfig
 import com.purebrowser.core.BrowserPageHost.ParkedPage
+import com.purebrowser.core.BrowserPageHost.RendererLoss
 import com.purebrowser.core.WorkerDocument
 import com.purebrowser.core.ParkedWebViewClient
 import com.purebrowser.core.DefaultBrowser
@@ -230,56 +231,63 @@ class MainActivity : ComponentActivity(),
     BrowserChromeClient.Listener,
     com.purebrowser.media.BrowserMediaSession.Owner {
 
-    private lateinit var pages: com.purebrowser.core.BrowserPageHost
-    private lateinit var sessionState: com.purebrowser.tabs.BrowserSessionState
-    private val dialogs = Dialogs()
+    internal lateinit var pages: com.purebrowser.core.BrowserPageHost
+    internal lateinit var sessionState: com.purebrowser.tabs.BrowserSessionState
+    internal val dialogs = Dialogs()
     private val rendererRecovery = RendererRecovery()
     private val externalGate = ExternalNavigationGate()
-    private data class ExternalPrompt(
+    internal data class ExternalPrompt(
         val url: String,
         val origin: String?,
         val epoch: Long,
         val appLabel: String?,
     )
-    private var externalPrompt by mutableStateOf<ExternalPrompt?>(null)
+    internal var externalPrompt by mutableStateOf<ExternalPrompt?>(null)
     /** The origin whose second consecutive cancel is asking whether to stop asking about its downloads. */
-    private var blockPromptOrigin by mutableStateOf<String?>(null)
-    private lateinit var filter: FilterController
-    private lateinit var customFilter: FilterSubscriptions
-    private lateinit var userScripts: UserScriptStore
-    private lateinit var privacy: PrivacyMode
-    private val dataCleaner by lazy { BrowsingDataCleaner(this) }
-    private var showClearData by mutableStateOf(false)
-    private val clearingData get() = sessionState.clearingSiteData || sessionState.clearingBrowsingData
+    internal var blockPromptOrigin by mutableStateOf<String?>(null)
+    internal lateinit var filter: FilterController
+    internal lateinit var customFilter: FilterSubscriptions
+    internal lateinit var userScripts: UserScriptStore
+    internal lateinit var privacy: PrivacyMode
+    internal val dataCleaner by lazy { BrowsingDataCleaner(this) }
+    internal var showClearData by mutableStateOf(false)
+    internal val clearingData get() = sessionState.clearingSiteData || sessionState.clearingBrowsingData
 
     // Two separate tab managers: one for normal mode, one for incognito.
     // tabManager points to whichever is active.
     private lateinit var normalTabManager: TabManager
     private var resumedExternalNavigation: Long? = null
     private lateinit var incognitoTabManager: TabManager
-    private lateinit var tabManager: TabManager
+    internal lateinit var tabManager: TabManager
 
     // Bookmarks and history managers
     private lateinit var bookmarkManager: BookmarkManager
-    private lateinit var historyManager: HistoryManager
+    internal lateinit var historyManager: HistoryManager
     private lateinit var downloadHandler: DownloadHandler
     private lateinit var downloadFileOpener: com.purebrowser.download.DownloadFileOpener
     /** Download presentation: results become strings here, and a page starts transfers here. */
-    private val downloadPresenter by lazy {
+    internal val downloadPresenter by lazy {
         com.purebrowser.download.DownloadPresenter(this, downloadHandler, downloadFileOpener) { message ->
             toast(message)
         }
     }
     /** Confirmation gate for every download request; survives rotation with the session. */
-    private val downloadRequests get() = sessionState.downloadRequests
-    private lateinit var downloadSettingsRepository: DownloadSettingsRepository
-    private var downloadSettings by mutableStateOf(DownloadSettings())
+    internal val downloadRequests get() = sessionState.downloadRequests
+    internal lateinit var downloadSettingsRepository: DownloadSettingsRepository
+    internal lateinit var cloudSyncCoordinator: com.purebrowser.cloud.CloudSyncCoordinator
+    internal var downloadSettings by mutableStateOf(DownloadSettings())
+    private val downloadChooserLauncher = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        downloadRequests.onChooserReturned()
+    }
+    internal val externalDownloadCoordinator by lazy {
+        com.purebrowser.download.ExternalDownloadCoordinator(this) { msg -> toast(msg) }
+    }
     private lateinit var preferencesRepository: BrowserPreferencesRepository
-    private var browserPreferences by mutableStateOf(BrowserPreferences())
+    internal var browserPreferences by mutableStateOf(BrowserPreferences())
     private var readerSession by mutableStateOf<com.purebrowser.reader.ReaderSession?>(null)
     private var readerRequest = 0L
-    private var showWelcome by mutableStateOf(false)
-    private val translation by lazy {
+    internal var showWelcome by mutableStateOf(false)
+    internal val translation by lazy {
         com.purebrowser.translate.TranslationController(this, lifecycleScope,
             object : com.purebrowser.translate.TranslationController.Host {
                 override val view get() = pages.current
@@ -296,22 +304,22 @@ class MainActivity : ComponentActivity(),
                 }
             })
     }
-    private val pageArchiveSaver by lazy {
+    internal val pageArchiveSaver by lazy {
         com.purebrowser.download.PageArchiveSaver(this, downloadRequests, ::toast, ::handleDownloadSubmission)
     }
-    private var showUserScripts by mutableStateOf(false)
-    private val scriptEditorExit get() = sessionState.scriptEditor
-    private lateinit var normalSites: SiteSettingsRepository
+    internal var showUserScripts by mutableStateOf(false)
+    internal val scriptEditorExit get() = sessionState.scriptEditor
+    internal lateinit var normalSites: SiteSettingsRepository
     private var privateSites: SiteSettingsRepository?
         get() = sessionState.privateSites
         set(value) { sessionState.privateSites = value }
-    private val activeSites get() = if (privacy.isIncognito) privateSites ?: normalSites else normalSites
-    private var showSiteOrigin: String?
+    internal val activeSites get() = if (privacy.isIncognito) privateSites ?: normalSites else normalSites
+    internal var showSiteOrigin: String?
         get() = sessionState.siteSettingsOrigin
         set(value) { sessionState.siteSettingsOrigin = value }
-    private var showManagedSites by mutableStateOf(false)
-    private var siteSettingsBusy by mutableStateOf(false)
-    private var permissionEpoch by androidx.compose.runtime.mutableLongStateOf(0L)
+    internal var showManagedSites by mutableStateOf(false)
+    internal var siteSettingsBusy by mutableStateOf(false)
+    internal var permissionEpoch by androidx.compose.runtime.mutableLongStateOf(0L)
     private val websitePermissions by lazy {
         WebsitePermissions(lifecycleScope,
             isGranted = { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED },
@@ -319,12 +327,12 @@ class MainActivity : ComponentActivity(),
             onSaveError = { toast(getString(R.string.site_permission_not_remembered)) })
     }
 
-    private lateinit var bookmarkDocuments: BookmarkDocuments
-    private lateinit var bookmarkLibrary: com.purebrowser.ui.library.BookmarkLibrary
-    private lateinit var historyLibrary: LibraryPager<HistoryEntry>
-    private var currentPageBookmarked by mutableStateOf(false)
+    internal lateinit var bookmarkDocuments: BookmarkDocuments
+    internal lateinit var bookmarkLibrary: com.purebrowser.ui.library.BookmarkLibrary
+    internal lateinit var historyLibrary: LibraryPager<HistoryEntry>
+    internal var currentPageBookmarked by mutableStateOf(false)
 
-    private val state = BrowserState()
+    internal val state = BrowserState()
     private val navigationReadiness by lazy {
         NavigationReadiness(
             scope = lifecycleScope,
@@ -341,7 +349,10 @@ class MainActivity : ComponentActivity(),
                         // deferred cold-start intent; only a still-enabled wish enters incognito.
                         if (preferencesRepository.load().incognitoEnabled) {
                             if (performIncognitoSwitch(true, coldStart = true)) sessionState.pendingPrivateStart = false
-                        } else sessionState.pendingPrivateStart = false
+                        } else {
+                            sessionState.pendingPrivateStart = false
+                            refreshTelemetry()
+                        }
                     }
                     // Attachment failure shows a retry surface. Keep the accepted launch
                     // queued until retry, replacement, or a manual switch.
@@ -361,7 +372,7 @@ class MainActivity : ComponentActivity(),
             refreshScripts = { pages.current?.let { pages.scriptsFor(it)?.refresh() } },
         )
     }
-    private val navigator by lazy {
+    internal val navigator by lazy {
         PageNavigator(
             state = state,
             webView = { webView },
@@ -386,54 +397,54 @@ class MainActivity : ComponentActivity(),
                 publishOwnership()
                 mediaResponseHandoff.retain(workerDocument.mediaNavigation)
             },
-            isCurrentPage = { pages.current?.let(::isCurrentWebView) == true },
+            isCurrentPage = { selectedWebView != null },
         )
     }
 
     /** Video candidates for the current page; cleared on every main-frame navigation. */
-    private val media = MediaCandidateStore()
+    internal val media = MediaCandidateStore()
     private var mediaProbeJob: Job? = null
-    private val consoleLogs = ConsoleLogStore()
-    private val cast: CastController get() = (application as App).castController
+    internal val consoleLogs = ConsoleLogStore()
+    internal val cast: CastController get() = (application as App).castController
 
-    private val sheetNavigation = BrowserSheetNavigation()
-    private val sheet get() = sheetNavigation.current?.destination
-    private val exitConfirmation = BrowserExitConfirmation(EXIT_CONFIRM_WINDOW_MS)
+    internal val sheetNavigation = BrowserSheetNavigation()
+    internal val sheet get() = sheetNavigation.current?.destination
+    internal val exitConfirmation = BrowserExitConfirmation(EXIT_CONFIRM_WINDOW_MS)
 
     /** Non-null while the add-bookmark editor is visible. */
-    private var bookmarkDraft: BookmarkDraft? by mutableStateOf(null)
+    internal var bookmarkDraft: BookmarkDraft? by mutableStateOf(null)
 
-    private data class BookmarkDraft(
+    internal data class BookmarkDraft(
         val title: String,
         val url: String,
         val id: Long? = null,
         val addToHome: Boolean = false,
     )
 
-    private var pageContextTarget by mutableStateOf<PageContextTarget?>(null)
-    private val pageContextMenu = PageContextMenuController({ it === pages.current }) { target ->
+    internal var pageContextTarget by mutableStateOf<PageContextTarget?>(null)
+    private val pageContextMenu = PageContextMenuController(::isCurrentWebView) { target ->
         if (fullscreenView == null) {
             sheetNavigation.clear()
             pageContextTarget = target
         }
     }
     // Homepage settings and user-created navigation tiles.
-    private lateinit var homeRepository: HomeRepository
+    internal lateinit var homeRepository: HomeRepository
     private val bookmarkHome by lazy { com.purebrowser.data.BookmarkHomeOperations(this, bookmarkManager, homeRepository) }
-    private var homepageMode by mutableStateOf(HomepageMode.NAVIGATION)
-    private var homeUrl by mutableStateOf("https://www.bing.com")
-    private var homeShortcuts by mutableStateOf<List<HomeShortcut>>(emptyList())
-    private var restoreLastSession by mutableStateOf(false)
-    private var isDefaultBrowser by mutableStateOf(false)
+    internal var homepageMode by mutableStateOf(HomepageMode.NAVIGATION)
+    internal var homeUrl by mutableStateOf("https://www.bing.com")
+    internal var homeShortcuts by mutableStateOf<List<HomeShortcut>>(emptyList())
+    internal var restoreLastSession by mutableStateOf(false)
+    internal var isDefaultBrowser by mutableStateOf(false)
     private lateinit var defaultBrowserLauncher: ActivityResultLauncher<Intent>
 
     // Search engine setting
-    private lateinit var imageSearchEngineManager: SearchEngineManager
-    private var imageSearchEngine by mutableStateOf(SearchEngine.IMAGE_BING)
-    private var availableImageSearchEngines by mutableStateOf<List<SearchEngine>>(emptyList())
-    private lateinit var searchEngineManager: SearchEngineManager
-    private var searchEngine by mutableStateOf(SearchEngine.BAIDU)
-    private var availableSearchEngines by mutableStateOf<List<SearchEngine>>(emptyList())
+    internal lateinit var imageSearchEngineManager: SearchEngineManager
+    internal var imageSearchEngine by mutableStateOf(SearchEngine.IMAGE_BING)
+    internal var availableImageSearchEngines by mutableStateOf<List<SearchEngine>>(emptyList())
+    internal lateinit var searchEngineManager: SearchEngineManager
+    internal var searchEngine by mutableStateOf(SearchEngine.BAIDU)
+    internal var availableSearchEngines by mutableStateOf<List<SearchEngine>>(emptyList())
 
     /** In-app feedback; ships to BrowserScreen so the host sits above the toolbar. */
     private val snackbarHostState = SnackbarHostState()
@@ -443,16 +454,10 @@ class MainActivity : ComponentActivity(),
     private var feedbackDraining = false
     private val removeparamGuard = com.purebrowser.filter.RemoveparamNavigationGuard()
     private var clearHistoryOnNextFinish = false
-    private val popupPages = com.purebrowser.tabs.PopupSessionStore<ParkedPage>()
     private val foregroundClient = BrowserWebViewClient(this)
 
     private fun residentPage(tab: TabState, view: WebView, document: WorkerDocument) =
         ParkedPage(tab, view, document, activeSites.get(document.url), document.filtering && filter.enabled.value)
-
-    private fun disposePopupPage(page: ParkedPage) {
-        page.background = false
-        pages.discard(page.view)
-    }
 
     /** HTTP and document state continue while only foreground UI/media ownership is suspended. */
     private fun continueBackgroundLoad(page: ParkedPage) {
@@ -551,18 +556,10 @@ class MainActivity : ComponentActivity(),
         if (!privacy.isIncognito && restoreLastSession) normalTabManager.scheduleSaveMetadata(this, NORMAL_TABS_PREFS)
     }
 
-    private fun clearResidentTabs() {
-        popupPages.clear().forEach { page ->
-            page.background = false
-            if (page.view !== pages.current) disposePopupPage(page)
-        }
-        pages.parked.clear()
-    }
     private fun pruneResidentTabs() {
         val ids = tabManager.tabs.mapTo(HashSet()) { it.id }
         downloadRequests.retainTabs(ids)
-        pages.parked.retain(ids)
-        popupPages.retain(ids).forEach(::disposePopupPage)
+        pages.retainTabs(ids)
     }
 
     /** Frees the least recently parked page. */
@@ -571,7 +568,7 @@ class MainActivity : ComponentActivity(),
     private var profileUnavailable by mutableStateOf(false)
 
     private fun retryPrivateProfile() {
-        pages.current = acquireFreshPage()
+        pages.setForeground(acquireFreshPage(), null)
         if (!profileUnavailable) navigationReadiness.restoreAfterProfileRetry(::loadCurrentTab)
     }
 
@@ -579,18 +576,14 @@ class MainActivity : ComponentActivity(),
         pages.acquire(::configure, ::evictOldestParkedPage).also { profileUnavailable = false }
     } catch (error: com.purebrowser.privacy.IncognitoProfile.AttachmentException) {
         Log.w("MainActivity", "Private page could not be isolated", error)
-        pages.ownerTabId = null
-        publishOwnership()
-        pages.readyTabId = null
         profileUnavailable = true
         null
     }
 
     @Volatile private var workerDocument = WorkerDocument()
-    private val requestOwnership = com.purebrowser.core.RequestOwnership()
     private fun publishOwnership() {
         if (!::pages.isInitialized || !::tabManager.isInitialized) return
-        requestOwnership.publish(pages.current, pages.ownerTabId, tabManager.currentTab?.id, workerDocument)
+        pages.publishDocument(tabManager.currentTab?.id, workerDocument)
     }
     private val mediaResponseHandoff = com.purebrowser.media.MediaResponseHandoff()
     private fun documentFor(url: String, tab: TabState? = if (::tabManager.isInitialized) tabManager.currentTab else null): WorkerDocument {
@@ -601,7 +594,8 @@ class MainActivity : ComponentActivity(),
             (application as App).mediaAccessSession)
     }
 
-    private val webView: WebView
+    internal val selectedWebView: WebView? get() = pages.selectedView(tabManager.currentTab?.id)
+    internal val webView: WebView
         get() = checkNotNull(pages.current) { "WebView read before onCreate acquired it" }
 
     /** Fullscreen video state. */
@@ -614,33 +608,33 @@ class MainActivity : ComponentActivity(),
     private val systemMedia get() = (application as App).mediaSession
 
     // Security dialog state
-    private var currentCertificateError by mutableStateOf(false)
-    private val certificateWarnings get() = (application as App).certificateWarnings
-    private val hasCertificateWarning get() = currentCertificateError || certificateWarnings.contains(state.currentUrl)
-    private var siteInformation by mutableStateOf<SiteInformationSnapshot?>(null)
+    internal var currentCertificateError by mutableStateOf(false)
+    internal val certificateWarnings get() = (application as App).certificateWarnings
+    internal val hasCertificateWarning get() = currentCertificateError || certificateWarnings.contains(state.currentUrl)
+    internal var siteInformation by mutableStateOf<SiteInformationSnapshot?>(null)
     /** The page QR code, shown as a dialog over the browser. */
-    private var showPageQr by mutableStateOf(false)
+    internal var showPageQr by mutableStateOf(false)
     /** Reader typography; the page itself carries the copy, this one drives the bar and keeps it. */
-    private lateinit var readerSpeech: com.purebrowser.reader.ReaderSpeechController
+    internal lateinit var readerSpeech: com.purebrowser.reader.ReaderSpeechController
     private var returningFromSpeechSettings = false
     private var speechRequest = 0L
     private var readerStyle by mutableStateOf(com.purebrowser.reader.ReaderStyle())
-    private val certificateChallenge = com.purebrowser.security.CertificateChallenge()
+    internal val certificateChallenge = com.purebrowser.security.CertificateChallenge()
 
     // WebView callbacks that outlive a single stack frame. They are cleared on replacement
     // and teardown so a page cannot receive a result after its tab has gone away.
     private lateinit var fileChooser: com.purebrowser.core.WebFileChooser
     private lateinit var notificationPermissionLauncher: ActivityResultLauncher<String>
     private lateinit var runtimePermissionLauncher: ActivityResultLauncher<Array<String>>
-    private lateinit var downloadDirectoryLauncher: ActivityResultLauncher<Uri?>
+    internal lateinit var downloadDirectoryLauncher: ActivityResultLauncher<Uri?>
     private var downloadDirectoryJob: Job? = null
     // The system picker belongs to the window. Only its target tab ID goes into saved state.
     private var pendingLocalHtmlRestoreTabId by mutableStateOf<String?>(null)
     private lateinit var localHtmlFileLauncher: ActivityResultLauncher<Array<String>>
     private lateinit var localHtmlDirectoryLauncher: ActivityResultLauncher<Uri?>
-    private lateinit var passwordAccess: com.purebrowser.password.PasswordAccess
-    private lateinit var passwordController: com.purebrowser.password.PasswordController
-    private lateinit var settingsDocuments: com.purebrowser.backup.SettingsDocuments
+    internal lateinit var passwordAccess: com.purebrowser.password.PasswordAccess
+    internal lateinit var passwordController: com.purebrowser.password.PasswordController
+    internal lateinit var settingsDocuments: com.purebrowser.backup.SettingsDocuments
 
     // Developer tools state
 
@@ -651,13 +645,32 @@ class MainActivity : ComponentActivity(),
             { view -> ::pages.isInitialized && isCurrentWebView(view) && !hasCertificateWarning && !showWelcome && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) },
             { ::privacy.isInitialized && privacy.isIncognito })
         passwordAccess.perform { passwordAccess.initialize() }
-        settingsDocuments = com.purebrowser.backup.SettingsDocuments(this, lifecycleScope, {
+        val snapshotTabsForExport: suspend () -> android.os.Bundle = {
             if (!privacy.isIncognito && pages.readyTabId == normalTabManager.currentTab?.id) {
                 pages.current?.let { view -> normalTabManager.currentTab?.let { normalTabManager.refreshMetadata(it, view) } }
             }
             val snapshot = normalTabManager.captureMetadata()
             withContext(Dispatchers.Default) { normalTabManager.snapshotMetadata(snapshot) }
-        }, { toast(it) }, passwordAccess)
+        }
+        settingsDocuments = com.purebrowser.backup.SettingsDocuments(this, lifecycleScope, snapshotTabsForExport, { toast(it) }, passwordAccess)
+        cloudSyncCoordinator = com.purebrowser.cloud.CloudSyncCoordinator(
+            context = this, scope = lifecycleScope, settingsDocuments = settingsDocuments,
+            snapshotTabs = snapshotTabsForExport, passwords = passwordAccess, message = { toast(it) },
+            onBookmarksChanged = { loadBookmarks(); refreshBookmarkStatus(state.currentUrl) },
+            isForeground = { lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) },
+        )
+        lifecycleScope.launch {
+            val cloud = (application as App).cloudTasks
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                cloud.changes.collect { version ->
+                    if (version > 0L) {
+                        cloudSyncCoordinator.refreshStatus()
+                        loadBookmarks()
+                        refreshBookmarkStatus(state.currentUrl)
+                    }
+                }
+            }
+        }
         // onResume() is still STARTED while it runs on some APIs. The lifecycle event is the
         // only safe point to deliver an undo that arrived while the window was paused.
         lifecycleScope.launch {
@@ -751,7 +764,8 @@ class MainActivity : ComponentActivity(),
         // the running import. See App.bookmarks.
         bookmarkManager = (application as App).bookmarks
         historyManager = (application as App).history
-        bookmarkLibrary = com.purebrowser.ui.library.BookmarkLibrary(lifecycleScope, bookmarkManager) {
+        bookmarkLibrary = com.purebrowser.ui.library.BookmarkLibrary(lifecycleScope, bookmarkManager,
+            onDuplicate = { toast(getString(R.string.bookmark_folder_duplicate)) }) {
             toast(getString(R.string.library_update_failed))
         }
         historyLibrary = LibraryPager(lifecycleScope, HistoryEntry::id) { query, limit, offset ->
@@ -774,11 +788,17 @@ class MainActivity : ComponentActivity(),
         // The retained browser session owns the request and unanswered offer.
         sessionState.checkForStartupUpdate(browserPreferences.autoCheckUpdates)
         pipController = com.purebrowser.media.PictureInPictureController(this,
-            { pages.current?.let(pages.media::trackerOf) }, { fullscreenView },
+            { selectedWebView?.let(pages.media::trackerOf) }, { fullscreenView },
             { browserPreferences.video.backgroundPlayback })
         downloadHandler = app.downloadHandler
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                kotlinx.coroutines.flow.combine(privacy.cleanupState, app.importInProgress) { _, _ -> Unit }
+                    .collect { refreshTelemetry() }
+            }
+        }
 
-        pages.current = acquireFreshPage()
+        pages.setForeground(acquireFreshPage(), null)
         publishOwnership()
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -795,6 +815,7 @@ class MainActivity : ComponentActivity(),
                         }
                         is IncognitoResult.Finished -> result.message?.let { toast(getString(it)) }
                     }
+                    refreshTelemetry()
                 }
             }
         }
@@ -1005,61 +1026,11 @@ class MainActivity : ComponentActivity(),
                 }
                 return@CompositionLocalProvider
             }
-            dialogs.Render()
-            if (showWelcome) {
-                WelcomeDialog(
-                    isDefaultBrowser = isDefaultBrowser,
-                    searchEngine = searchEngine,
-                    searchEngines = availableSearchEngines,
-                    bottomAddressBar = browserPreferences.bottomAddressBar,
-                    onSearchEngine = { engine ->
-                        searchEngineManager.setCurrentEngine(engine)
-                        searchEngine = engine
-                    },
-                    onBottomAddressBar = { bottom ->
-                        browserPreferences = saveChangedBrowserPreferences(
-                            browserPreferences, browserPreferences.copy(bottomAddressBar = bottom),
-                        )
-                    },
-                    onImportSettings = settingsDocuments::importFile,
-                    onSetDefaultBrowser = ::requestDefaultBrowser,
-                    onDismiss = ::dismissWelcome,
-                    passwords = passwordAccess,
-                )
-            }
-            translation.selectionOriginal?.let { original ->
-                TranslationResultDialog(
-                    original = original,
-                    translated = translation.selectionTranslated,
-                    busy = translation.selectionBusy,
-                    error = translation.selectionError,
-                    onCopy = { copyToClipboard(it) },
-                    onDismiss = translation::dismissSelection,
-                )
-            }
             LaunchedEffect(Unit) {
                 if (preferencesRepository.clearScopeDamaged) toast(getString(R.string.clear_scope_damaged), important = true)
             }
             val cleanupState by privacy.cleanupState.collectAsState()
-            if (cleanupState == com.purebrowser.privacy.PrivacyCleanupBarrier.State.FAILED) {
-                com.purebrowser.ui.shell.PrivacyCleanupRecovery(
-                    recovery = privacy.recovery,
-                    attempt = privacy.cleanupAttempt,
-                    modernDeletion = dataCleaner.supportsCompleteDeletion,
-                    onRetry = privacy::retryCleanup,
-                    onRepairSites = privacy::repairSites,
-                    onReplaceScope = privacy::replaceCleanupScope,
-                    onExitBrowser = ::finish,
-                )
-            }
             val startupOffer by sessionState.startupUpdateOffer.collectAsState()
-            startupOffer?.let { offered ->
-                com.purebrowser.ui.settings.UpdatePanel(
-                    onDismiss = { sessionState.dismissStartupUpdateOffer() },
-                    offered = offered,
-                    installAfterDownload = true,
-                )
-            }
             LaunchedEffect(sessionState.siteDataResult) {
                 sessionState.siteDataResult?.let { (origin, success) ->
                     sessionState.consumeSiteDataResult()
@@ -1078,83 +1049,7 @@ class MainActivity : ComponentActivity(),
                     toast(getString(message))
                 }
             }
-            if (showClearData) ClearBrowsingDataDialog(privacy.isIncognito && !privacy.hasRealIsolation,
-                dataCleaner.supportsCompleteDeletion, clearingData, browserPreferences.clearScope, browserPreferences.clearOnExit,
-                onSettingsChange = { scope, onExit ->
-                    browserPreferences = saveChangedBrowserPreferences(browserPreferences,
-                        browserPreferences.copy(clearScope = scope, clearOnExit = onExit))
-                }, onClear = ::clearBrowsingData, onDismiss = { showClearData = false })
-            if (showPageQr) {
-                com.purebrowser.ui.shell.QrCodeDialog(
-                    url = state.currentUrl,
-                    onCopy = ::copyToClipboard,
-                    onDismiss = { showPageQr = false },
-                )
-            }
-            // The download confirmation; the request behind it lives in memory only.
-            downloadRequests.pending.collectAsState().value?.let { confirmation ->
-                androidx.compose.runtime.key(confirmation) {
-                    val cancel: () -> Unit = {
-                        if (downloadRequests.pending.value === confirmation) {
-                            downloadRequests.rejectPending()?.let { blockPromptOrigin = it }
-                        }
-                    }
-                    if (confirmation.isDuplicate) {
-                        com.purebrowser.ui.download.DownloadAgainDialog(
-                            onConfirm = {
-                                if (downloadRequests.pending.value === confirmation) {
-                                    confirmDownloadRequest(
-                                        retryResponse = confirmation.request.response?.unavailable?.value != null,
-                                        filename = confirmation.request.filename,
-                                    )
-                                }
-                            },
-                            onCancel = cancel,
-                        )
-                    } else {
-                        com.purebrowser.ui.download.DownloadConfirmDialog(
-                            request = confirmation.request,
-                            isNewCopy = confirmation.isNewCopy,
-                            directory = confirmation.directory,
-                            settings = downloadSettings,
-                            onConfirm = { retryResponse, filename, destination ->
-                                if (downloadRequests.pending.value === confirmation) {
-                                    confirmDownloadRequest(retryResponse, filename, destination)
-                                }
-                            },
-                            onCancel = cancel,
-                        )
-                    }
-                }
-            }
-            // Asked on the cancel path itself, never inside a download dialog.
-            blockPromptOrigin?.let { origin ->
-                DownloadBlockDialog(origin, privacy.isIncognito) { block ->
-                    blockPromptOrigin = null
-                    if (block) blockDownloadsFor(origin) else downloadRequests.forgetCancelledOrigin(origin)
-                }
-            }
-            externalPrompt?.let { prompt ->
-                ExternalAppDialog(prompt.origin, prompt.appLabel, UrlUtils.schemeOf(prompt.url), privacy.isIncognito) { allow, remember ->
-                    externalPrompt = null
-                    val repository = activeSites
-                    lifecycleScope.launch {
-                        if (prompt.epoch != permissionEpoch) return@launch
-                        if (remember && prompt.origin != null) try {
-                            repository.update(prompt.origin) { it.copy(externalApps = if (allow) SitePermission.ALLOW else SitePermission.BLOCK) }
-                        } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            toast(getString(R.string.site_save_failed))
-                        }
-                        if (allow && prompt.epoch == permissionEpoch) launchExternalUrl(prompt.url)
-                    }
-                }
-            }
-            navigator.backHistory?.let { entries ->
-                BackHistoryDialog(entries, onSelect = navigator::selectBackHistory,
-                    onExitSite = navigator::exitSite, onDismiss = navigator::dismissBackHistory)
-            }
+            BrowserTopOverlays(cleanupState, startupOffer)
             val speechState by readerSpeech.state.collectAsState()
             val speechControls: @androidx.compose.runtime.Composable () -> Unit = {
                 if (speechState.documentId != null) com.purebrowser.ui.shell.ReaderSpeechBar(speechState,
@@ -1174,15 +1069,16 @@ class MainActivity : ComponentActivity(),
                 activeSheetEntry,
             ) { applyWindowInsetsPolicy() }
             val activeSheet = activeSheetEntry?.destination
+            val screen = telemetryScreen()
+            LaunchedEffect(screen) { app.telemetry.updateScreen(screen) }
             androidx.compose.runtime.DisposableEffect(activeSheet) {
                 cast.setVisible(activeSheet == Sheet.CAST)
                 onDispose {
-                    pages.devTools.sessionFor(pages.current)?.setNetworkVisible(false)
                     consoleLogs.setVisible(false)
                     if (activeSheet == Sheet.CAST) { cast.setVisible(false); cast.cancel() }
                 }
             }
-            LaunchedEffect(pages.current) { passwordController.clearPage() }
+            LaunchedEffect(tabManager.currentTab?.id, pages.attachmentRevision) { passwordController.clearPage() }
             LaunchedEffect(Unit) {
                 passwordAccess.store.state.map { it.ready && it.enabled }.distinctUntilChanged()
                     .collect(pages::applyPasswordAutofill)
@@ -1194,95 +1090,107 @@ class MainActivity : ComponentActivity(),
                 state = state,
                 webView = webView,
                 webViewAttachmentRevision = pages.attachmentRevision,
-                onNavigate = navigator::navigate,
-                onBack = { navigateBackAcrossTabs() },
-                onBackLongPress = navigator::showBackHistory,
-                onForward = { navigator.navigateHistory(1) },
-                onHome = navigator::goHome,
-                onReloadOrStop = {
-                    if (state.isLoading) {
-                        tabManager.currentTab?.mediaNavigation?.loadId?.cancelled = true
-                        webView.stopLoading()
-                        state.onLoadStopped()
-                    } else navigator.reload()
-                },
-                onMenu = { if (sheet == null) openSheet(Sheet.MENU) },
-                onScanQr = { openSheet(Sheet.QR_SCANNER) },
-                onTabs = {
-                    if (pages.readyTabId != null || (visiblePreviewTab != null && visiblePreviewTab == pages.ownerTabId)) {
-                        captureCurrentThumbnail()
-                    }
-                    openSheet(Sheet.TABS)
-                },
-                tabCount = tabManager.count,
-                isCurrentTabPinned = tabManager.isCurrentTabPinned,
-                localHtmlRestoring = openingFile,
-                localHtmlNeedsReselection = pendingFile != null && !openingFile,
-                onReselectLocalHtml = ::reselectPinnedLocalHtml,
-                isVideoFullscreen = fullscreenView != null,
-                translationVisible = !translation.closing &&
-                    (translation.sessionActive || translation.pageTranslated || translation.hasPending),
-                translationTranslating = translation.sessionActive && !translation.complete,
-                onStopTranslation = translation::restore,
-                onRestoreTranslation = translation::restore,
-                mediaCount = mediaSnapshot.count,
-                onCast = {
-                    pages.media.trackerOf(webView)?.probe()
-                    openSheet(Sheet.CAST)
-                    cast.search()
-                },
-                showHomeDashboard = pendingFile == null && homepageMode == HomepageMode.NAVIGATION &&
-                    state.currentUrl == ABOUT_BLANK && !tabManager.isCurrentTabHomeSuppressed,
-                homeShortcuts = homeShortcuts,
-                onOpenHomeShortcut = { shortcut -> navigator.navigate(shortcut.url) },
-                onSaveHomeShortcut = ::saveHomeShortcut,
-                onRemoveHomeShortcut = ::removeHomeShortcut,
-                onAddHomeShortcut = { openBookmarkEditor(addToHome = true) },
-                onFindQueryChange = { query ->
-                    if (query.isEmpty()) {
+                navigation = com.purebrowser.ui.shell.BrowserNavigationActions(
+                    onNavigate = navigator::navigate,
+                    onBack = { navigateBackAcrossTabs() },
+                    onBackLongPress = navigator::showBackHistory,
+                    onForward = { navigator.navigateHistory(1) },
+                    onHome = navigator::goHome,
+                    onReloadOrStop = {
+                        if (state.isLoading) {
+                            tabManager.currentTab?.mediaNavigation?.loadId?.cancelled = true
+                            webView.stopLoading()
+                            state.onLoadStopped()
+                        } else navigator.reload()
+                    },
+                    onRetryPage = ::retryFailedPage,
+                    onMenu = { if (sheet == null) openSheet(Sheet.MENU) },
+                    onTabs = {
+                        if (pages.readyTabId != null || (visiblePreviewTab != null && visiblePreviewTab == pages.ownerTabId)) {
+                            captureCurrentThumbnail()
+                        }
+                        openSheet(Sheet.TABS)
+                    },
+                    onNewTab = { createNewTab() },
+                    onSwitchTab = { delta -> switchToTab(tabManager.currentIndex + delta) },
+                    onSecurityClick = ::showSiteInformation,
+                    onOpenSiteSettings = SiteOrigin.of(state.currentUrl)?.let { origin -> ({ showSiteOrigin = origin }) },
+                    onScanQr = { openSheet(Sheet.QR_SCANNER) },
+                ),
+                chrome = com.purebrowser.ui.shell.BrowserChromeConfig(
+                    tabCount = tabManager.count,
+                    isCurrentTabPinned = tabManager.isCurrentTabPinned,
+                    isIncognito = privacy.isIncognito,
+                    bottomAddressBar = browserPreferences.bottomAddressBar,
+                    fixedTopBar = browserPreferences.fixedTopBar,
+                    swipeTabs = browserPreferences.swipeTabs,
+                    certificateError = hasCertificateWarning,
+                    isVideoFullscreen = fullscreenView != null,
+                    isBrowserFullscreen = browserPreferences.browserFullscreenEnabled,
+                    onContinueFullscreen = { applyWindowInsetsPolicy() },
+                    onExitBrowserFullscreen = { setBrowserFullscreenEnabled(false) },
+                    pullToRefresh = browserPreferences.pullToRefresh && sheet == null &&
+                        fullscreenView == null && readerSession == null && !showWelcome,
+                    onPullRefreshStart = { navigator.pullRefreshStart() },
+                    onPullToRefresh = { navigator.reloadFromPull(it as? PageNavigator.PullRefreshStart) },
+                ),
+                find = com.purebrowser.ui.shell.BrowserFindActions(
+                    onQueryChange = { query ->
+                        if (query.isEmpty()) webView.clearMatches() else webView.findAllAsync(query)
+                    },
+                    onNext = { webView.findNext(true) },
+                    onPrevious = { webView.findNext(false) },
+                    onClose = {
                         webView.clearMatches()
-                    } else {
-                        webView.findAllAsync(query)
-                    }
-                },
-                onFindNext = { webView.findNext(true) },
-                onFindPrevious = { webView.findNext(false) },
-                onFindClose = {
-                    webView.clearMatches()
-                    state.hideFindBar()
-                },
-                elementPicker = elementPicker,
-                onPickerParent = { pickerOwner?.let { view -> pages.pickerFor(view)?.step(towardsParent = true) } },
-                onPickerChild = { pickerOwner?.let { view -> pages.pickerFor(view)?.step(towardsParent = false) } },
-                onPickerBlock = { if (inspectPicking) inspectPickedElement() else blockPickedElement(it) },
-                inspectPicking = inspectPicking,
-                onPickerCancel = ::stopElementPicker,
-                isIncognito = privacy.isIncognito,
-                onRetryPage = ::retryFailedPage,
-                onNewTab = { createNewTab() },
-                bottomAddressBar = browserPreferences.bottomAddressBar,
-                fixedTopBar = browserPreferences.fixedTopBar,
-                swipeTabs = browserPreferences.swipeTabs,
-                pullToRefresh = browserPreferences.pullToRefresh && sheet == null &&
-                    fullscreenView == null && readerSession == null && !showWelcome,
-                onPullRefreshStart = { navigator.pullRefreshStart() },
-                onPullToRefresh = { navigator.reloadFromPull(it as? PageNavigator.PullRefreshStart) },
-                isBrowserFullscreen = browserPreferences.browserFullscreenEnabled,
-                onContinueFullscreen = { applyWindowInsetsPolicy() },
-                onExitBrowserFullscreen = { setBrowserFullscreenEnabled(false) },
-                onSwitchTab = { delta -> switchToTab(tabManager.currentIndex + delta) },
-                onSecurityClick = ::showSiteInformation,
-                onOpenSiteSettings = SiteOrigin.of(state.currentUrl)?.let { origin -> ({ showSiteOrigin = origin }) },
-                bookmarkManager = bookmarkManager,
-                historyManager = historyManager,
-                searchEngine = searchEngine,
-                onlineSuggestionsEnabled = browserPreferences.onlineSuggestionsEnabled(privacy.isIncognito),
-                suggestionProvider = (application as App).searchSuggestionProvider,
-                onOmnibarSearch = { query -> navigator.navigate(searchEngine.buildSearchUrl(query)) },
-                certificateError = hasCertificateWarning,
+                        state.hideFindBar()
+                    },
+                ),
+                pageTools = com.purebrowser.ui.shell.BrowserPageToolsConfig(
+                    translationVisible = !translation.closing &&
+                        (translation.sessionActive || translation.pageTranslated || translation.hasPending),
+                    translationTranslating = translation.sessionActive && !translation.complete,
+                    onStopTranslation = translation::restore,
+                    onRestoreTranslation = translation::restore,
+                    mediaCount = mediaSnapshot.count,
+                    onCast = {
+                        pages.media.trackerOf(webView)?.probe()
+                        openSheet(Sheet.CAST)
+                        cast.search()
+                    },
+                    localHtmlRestoring = openingFile,
+                    localHtmlNeedsReselection = pendingFile != null && !openingFile,
+                    onReselectLocalHtml = ::reselectPinnedLocalHtml,
+                    elementPicker = elementPicker,
+                    inspectPicking = inspectPicking,
+                    onPickerParent = { pickerOwner?.let { view -> pages.pickerFor(view)?.step(towardsParent = true) } },
+                    onPickerChild = { pickerOwner?.let { view -> pages.pickerFor(view)?.step(towardsParent = false) } },
+                    onPickerBlock = { if (inspectPicking) inspectPickedElement() else blockPickedElement(it) },
+                    onPickerCancel = ::stopElementPicker,
+                    speechControls = speechControls.takeIf { speechState.documentId != null },
+                ),
+                home = com.purebrowser.ui.shell.HomeDashboardConfig(
+                    show = pendingFile == null && homepageMode == HomepageMode.NAVIGATION &&
+                        state.currentUrl == ABOUT_BLANK && !tabManager.isCurrentTabHomeSuppressed,
+                    shortcuts = homeShortcuts,
+                    onOpenShortcut = { shortcut -> navigator.navigate(shortcut.url) },
+                    onSaveShortcut = ::saveHomeShortcut,
+                    onRemoveShortcut = ::removeHomeShortcut,
+                    onAddShortcut = { openBookmarkEditor(addToHome = true) },
+                    searchEngine = searchEngine,
+                    availableSearchEngines = availableSearchEngines,
+                    onSearchEngineChange = ::changeSearchEngine,
+                ),
+                suggestions = com.purebrowser.ui.shell.OmnibarSuggestionsConfig(
+                    bookmarkManager = bookmarkManager,
+                    historyManager = historyManager,
+                    bookmarkSuggestionsEnabled = browserPreferences.bookmarkSuggestionsEnabled,
+                    historySuggestionsEnabled = browserPreferences.historySuggestionsEnabled,
+                    onlineSuggestionsEnabled = browserPreferences.onlineSuggestionsEnabled(privacy.isIncognito),
+                    suggestionProvider = (application as App).searchSuggestionProvider,
+                    onOmnibarSearch = { query -> navigator.navigate(searchEngine.buildSearchUrl(query)) },
+                ),
                 snackbarHostState = snackbarHostState,
                 suppressSnackbar = readerSession != null || (sheet != null && !inspectPicking),
-                speechControls = speechControls.takeIf { speechState.documentId != null },
             )
 
             readerSession?.let { session ->
@@ -1311,390 +1219,10 @@ class MainActivity : ComponentActivity(),
                 // Dp, not pixels: the page measures itself in CSS pixels, which are dp, while the
                 // device is measured in pixels — the two differ by the screen density.
                 val pickerInset = PICKER_BAR_INSET.value.toInt()
-                when (entry.destination) {
-                    Sheet.MENU -> MenuSheet(
-                        mediaCount = mediaSnapshot.count,
-                        hasCastSession = cast.state.collectAsState().value.connected != null,
-                        siteTitle = state.pageTitle.orEmpty(),
-                        siteUrl = state.currentUrl,
-                        hasCertificate = { webView.certificate != null },
-                        onOpenSiteSettings = SiteOrigin.of(state.currentUrl)?.let { origin -> ({ if (sheetNavigation.push(entry, Sheet.SITE_SETTINGS)) showSiteOrigin = origin }) },
-                        siteIcon = androidx.compose.runtime.remember(tabManager, tabManager.currentIndex, tabManager.revision) {
-                            tabManager.currentTab?.favicon
-                        },
-                        siteHost = if (LocalHtmlDocument.isLocalUrl(state.currentUrl)) getString(R.string.local_html_file)
-                            else UrlUtils.hostOf(state.currentUrl).orEmpty(),
-                        securityLevel = SecurityChecker.getSecurityLevel(state.currentUrl, hasCertificateWarning),
-                        onToggleReader = { sheetAction(entry, ::toggleReaderMode) },
-                        onShowSiteInfo = { sheetAction(entry, ::showSiteInformation) },
-                        onOpenMedia = {
-                            if (sheetNavigation.push(entry, Sheet.CAST)) {
-                                pages.media.trackerOf(webView)?.probe()
-                                cast.search()
-                            }
-                        },
-                        onBlockElement = { sheetAction(entry) { startElementPicker(accent = pickerAccent, bottomInset = pickerInset) } },
-                        onShowPageQr = { sheetAction(entry) { showPageQr = true } },
-                        isIncognito = privacy.isIncognito,
-                        isFilterEnabled = currentSiteFilteringEnabled(),
-                        globalFilterEnabled = filter.enabled.collectAsState().value,
-                        blockedCount = filter.blockedCount.collectAsState().value,
-                        isDesktopMode = state.isDesktopMode,
-                        isBrowserFullscreen = browserPreferences.browserFullscreenEnabled,
-                        isCurrentPageBookmarked = currentPageBookmarked,
-                        canUsePageActions = UrlUtils.isHttpUrl(state.currentUrl),
-                        isLocalPage = LocalHtmlDocument.isLocalUrl(state.currentUrl),
-                        isTranslateActive = translation.pageActive,
-                        onSharePage = { if (UrlUtils.isHttpUrl(state.currentUrl)) shareUrl(state.currentUrl) },
-                        onToggleIncognito = { sheetAction(entry, ::toggleIncognito) },
-                        onToggleFilter = { enabled ->
-                            if (sheetNavigation.isCurrent(entry)) {
-                                if (!filter.enabled.value) sheetNavigation.push(entry, Sheet.FILTER_SETTINGS)
-                                else SiteOrigin.of(state.currentUrl)?.let { origin ->
-                                    saveSiteSettings(origin) { it.copy(filtering = enabled) }
-                                }
-                            }
-                        },
-                        onToggleDesktopMode = { sheetAction(entry, ::toggleDesktopMode) },
-                        onToggleBrowserFullscreen = { target ->
-                            // The menu closes first, then the immersive state takes the screen.
-                            sheetAction(entry) { setBrowserFullscreenEnabled(target) }
-                        },
-                        onOpenFind = { sheetAction(entry) { state.showFindBar() } },
-                        onOpenTranslation = {
-                            if (sheetNavigation.push(entry, Sheet.TRANSLATION)) translation.clearError()
-                        },
-                        onOpenMoreTools = { sheetNavigation.push(entry, Sheet.MORE_TOOLS) },
-                        onOpenBookmarks = {
-                            if (sheetNavigation.push(entry, Sheet.BOOKMARKS) && bookmarkLibrary.query.isNotEmpty()) {
-                                bookmarkLibrary.search("")
-                            }
-                        },
-                        onOpenHistory = {
-                            if (sheetNavigation.push(entry, Sheet.HISTORY) && historyLibrary.query.isNotEmpty()) {
-                                historyLibrary.search("")
-                            }
-                        },
-                        onOpenDownloads = {
-                            sheetNavigation.push(entry, Sheet.DOWNLOADS)
-                        },
-                        onOpenSettings = {
-                            sheetNavigation.push(entry, Sheet.SETTINGS)
-                        },
-                        onToggleBookmark = {
-                            if (!sheetNavigation.isCurrent(entry)) Unit
-                            else if (currentPageBookmarked) {
-                                removeCurrentPageFromBookmarks()
-                            } else {
-                                openBookmarkEditor()
-                            }
-                        },
-                        onExit = { sheetAction(entry, ::exitBrowser) },
-                        onDismiss = { dismissSheet(entry) },
-                    )
-
-                    Sheet.CAST -> CurrentCastPicker(onDismiss = { dismissSheet(entry) })
-
-                    Sheet.TABS -> TabsSheet(
-                        tabs = tabManager.tabs,
-                        currentIndex = tabManager.currentIndex,
-                        isIncognito = privacy.isIncognito,
-                        incognitoFallback = privacy.isIncognito && !privacy.hasRealIsolation,
-                        revision = tabManager.revision,
-                        onSelectTab = { id ->
-                            sheetAction(entry) { switchToTab(tabManager.tabs.indexOfFirst { it.id == id }) }
-                        },
-                        onCloseTab = { id ->
-                            closeTab(tabManager.tabs.indexOfFirst { it.id == id })
-                        },
-                        onTogglePin = { id ->
-                            togglePinTab(tabManager.tabs.indexOfFirst { it.id == id })
-                        },
-                        onNewTab = { sheetAction(entry, ::createNewTab) },
-                        onCloseAll = { sheetAction(entry, ::closeAllTabs) },
-                        onCloseFiltered = ::closeFilteredTabs,
-                        onDismiss = { dismissSheet(entry) },
-                    )
-
-                    Sheet.BOOKMARKS -> BookmarksSheet(
-                        library = bookmarkLibrary,
-                        onImport = bookmarkDocuments::importFile,
-                        onExport = bookmarkDocuments::exportFile,
-                        transferBusy = bookmarkDocuments.busy,
-                        bookmarks = bookmarkLibrary.entries,
-                        query = bookmarkLibrary.query,
-                        loading = bookmarkLibrary.loading,
-                        hasMore = bookmarkLibrary.hasMore,
-                        error = bookmarkLibrary.error,
-                        onQueryChange = bookmarkLibrary::search,
-                        onLoadMore = bookmarkLibrary::loadMore,
-                        onOpenNewTab = { url -> sheetAction(entry) { openUrlInNewTab(url) } },
-                        onCopy = ::copyToClipboard,
-                        homepageUrls = homeShortcuts.mapTo(mutableSetOf()) { it.url },
-                        onAddToHome = ::addBookmarkToHome,
-                        onEditBookmark = { bookmark ->
-                            if (sheetNavigation.isCurrent(entry)) {
-                                bookmarkDraft = BookmarkDraft(bookmark.title, bookmark.url, bookmark.id)
-                            }
-                        },
-                        onSelectBookmark = { url ->
-                            sheetAction(entry) { navigator.navigate(url) }
-                        },
-                        onDeleteBookmark = ::removeBookmark,
-                        onDeleteBookmarks = ::deleteBookmarks,
-                        onDismiss = { dismissSheet(entry) },
-                    )
-
-                    Sheet.HISTORY -> HistorySheet(
-                        history = historyLibrary.entries,
-                        query = historyLibrary.query,
-                        loading = historyLibrary.loading,
-                        hasMore = historyLibrary.hasMore,
-                        error = historyLibrary.error,
-                        onQueryChange = historyLibrary::search,
-                        onLoadMore = historyLibrary::loadMore,
-                        onOpenNewTab = { url -> sheetAction(entry) { openUrlInNewTab(url) } },
-                        onCopy = ::copyToClipboard,
-                        onSelectHistory = { url ->
-                            sheetAction(entry) { navigator.navigate(url) }
-                        },
-                        onDeleteHistory = { ids ->
-                            val sessionHistory = sessionState.privateHistory
-                            val incognito = privacy.isIncognito
-                            updateLibrary({
-                                if (incognito) sessionHistory.removeHistory(ids) else historyManager.removeHistory(ids)
-                            }, ::loadHistory)
-                        },
-                        onClearAll = {
-                            dialogs.confirm(this, getString(R.string.history_clear),
-                                getString(R.string.history_clear_confirm), destructive = true) { confirmed ->
-                                if (confirmed) {
-                                    // The list the user confirmed belongs to this mode: a private
-                                    // session clears its own visits and never the database.
-                                    val sessionHistory = sessionState.privateHistory
-                                    val incognito = privacy.isIncognito
-                                    updateLibrary({
-                                        if (incognito) sessionHistory.clearAll() else historyManager.clearAll()
-                                    }, ::loadHistory)
-                                }
-                            }
-                        },
-                        onDismiss = { dismissSheet(entry) },
-                    )
-
-                    Sheet.DOWNLOADS -> DownloadsSheet(
-                        downloads = downloadPresenter.downloads.collectAsState().value,
-                        focusedId = sessionState.downloadFocusId,
-                        onFocusConsumed = { sessionState.downloadFocusId = null },
-                        onDismiss = { dismissSheet(entry) },
-                        onOpenFile = downloadPresenter::openFile,
-                        onCancelDownload = downloadPresenter::cancel,
-                        onPauseDownload = downloadPresenter::pause,
-                        onRetryDownload = downloadPresenter::retry,
-                        onCanUpdateLink = downloadPresenter::canUpdateLink,
-                        onUpdateLink = { id, url ->
-                            downloadPresenter.updateLink(id, url) { target ->
-                                val manager = if (privacy.isIncognito) privacy.cookieManagerForCurrentProfile() else null
-                                withContext(Dispatchers.IO) { runCatching { checkNotNull(manager).getCookie(target) } }
-                            }
-                        },
-                        onDeleteDownload = downloadPresenter::delete,
-                    )
-
-                    Sheet.SETTINGS -> CurrentSettings(entry)
-
-                    Sheet.SITE_SETTINGS -> CurrentSiteSettings(entry)
-                    Sheet.READER_SPEECH -> com.purebrowser.ui.shell.ReaderSpeechSheet(readerSpeech,
-                        onSystemSettings = { openSpeechSettings(false) },
-                        onInstallVoices = { openSpeechSettings(true) }, onDismiss = { dismissSheet(entry) })
-                    Sheet.FILTER_SETTINGS -> FilterSettingsSheet(customFilter, filter,
-                        onDismiss = { dismissSheet(entry) })
-                    Sheet.USER_SCRIPTS -> CurrentUserScripts { dismissSheet(entry) }
-                    Sheet.PASSWORDS -> com.purebrowser.ui.password.PasswordManagerSheet(passwordAccess, state.currentUrl, isIncognito = privacy.isIncognito,
-                        onSaveForm = passwordController.target?.takeIf { it.kind != "username" }?.let { { passwordController.requestSave() } },
-                        onDismiss = { dismissSheet(entry) })
-                    Sheet.TRANSLATION -> {
-                        val settingsMode = sheetNavigation.routes.dropLast(1).any { it.destination == Sheet.SETTINGS }
-                        TranslationSheet(
-                            mode = if (settingsMode)
-                                TranslationSheetMode.SETTINGS else TranslationSheetMode.PAGE,
-                            settings = if (settingsMode)
-                                translation.settings else translation.appliedSettings ?: translation.settings,
-                            busy = translation.busy || (translation.sessionActive && !translation.complete),
-                            progress = translation.progress,
-                            pageTranslated = translation.pageTranslated,
-                            pageActive = translation.pageActive,
-                            error = translation.errorMessage,
-                            canResume = translation.canResume,
-                            keyStorageError = translation.keyStorageError,
-                            settingsReady = translation.settingsReady,
-                            onClearUnreadableKeys = translation::clearUnreadableKeys,
-                            onSettingsChange = translation::updateSettings,
-                            onTranslatePage = translation::translatePage,
-                            onResumeTranslation = translation::resumeTranslation,
-                            onRestorePage = translation::restore,
-                            onCancel = translation::restore,
-                            onDismiss = { dismissSheet(entry) },
-                            onTranslated = {
-                                if (sheetNavigation.close(entry)) exitConfirmation.reset()
-                            },
-                        )
-                    }
-                    Sheet.MORE_TOOLS -> MoreToolsSheet(
-                        onViewLocalSource = localDocument?.let { document -> {
-                            sheetAction(entry) { openTextDocument(document.uri, "text/html", returnToPage = true) }
-                        } },
-                        hasLocalFolder = localOriginDocument?.resourceTree != null,
-                        onChooseLocalFolder = localOriginDocument?.let { document -> {
-                            sheetAction(entry) { requestLocalHtmlDirectory(document) }
-                        } },
-                        canUsePageActions = UrlUtils.isHttpUrl(state.currentUrl),
-                        userScriptStatus = currentUserScriptStatus(),
-                        onPinWebsite = { sheetAction(entry) {
-                            if (LocalHtmlDocument.isLocalUrl(state.currentUrl)) toast(getString(R.string.local_html_session_only))
-                            else if (!com.purebrowser.core.WebsiteShortcuts.pin(this, state.currentUrl, state.pageTitle.orEmpty(), tabManager.currentTab?.favicon))
-                                toast(getString(R.string.shortcut_unavailable))
-                        } },
-                        onManageUserScripts = { sheetNavigation.push(entry, Sheet.USER_SCRIPTS) },
-                        onScanQr = { sheetNavigation.push(entry, Sheet.QR_SCANNER) },
-                        onOpenDeveloperTools = { sheetNavigation.push(entry, Sheet.DEVELOPER_TOOLS) },
-                        onClearData = { sheetAction(entry) { showClearData = true } },
-                        onPrintPage = { sheetAction(entry, ::printCurrentPage) },
-                        onReadAloud = { sheetAction(entry, ::openReaderSpeech) },
-                        canReadAloud = UrlUtils.isHttpUrl(state.currentUrl) && !state.isLoading,
-                        onSavePage = { sheetAction(entry) {
-                            val view = webView
-                            val epoch = permissionEpoch
-                            pageArchiveSaver.save(view, state.pageTitle.orEmpty(), privacy.isIncognito) {
-                                pages.current === view && permissionEpoch == epoch
-                            }
-                        } },
-                        onDismiss = { dismissSheet(entry) },
-                    )
-                    Sheet.QR_SCANNER -> com.purebrowser.ui.qr.QrScannerSheet(
-                        onOpenUrl = { url -> sheetAction(entry) { navigator.navigate(url) } },
-                        onDismiss = { dismissSheet(entry) },
-                    )
-                    Sheet.DEVELOPER_TOOLS -> {
-                        // The panel only controls publishing; capture keeps running when it closes.
-                        val consoleOwner = pages.current
-                        val consoleEntries by consoleLogs.entriesFor(consoleOwner).collectAsState()
-                        com.purebrowser.ui.devtools.DeveloperTools(
-                            webView = pages.current,
-                            devTools = pages.devTools,
-                            consoleEntries = consoleEntries,
-                            onClearConsole = { consoleLogs.clear(consoleOwner) },
-                            onReloadPage = { navigator.reload() },
-                            onInspectNode = { startElementPicker(pickerAccent, pickerInset, inspect = true) },
-                            filterExplanation = { FilterExplanation(it, filter) },
-                            pageUrl = state.currentUrl,
-                            onConsoleVisibility = { consoleLogs.setVisible(consoleOwner, it) },
-                            onFeedback = { toast(it) },
-                            onDismiss = { dismissSheet(entry) }
-                        )
-                    }
-                }
+                BrowserSheetRoute(entry, mediaSnapshot, localOriginDocument, localDocument, pickerAccent, pickerInset)
             }
 
-            if (showUserScripts) CurrentUserScripts { showUserScripts = false }
-
-            userScripts.interaction.connections.collectAsState().value.firstOrNull()?.let { request ->
-                com.purebrowser.ui.shell.BrowserConfirmDialog(
-                    title = getString(R.string.script_connection_title),
-                    message = getString(R.string.script_connection_message, request.script, request.host),
-                    confirmText = getString(R.string.site_allow),
-                    onConfirm = { request.answer(true) }, onDismiss = { request.answer(false) },
-                )
-            }
-
-            bookmarkDraft?.let { draft ->
-                BookmarkEditDialog(
-                    initialTitle = draft.title,
-                    initialUrl = draft.url,
-                    initialAddToHome = draft.addToHome,
-                    alreadyOnHome = { input ->
-                        val url = UrlOrSearch.resolve(input, searchEngine)
-                        homeShortcuts.any { it.url == url }
-                    },
-                    onSave = ::saveBookmark,
-                    isEditing = draft.id != null,
-                    onDismiss = {
-                        bookmarkDraft = null
-                    },
-                )
-            }
-
-            pageContextTarget?.let { target ->
-                PageContextSheet(target,
-                    onOpen = { url, background -> openUrlInNewTab(url, background) },
-                    onCopy = { url -> copyToClipboard(url) },
-                    onShare = { url -> shareUrl(url) },
-                    onSaveImage = { url -> downloadImage(url) },
-                    onShareImage = { url -> shareImage(url) },
-                    onSearchImage = { url -> searchImage(url) },
-                    onBlockResource = { rule ->
-                        addUserRule(rule, getString(R.string.filter_user_rule_added, subjectOf(rule)))
-                    },
-                    onBlockHost = { rule ->
-                        addUserRule(rule, getString(R.string.filter_user_rule_added, subjectOf(rule)))
-                    },
-                    onHideHere = { url -> hideImageForNow(url) },
-                    onDismiss = { pageContextTarget = null })
-            }
-
-            // Every field belongs to the document that was visible when the dialog opened.
-            siteInformation?.let { snapshot ->
-                com.purebrowser.ui.shell.SecurityInfoDialog(
-                    url = snapshot.url,
-                    certificate = snapshot.certificate,
-                    certificateErrors = snapshot.certificateErrors,
-                    certificateError = snapshot.certificateError,
-                    onDismiss = ::dismissSiteInformation,
-                )
-            }
-
-            certificateChallenge.pending?.let { request ->
-                val (handler, url, certificate) = request
-                com.purebrowser.ui.shell.SSLErrorDialog(
-                    url = url,
-                    onProceed = {
-                        if (certificateChallenge.take(request) != null) {
-                            currentCertificateError = true
-                            certificateWarnings.remember(url, request.errors)
-                            if (certificate != null) app.mediaAccessSession.approveCertificate(url, certificate)
-                            val navigation = tabManager.currentTab?.mediaNavigation?.takeIf { it.matches(url) }
-                            if (certificate != null && navigation != null) {
-                                // Restart through the interceptor to preserve the selected media's headers.
-                                handler.cancel()
-                                navigation.loadId.nativeRequests = false
-                                navigator.load(navigation.url)
-                            } else handler.proceed()
-                        }
-                    },
-                    onCancel = { certificateChallenge.cancel(request) },
-                )
-            }
-
-            // Developer Tools
-            if (showManagedSites) {
-                val sites by activeSites.entries.collectAsState()
-                val sharedSites by normalSites.entries.collectAsState()
-                val displayedSites = androidx.compose.runtime.remember(sites, sharedSites, privacy.isIncognito) {
-                    activeSites.managedSites()
-                }
-                val needsRepair by activeSites.needsRepair.collectAsState()
-                ManagedSitesSheet(displayedSites, onSelect = { showSiteOrigin = it }, onDismiss = { showManagedSites = false },
-                    needsRepair = needsRepair, busy = siteSettingsBusy, onRepair = ::repairSiteSettings)
-            }
-            if (sheet != Sheet.SITE_SETTINGS) {
-                androidx.compose.runtime.key(showSiteOrigin) { CurrentSiteSettings() }
-            }
-            bookmarkDocuments.preview?.let {
-                BookmarkImportDialog(it, bookmarkDocuments.busy, bookmarkDocuments::confirmImport, bookmarkDocuments::dismissPreview)
-            }
-            bookmarkDocuments.exportResult?.let {
-                BookmarkExportDialog(it, bookmarkDocuments::dismissExportResult)
-            }
+            BrowserSecondaryOverlays()
             // Restored sheet windows must be created before the result dialog, or they cover it.
             com.purebrowser.ui.password.PasswordPageDialogs(passwordController, passwordAccess,
                 allowSuggestions = sheet == null && fullscreenView == null && !state.isOmnibarFocused)
@@ -1705,230 +1233,8 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    @androidx.compose.runtime.Composable
-    private fun CurrentUserScripts(onDismiss: () -> Unit) {
-        androidx.compose.runtime.key(privacy.isIncognito) {
-            UserScriptsSheet(userScripts, scriptEditorExit, ::openAfterScriptEditor, onDismiss,
-                pageUrl = state.currentUrl, isIncognito = privacy.isIncognito,
-                runningHere = currentUserScriptStatus()?.runningIds.orEmpty(),
-                runtime = pages.current?.let { pages.scriptsFor(it) },
-                onCommandDismiss = { showUserScripts = false; scriptEditorExit.clear(); sheetNavigation.clear() })
-        }
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun CurrentSettings(entry: BrowserSheetNavigation.Presentation) {
-        val secureDnsState by (application as App).secureDns.state.collectAsState()
-        SettingsSheet(
-            onOpenProject = { url -> sheetAction(entry) { openUrlInNewTab(url) } },
-            childOpen = showUserScripts || showManagedSites || showSiteOrigin != null || showClearData,
-            restoreLastSession = restoreLastSession,
-            onRestoreLastSessionChange = { enabled ->
-                restoreLastSession = enabled
-                homeRepository.saveRestoreLastSession(enabled)
-                persistNormalSession()
-            },
-            isDefaultBrowser = isDefaultBrowser,
-            onSetDefaultBrowser = ::requestDefaultBrowser,
-            currentSearchEngine = searchEngine,
-            availableSearchEngines = availableSearchEngines,
-            onSearchEngineChange = { engine ->
-                searchEngine = engine
-                searchEngineManager.setCurrentEngine(engine)
-                toast(getString(R.string.ui_search_engine_changed_to, engine.displayName(resources)))
-            },
-            onAddCustomSearchEngine = { name, template, suggestTemplate ->
-                runCatching {
-                    searchEngineManager.addCustomEngine(name, template, suggestTemplate)
-                }.fold(
-                    onSuccess = { added ->
-                        availableSearchEngines = searchEngineManager.getAvailableEngines()
-                        toast(getString(R.string.ui_search_engine_added, added.displayName(resources)))
-                        true
-                    },
-                    onFailure = { error ->
-                        Log.w("MainActivity", "invalid custom search engine", error)
-                        toast(getString(R.string.ui_invalid_search_engine_format_or_engine_limit_reached))
-                        false
-                    },
-                )
-            },
-            onRemoveCustomSearchEngine = { engine ->
-                searchEngineManager.removeCustomEngine(engine.id)
-                availableSearchEngines = searchEngineManager.getAvailableEngines()
-                if (searchEngine.id == engine.id) {
-                    searchEngine = searchEngineManager.getCurrentEngine()
-                }
-                toast(getString(R.string.ui_search_engine_removed, engine.displayName(resources)))
-            },
-            currentImageSearchEngine = imageSearchEngine,
-            availableImageSearchEngines = availableImageSearchEngines,
-            onImageSearchEngineChange = { engine ->
-                imageSearchEngineManager.setCurrentEngine(engine)
-                imageSearchEngine = engine
-            },
-            onAddCustomImageSearchEngine = { name, template ->
-                runCatching { imageSearchEngineManager.addCustomEngine(name, template) }.fold(
-                    onSuccess = {
-                        availableImageSearchEngines = imageSearchEngineManager.getAvailableEngines()
-                        true
-                    },
-                    onFailure = {
-                        toast(getString(R.string.ui_invalid_search_engine_format_or_engine_limit_reached))
-                        false
-                    },
-                )
-            },
-            onRemoveCustomImageSearchEngine = { engine ->
-                imageSearchEngineManager.removeCustomEngine(engine.id)
-                availableImageSearchEngines = imageSearchEngineManager.getAvailableEngines()
-                imageSearchEngine = imageSearchEngineManager.getCurrentEngine()
-            },
-            currentHomepageMode = homepageMode,
-            currentHomepage = homeUrl,
-            onHomepageModeChange = { mode ->
-                homepageMode = mode
-                homeRepository.saveMode(mode)
-                if (state.currentUrl == ABOUT_BLANK && !tabManager.isCurrentTabHomeSuppressed && mode == HomepageMode.FIXED_URL) {
-                    navigator.goHome()
-                }
-                toast(
-                    if (mode == HomepageMode.NAVIGATION) getString(R.string.ui_using_the_shortcuts_homepage)
-                    else getString(R.string.ui_using_a_custom_homepage_url),
-                )
-            },
-            onHomepageChange = { newHomepage ->
-                val cleanHomepage = newHomepage.trim()
-                val normalized = UrlOrSearch.resolve(newHomepage, searchEngine)
-                val scheme = UrlUtils.schemeOf(normalized)
-                if (UrlUtils.isNavigableInput(cleanHomepage) &&
-                    (scheme == "http" || scheme == "https") &&
-                    UrlUtils.isHttpUrl(normalized)
-                ) {
-                    homeUrl = normalized
-                    homeRepository.saveFixedUrl(normalized)
-                    toast(getString(R.string.ui_homepage_updated))
-                    true
-                } else {
-                    toast(getString(R.string.ui_the_homepage_must_use_an_http_or_https))
-                    false
-                }
-            },
-            onManageCustomFilters = { sheetNavigation.push(entry, Sheet.FILTER_SETTINGS) },
-            onManageUserScripts = { sheetNavigation.push(entry, Sheet.USER_SCRIPTS) },
-            onManagePasswords = { sheetNavigation.push(entry, Sheet.PASSWORDS) },
-            onManageSites = { showManagedSites = true },
-            onOpenTranslation = {
-                if (sheetNavigation.push(entry, Sheet.TRANSLATION)) translation.clearError()
-            },
-            downloadSettings = downloadSettings,
-            onUseSystemDownloadDirectory = { changeDownloadDirectory(null) },
-            onChooseDownloadDirectory = {
-                val initial = downloadSettings.customTreeUri
-                    ?.toUri()
-                downloadDirectoryLauncher.launch(initial)
-            },
-            onDownloadThreadCountChange = { count ->
-                downloadSettings = downloadSettingsRepository.setThreadCount(count)
-                toast(getString(R.string.ui_download_connections_set_to, downloadSettings.threadCount))
-            },
-            onDownloadNetworkChange = { downloadSettings = downloadSettingsRepository.setUnmeteredOnly(it) },
-            onDownloadConcurrencyChange = { downloadSettings = downloadSettingsRepository.setMaxConcurrentDownloads(it) },
-            onDownloadSpeedLimitChange = { downloadSettings = downloadSettingsRepository.setSpeedLimitKib(it) },
-            downloadNotificationsEnabled = downloadNotificationsEnabled,
-            onDownloadNotifications = ::openDownloadNotificationGuide,
-            preferences = browserPreferences,
-            secureDnsState = secureDnsState,
-            onPreferencesChange = {
-                // Turning private suggestions off ends their cache
-                // lifetime: nothing typed under the old setting may
-                // resurface if it is turned back on.
-                val previous = browserPreferences
-                val privateSuggestionsOff = privacy.isIncognito &&
-                    previous.privateSearchSuggestionsEnabled && !it.privateSearchSuggestionsEnabled
-                val fullscreenTarget = it.browserFullscreenEnabled
-                val fullscreenChanged = fullscreenTarget != previous.browserFullscreenEnabled
-                // Fullscreen has its own confirmed-save path; keep it out of the
-                // snapshot so this write cannot undo a concurrent settings import.
-                browserPreferences = saveChangedBrowserPreferences(
-                    previous,
-                    it.copy(browserFullscreenEnabled = previous.browserFullscreenEnabled),
-                )
-                if (fullscreenChanged) setBrowserFullscreenEnabled(fullscreenTarget)
-                if (browserPreferences.blockThirdPartyCookies != previous.blockThirdPartyCookies) {
-                    applyCookiePolicy()
-                }
-                if (it.video.backgroundPlayback != previous.video.backgroundPlayback) {
-                    syncBackgroundPlayback()
-                }
-                if (privateSuggestionsOff) {
-                    (application as App).searchSuggestionProvider.rotatePrivateSession()
-                }
-            },
-            isIncognito = privacy.isIncognito,
-            onIncognitoChange = ::setIncognitoEnabled,
-            onClearData = {
-                showClearData = true
-            },
-            onExportSettings = settingsDocuments::exportFile,
-            onImportSettings = settingsDocuments::importFile,
-            onDismiss = { dismissSheet(entry) },
-        )
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun CurrentCastPicker(onDismiss: () -> Unit, embedded: Boolean = false, showMedia: Boolean = true) {
-        val mediaSnapshot by media.state.collectAsState()
-        val castSnapshot by cast.state.collectAsState()
-        val target = if (showMedia) mediaSnapshot.preferredCandidate else mediaSnapshot.fullscreenCandidate
-        if (embedded) {
-            androidx.compose.runtime.DisposableEffect(Unit) {
-                cast.setVisible(true)
-                cast.search()
-                onDispose { cast.setVisible(false); cast.cancel() }
-            }
-        }
-        CastSheet(
-            candidates = if (showMedia) mediaSnapshot.candidates else listOfNotNull(target),
-            devices = castSnapshot.devices,
-            isSearching = castSnapshot.isSearching,
-            onSearch = cast::search,
-            onCast = castTarget@{ candidate, device ->
-                // The renderer starts from zero unless it is told otherwise, and the phone may be
-                // half an hour into the same video. Only that video's own position is handed over:
-                // the page can offer several candidates, and seeking a different one to where another
-                // is playing would skip its content or run past its end.
-                val signal = pages.media.trackerOf(webView)?.current
-                if (!showMedia && candidate.url != media.state.value.fullscreenCandidate?.url) return@castTarget
-                val playing = !showMedia || candidate.url == mediaSnapshot.playingCandidateUrl
-                cast.cast(candidate, device,
-                    if (playing) cast.startPositionFor(signal?.position ?: 0.0, signal?.duration ?: 0.0) else null,
-                    ::toast)
-            },
-            onPlay = ::playMediaCandidate,
-            onDownload = { downloadMediaCandidate(it) },
-            onDismiss = onDismiss,
-            preferredCandidate = target,
-            playingCandidateUrls = mediaSnapshot.playingCandidateUrls,
-            isCasting = castSnapshot.isCasting,
-            pendingDevice = castSnapshot.pendingDevice,
-            connectedDevice = castSnapshot.connected,
-            lastError = castSnapshot.lastError,
-            playback = castSnapshot.playback,
-            statusUnavailable = castSnapshot.statusUnavailable,
-            isControlling = castSnapshot.isControlling,
-            playbackRevision = castSnapshot.playbackRevision,
-            onPause = { cast.pause(::toast) }, onResume = { cast.resume(::toast) },
-            onStop = { cast.stop(::toast) }, onVolume = { cast.setVolume(it, ::toast) },
-            onSeek = { cast.seek(it, ::toast) }, onSkip = { cast.skip(it, ::toast) },
-            onRefreshStatus = cast::refreshStatus,
-            onDisconnect = cast::disconnect,
-            embedded = embedded,
-            showMedia = showMedia,
-        )
-    }
-
-    private fun showSiteInformation() {
+    @JvmName("showSiteInformation")
+    internal fun showSiteInformation() {
         // Chromium can keep the departing document's URL/certificate until the next main frame
         // starts. Never combine that certificate with the already-requested destination URL.
         val url = webView.url ?: state.currentUrl
@@ -1943,38 +1249,8 @@ class MainActivity : ComponentActivity(),
         )
     }
 
-    private fun dismissSiteInformation() {
+    internal fun dismissSiteInformation() {
         siteInformation = null
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun currentSiteFilteringEnabled(): Boolean {
-        val sites by activeSites.entries.collectAsState()
-        val sharedSites by normalSites.entries.collectAsState()
-        return androidx.compose.runtime.remember(sites, sharedSites, state.currentUrl) { activeSites.get(state.currentUrl).filtering }
-    }
-
-    @androidx.compose.runtime.Composable
-    private fun CurrentSiteSettings(siteOwner: BrowserSheetNavigation.Presentation? = null) {
-        val origin = (if (siteOwner == null) showSiteOrigin else
-            androidx.compose.runtime.remember(siteOwner) { showSiteOrigin }) ?: return
-        val sites by activeSites.entries.collectAsState()
-        val sharedSites by normalSites.entries.collectAsState()
-        val needsRepair by activeSites.needsRepair.collectAsState()
-        val settings = androidx.compose.runtime.remember(sites, sharedSites, origin) { activeSites.get(origin) }
-        SiteSettingsSheet(origin, settings, siteSettingsBusy || clearingData,
-            needsRepair = needsRepair, onRepair = ::repairSiteSettings,
-            defaultEnhancedPlayback = browserPreferences.video.enhancedControls,
-            blockThirdPartyCookies = browserPreferences.blockThirdPartyCookies,
-            onSave = { transform, close -> saveSiteSettings(origin, close, transform) },
-            onReset = { close -> saveSiteSettings(origin, close) { SiteSettings() } },
-            onClearSiteData = { confirmClearSite(origin) },
-            onDismiss = {
-                if (siteOwner == null || sheetNavigation.isCurrent(siteOwner)) {
-                    showSiteOrigin = null
-                    siteOwner?.let(::dismissSheet)
-                }
-            })
     }
 
     private fun registerActivityLaunchers() {
@@ -1993,7 +1269,7 @@ class MainActivity : ComponentActivity(),
         ) {
             isDefaultBrowser = DefaultBrowser.isDefault(this)
         }
-        fileChooser = com.purebrowser.core.WebFileChooser(this, { pages.current to permissionEpoch },
+        fileChooser = com.purebrowser.core.WebFileChooser(this, { selectedWebView to permissionEpoch },
             { privacy.isIncognito }) {
             toast(getString(R.string.capture_failed))
         }
@@ -2082,19 +1358,14 @@ class MainActivity : ComponentActivity(),
 
         pages.install(view, lifecycleScope, userScripts, filter, activeSites,
             isPrivate = { privacy.isIncognito },
-            fileListener = pageFileListener, passwords = passwordController, onMediaSignal = ::applyMediaSignal,
+            fileListener = pageFileListener(view), passwords = passwordController, onMediaSignal = ::applyMediaSignal,
             scriptHost = userScriptHost)
     }
 
     private val userScriptHost = object : com.purebrowser.userscript.UserScriptHost {
-        private fun tabIdFor(view: WebView): String? = when {
-            pages.current === view -> pages.ownerTabId
-            else -> pages.parked.idOf { it.view === view } ?: popupPages.idOf { it.view === view }
-        }
-
         override fun openTab(opener: WebView, url: String, active: Boolean, insert: Boolean): String? {
             if (isFinishing || isDestroyed || !UrlUtils.isHttpUrl(url)) return null
-            val openerId = tabIdFor(opener) ?: return null
+            val openerId = pages.tabIdOf(opener) ?: return null
             if (active) saveCurrentTab()
             val tabId = tabManager.createTab(
                 url = url,
@@ -2118,13 +1389,13 @@ class MainActivity : ComponentActivity(),
         }
 
         override fun closeTabForView(view: WebView): Boolean {
-            val tabId = tabIdFor(view) ?: return false
+            val tabId = pages.tabIdOf(view) ?: return false
             return closeTabById(tabId)
         }
 
         override fun focusTabForView(view: WebView): Boolean {
             if (isFinishing || isDestroyed) return false
-            val tabId = tabIdFor(view) ?: return false
+            val tabId = pages.tabIdOf(view) ?: return false
             val index = tabManager.tabs.indexOfFirst { it.id == tabId }
             if (index < 0) return false
             if (index == tabManager.currentIndex) return true
@@ -2140,8 +1411,8 @@ class MainActivity : ComponentActivity(),
             expectedPrivate: Boolean,
         ): Boolean {
             if (isFinishing || isDestroyed || privacy.isIncognito != expectedPrivate) return false
-            if (pages.current !== view || tabIdFor(view) != tabManager.currentTab?.id) return false
-            if (!UrlUtils.isHttpUrl(url) || LocalHtmlDocument.isLocalUrl(url)) return false
+            if (!isCurrentWebView(view)) return false
+            if (com.purebrowser.download.DownloadValidation.validHttpUrl(url) != url || LocalHtmlDocument.isLocalUrl(url)) return false
             val cleanName = filename?.let(com.purebrowser.download.DownloadValidation::sanitizeFilename)
                 ?.takeIf { it.isNotBlank() }
             return submitDownloadRequest(
@@ -2153,6 +1424,7 @@ class MainActivity : ComponentActivity(),
                 referer = referer,
                 sourcePageUrl = sourcePageUrl.takeIf { UrlUtils.isHttpUrl(it) },
                 suggestedFilename = cleanName,
+                allowDirectExternal = false,
             )
         }
 
@@ -2166,7 +1438,7 @@ class MainActivity : ComponentActivity(),
             onDone: (Boolean) -> Unit,
         ): Boolean {
             if (isFinishing || isDestroyed) return false
-            if (tabIdFor(view) == null) return false
+            if (pages.tabIdOf(view) == null) return false
             val cleanScript = scriptName.trim()
             val cleanTitle = title.trim()
             val attributedTitle = when {
@@ -2196,8 +1468,8 @@ class MainActivity : ComponentActivity(),
         syncBackgroundPlayback()
     }
 
-    private fun syncBackgroundPlayback() {
-        val view = pages.current ?: return
+    internal fun syncBackgroundPlayback() {
+        val view = selectedWebView ?: return
         val signal = pages.media.trackerOf(view)?.current ?: return
         updateMediaSession(view, signal)
     }
@@ -2239,7 +1511,6 @@ class MainActivity : ComponentActivity(),
     private fun onPageReleased(view: WebView) {
         consoleLogs.release(view)
         (application as App).secureDns.detach(view)
-        popupPages.idOf { it.view === view }?.let { popupPages.remove(it)?.background = false }
         if (pages.current === view) {
             endArticle()
             systemMedia.detach(this)
@@ -2253,7 +1524,7 @@ class MainActivity : ComponentActivity(),
     }
 
     private fun applyPlaybackSpeed(speed: Float) {
-        val view = pages.current
+        val view = selectedWebView
         val tracker = view?.let(pages.media::trackerOf)
         if (view == null || tracker == null) {
             toast(getString(R.string.playback_speed_failed))
@@ -2297,7 +1568,7 @@ class MainActivity : ComponentActivity(),
         val view = pages.current
         val epoch = permissionEpoch
         websitePermissions.request(request, request.origin.toString(), capabilities, privacy.isIncognito, activeSites,
-            isCurrent = { !isFinishing && !isDestroyed && pages.current === view && permissionEpoch == epoch },
+            isCurrent = { !isFinishing && !isDestroyed && view != null && isCurrentWebView(view) && permissionEpoch == epoch },
             reply = { allowed -> if (allowed) request.grant(request.resources) else request.deny() })
     }
 
@@ -2305,7 +1576,7 @@ class MainActivity : ComponentActivity(),
         val view = pages.current
         val epoch = permissionEpoch
         websitePermissions.request("geolocation", origin, listOf(SiteCapability.LOCATION), privacy.isIncognito, activeSites,
-            isCurrent = { !isFinishing && !isDestroyed && pages.current === view && permissionEpoch == epoch },
+            isCurrent = { !isFinishing && !isDestroyed && view != null && isCurrentWebView(view) && permissionEpoch == epoch },
             reply = { allowed -> callback.invoke(origin, allowed, false) })
         // WebView must ask our gate every time; its own remembered grant would bypass
         // later revocation in the website settings screen.
@@ -2316,6 +1587,7 @@ class MainActivity : ComponentActivity(),
         permissionEpoch++
         dialogs.dismissCredentials()
         externalPrompt = null
+        blockPromptOrigin = null
         navigator.dismissBackHistory()
         websitePermissions.cancel()
     }
@@ -2328,9 +1600,9 @@ class MainActivity : ComponentActivity(),
         WebViewConfig.applySiteSettings(view, settings, browserPreferences.blockThirdPartyCookies)
     }
 
-    private fun applyCookiePolicy() {
+    internal fun applyCookiePolicy() {
         tabManager.tabs.forEach { tab ->
-            val resident = popupPages[tab.id] ?: pages.parked.peek(tab.id)
+            val resident = pages.resident(tab.id)
             val view = if (tab.id == pages.ownerTabId) pages.current else resident?.view
             view?.let {
                 WebViewConfig.cookiesFor(it).setAcceptThirdPartyCookies(it,
@@ -2369,7 +1641,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun repairSiteSettings() {
+    internal fun repairSiteSettings() {
         runSiteSettingsMutation("Unable to repair website settings") { repository ->
             repository.repair()
             if (repository === activeSites) {
@@ -2380,7 +1652,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun saveSiteSettings(origin: String, onSaved: (() -> Unit)? = null, transform: (SiteSettings) -> SiteSettings) {
+    internal fun saveSiteSettings(origin: String, onSaved: (() -> Unit)? = null, transform: (SiteSettings) -> SiteSettings) {
         val owner = sheetNavigation.current?.takeIf { it.destination == Sheet.SITE_SETTINGS }
         runSiteSettingsMutation("Unable to save website settings", onSuccess = {
             if (showSiteOrigin == origin && (owner == null || sheetNavigation.isCurrent(owner))) {
@@ -2470,6 +1742,7 @@ class MainActivity : ComponentActivity(),
             return null
         }
         pages.prepareForPopup(popup)
+        stopElementPicker()
         cancelWebsitePermissions()
         cancelPendingSslError()
         dismissPageContext()
@@ -2488,11 +1761,8 @@ class MainActivity : ComponentActivity(),
         lastMainFrameNavigationUrl = null
         pages.bindLocalDocument(popup, tabManager.currentTab?.localHtml)
         exitConfirmation.reset()
-        pages.ownerTabId = tabManager.currentTab?.id
-        pages.ownerTabId?.let(downloadRequests::selectTab)
-        pages.readyTabId = null
         clearHistoryOnNextFinish = true
-        val opener = popupPages[openerId] ?: residentPage(openerTab, old, workerDocument)
+        val opener = pages.popups[openerId] ?: residentPage(openerTab, old, workerDocument)
         opener.document = documentFor(state.currentUrl, openerTab)
         opener.clearHistory = openerClearHistory
         opener.pendingPrevious = state.pendingPreviousDocumentUrl
@@ -2501,10 +1771,11 @@ class MainActivity : ComponentActivity(),
         opener.certificateError = currentCertificateError
         val child = residentPage(checkNotNull(tabManager.currentTab), popup, documentFor(ABOUT_BLANK))
         child.clearHistory = true
-        popupPages.connect(openerId, opener, child.tab.id, child)
+        pages.popups.connect(openerId, opener, child.tab.id, child)
         pages.holdForPopup(old, popup)
         workerDocument = child.document
-        pages.current = popup
+        pages.setForeground(popup, child.tab.id)
+        downloadRequests.selectTab(child.tab.id)
         publishOwnership()
         continueBackgroundLoad(opener)
         currentCertificateError = false
@@ -2514,7 +1785,7 @@ class MainActivity : ComponentActivity(),
         return popup
     }
 
-    private fun toggleDesktopMode() {
+    internal fun toggleDesktopMode() {
         if (LocalHtmlDocument.isLocalUrl(state.currentUrl)) return
         val origin = SiteOrigin.of(state.currentUrl) ?: return
         saveSiteSettings(origin) { it.copy(desktop = !it.desktop) }
@@ -2524,7 +1795,8 @@ class MainActivity : ComponentActivity(),
      * Switching modes destroys the WebView and switches to the other tab group.
      * Normal and incognito modes maintain completely separate tab systems.
      */
-    private fun toggleIncognito() {
+    @JvmName("toggleIncognito")
+    internal fun toggleIncognito() {
         endArticle()
         setIncognitoEnabled(!privacy.isIncognito)
     }
@@ -2535,7 +1807,7 @@ class MainActivity : ComponentActivity(),
      * repeats the current value never wipes the private tabs being used. The persistent
      * wish is written first with a confirmed result — a failed save aborts the switch.
      */
-    private fun setIncognitoEnabled(target: Boolean, imported: Boolean = false, previousWish: Boolean = browserPreferences.incognitoEnabled) {
+    internal fun setIncognitoEnabled(target: Boolean, imported: Boolean = false, previousWish: Boolean = browserPreferences.incognitoEnabled) {
         if (target == privacy.isIncognito) {
             if (sessionState.pendingPrivateStart && !imported && previousWish != target) {
                 sessionState.saveIncognitoWish(target, previousWish)
@@ -2559,7 +1831,7 @@ class MainActivity : ComponentActivity(),
 
     private fun loadBrowserPreferences() = sessionState.fullscreenPreference.effective(preferencesRepository.load())
 
-    private fun saveChangedBrowserPreferences(
+    internal fun saveChangedBrowserPreferences(
         previous: BrowserPreferences,
         updated: BrowserPreferences,
     ): BrowserPreferences = sessionState.fullscreenPreference.effective(
@@ -2567,7 +1839,7 @@ class MainActivity : ComponentActivity(),
     )
 
     /** Shared entry: enable after confirmed save; exit immediately, even if saving fails. */
-    private fun setBrowserFullscreenEnabled(target: Boolean) {
+    internal fun setBrowserFullscreenEnabled(target: Boolean) {
         val controller = sessionState.fullscreenPreference
         val token = controller.request(target)
         if (!target) {
@@ -2590,6 +1862,7 @@ class MainActivity : ComponentActivity(),
             if (entering && !coldStart) loadCurrentTab()
             return true
         }
+        if (entering) (application as App).telemetry.pause()
         // At cold start the waiting link belongs to the profile we are preparing.
         if (!coldStart) {
             navigationReadiness.cancelPrivacy()
@@ -2599,9 +1872,9 @@ class MainActivity : ComponentActivity(),
         navigationReadiness.cancelScripts()
         endArticle()
         translation.onPageStarted()
-        clearResidentTabs()
-        pages.ownerTabId = null
-        publishOwnership()
+        saveCurrentTab()
+        pages.clearResidents()
+        pages.setForeground(pages.current, null)
         cancelWebsitePermissions()
         showSiteOrigin = null
         showManagedSites = false
@@ -2619,12 +1892,6 @@ class MainActivity : ComponentActivity(),
         currentCertificateError = false
         cancelPendingSslError()
 
-        // Save current tab state before switching
-        saveCurrentTab()
-        // Immediately drop the outgoing page's readiness and chrome state so an early return
-        // in awaitTabPrivacy/awaitTabScripts never leaves old URL/title/dialogs on screen or
-        // lets the fresh blank WebView overwrite the outgoing tab's saved history.
-        pages.readyTabId = null
         dismissPageContext()
         dismissSiteInformation()
         showPageQr = false
@@ -2640,8 +1907,6 @@ class MainActivity : ComponentActivity(),
             // handed to a later normal session, and discard also fixes pool bookkeeping.
             pages.discard(old)
         }
-        pages.current = null
-        publishOwnership()
 
         // Switch to the other tab manager. The incognito stack is discarded on exit;
         // no URL, thumbnail or saved WebView bundle survives the session.
@@ -2653,13 +1918,11 @@ class MainActivity : ComponentActivity(),
             // going away — is covered in one place instead of each caller remembering.
             sessionState.beginPrivateSession()
             tabManager = incognitoTabManager
-            publishOwnership()
         } else {
             privateSites = null
             incognitoTabManager.tabs.forEach { removeparamGuard.onTabClosed(it.id) }
             incognitoTabManager.clearAllTabs()
             tabManager = normalTabManager
-            publishOwnership()
             // The fallback mode shares the normal cookie jar while open. Keep the new
             // WebView blank until the asynchronous cookie wipe has completed.
             sessionState.endPrivateSession()
@@ -2675,8 +1938,7 @@ class MainActivity : ComponentActivity(),
 
         // A profile-bound WebView must be completely unused before attachment. Never
         // borrow an idle normal-profile instance for a mode transition.
-        pages.current = acquireFreshPage()
-        publishOwnership()
+        pages.setForeground(acquireFreshPage(), null)
         if (profileUnavailable) return true
         if (!entering) {
             if (!coldStart) loadCurrentTab()
@@ -2708,17 +1970,18 @@ class MainActivity : ComponentActivity(),
      */
     private fun loadCurrentTab() {
         dismissOtherTabFeedback()
-        if (pages.ownerTabId != tabManager.currentTab?.id) requestOwnership.clear()
+        if (selectedWebView == null) pages.requests.clear()
         dismissSiteInformation()
         endArticle()
         mediaResponseHandoff.close()
+        val tab = tabManager.currentTab ?: return
+        downloadRequests.selectTab(tab.id)
         if (profileUnavailable) return
         if (navigationReadiness.awaitTabPrivacy { loadCurrentTab(); translation.refresh() }) return
         systemMedia.detach(this)
         cancelWebsitePermissions()
         cancelPendingSslError()
         if (navigationReadiness.awaitTabScripts { loadCurrentTab(); translation.refresh() }) return
-        val tab = tabManager.currentTab ?: return
         filter.resetPageCount()
         val previousCertificateError = currentCertificateError
         currentCertificateError = false
@@ -2727,7 +1990,6 @@ class MainActivity : ComponentActivity(),
         val ids = tabManager.tabs.mapTo(HashSet()) { it.id }
         translation.onTabChanging(tab.id, ids)
         downloadRequests.retainTabs(ids)
-        downloadRequests.selectTab(tab.id)
         val oldId = pages.ownerTabId
         val wasReady = pages.readyTabId
         visiblePreviewTab = null
@@ -2744,7 +2006,7 @@ class MainActivity : ComponentActivity(),
         media.clear()
         if (oldId != tab.id) {
             val parked = pages.parked.take(tab.id)
-            val target = popupPages[tab.id] ?: parked
+            val target = pages.popups[tab.id] ?: parked
             // Finish can precede visible commit. Don't park the old retry overlay as this
             // document's error or discard its live WebView between the two callbacks.
             val previousFailure = state.pageFailure.takeUnless {
@@ -2754,7 +2016,7 @@ class MainActivity : ComponentActivity(),
             if (oldId != null) pages.current?.let { old ->
                 // A parked WebView retains find highlights even after the search bar closes.
                 if (state.isFindBarVisible) old.clearMatches()
-                val popup = popupPages[oldId]
+                val popup = pages.popups[oldId]
                 val oldTab = tabManager.tabs.firstOrNull { it.id == oldId }
                 val loading = state.hasOngoingNavigation
                 val ready = wasReady == oldId && previousFailure == null
@@ -2777,16 +2039,15 @@ class MainActivity : ComponentActivity(),
                     previous.clearHistory = clearHistoryOnNextFinish && (loading || wasReady != oldId)
                     if (popup == null) pages.parked.put(oldId, previous)
                     if (popup != null || loading) continueBackgroundLoad(previous)
-                    else pages.suspend(old) { onRenderProcessGone(it, true) }
+                    else pages.suspend(old, ::onRenderProcessGone)
                 } else pages.discard(old)
 
             } else if (target != null) {
                 pages.current?.let { if (it !== target.view) pages.discard(it) }
             }
             if (oldId != null || target != null || pages.current == null) {
-                pages.current = target?.view ?: acquireFreshPage()
+                pages.setForeground(target?.view ?: acquireFreshPage(), tab.id)
                 if (profileUnavailable) return
-                pages.ownerTabId = tab.id
                 if (target != null) {
                     val url = target.document.url
                     state.onPageStarted(url, target.pendingPrevious)
@@ -2813,12 +2074,12 @@ class MainActivity : ComponentActivity(),
                     } else if (reloadLocalResources || (parked != null && (parked.settings != activeSites.get(url) ||
                             parked.filtering != (workerDocument.filtering && filter.enabled.value)))) navigator.reload()
                     else if (pages.readyTabId == tab.id && tab.thumbnail == null) captureCurrentThumbnail()
-                    popupPages.releaseIfUnlinked(tab.id)
+                    pages.popups.releaseIfUnlinked(tab.id)
                     return
                 }
             }
         }
-        pages.ownerTabId = tab.id
+        pages.setForeground(webView, tab.id)
         val localDocumentUri = tab.localDocumentUri?.takeIf { tab.localHtml == null }
         if (localDocumentUri != null) {
             pages.readyTabId = null
@@ -2841,9 +2102,8 @@ class MainActivity : ComponentActivity(),
         // Reusing a loaded instance loses restored navigation entries on older providers.
         if (tab.savedState != null && webView.copyBackForwardList().size > 0) {
             val old = webView
-            requestOwnership.clear()
             pages.discard(old)
-            pages.current = acquireFreshPage()
+            pages.setForeground(acquireFreshPage(), tab.id)
             if (profileUnavailable) return
         }
         pages.current?.let { pages.media.trackerOf(it)?.reset() }
@@ -2940,8 +2200,8 @@ class MainActivity : ComponentActivity(),
     private fun captureCurrentThumbnail() {
         val owner = tabManager
         val tab = owner.currentTab ?: return
-        val view = pages.current ?: return
-        if (pages.ownerTabId != tab.id || state.pageFailure != null || view.url == ABOUT_BLANK) return
+        val view = pages.selectedView(tab.id) ?: return
+        if (state.pageFailure != null || view.url == ABOUT_BLANK) return
         val epoch = permissionEpoch
         val request = ++thumbnailRequest
         // The tab grid has its own Dialog window. PixelCopy reads the Activity underneath it.
@@ -2989,13 +2249,14 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun createNewTab() {
+    internal fun createNewTab() {
         saveCurrentTab()
         tabManager.createTab()
         loadCurrentTab()
     }
 
-    private fun switchToTab(index: Int): Boolean {
+    @JvmName("switchToTab")
+    internal fun switchToTab(index: Int): Boolean {
         if (index !in tabManager.tabs.indices || index == tabManager.currentIndex) return false
         saveCurrentTab()
         tabManager.switchToIndex(index)
@@ -3004,7 +2265,8 @@ class MainActivity : ComponentActivity(),
         return true
     }
 
-    private fun togglePinTab(index: Int) {
+    @JvmName("togglePinTab")
+    internal fun togglePinTab(index: Int) {
         val tab = tabManager.tabs.getOrNull(index) ?: return
         val pinned = !tab.pinned
         val returnHome = !pinned && tab === tabManager.currentTab && tab.localDocumentUri != null
@@ -3026,16 +2288,12 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun closeTab(index: Int): Boolean {
+    internal fun closeTab(index: Int): Boolean {
         if (index !in tabManager.tabs.indices || tabManager.tabs[index].pinned) return false
         exitConfirmation.reset()
         val closedId = tabManager.tabs[index].id
         removeparamGuard.onTabClosed(closedId)
         pages.onTabClosed(closedId)
-        popupPages.remove(closedId)?.let { page ->
-            page.background = false
-            if (page.view !== pages.current) disposePopupPage(page)
-        }
         val wasCurrent = index == tabManager.currentIndex
         tabManager.closeTab(index)
         pruneResidentTabs()
@@ -3044,19 +2302,20 @@ class MainActivity : ComponentActivity(),
             loadCurrentTab()
             translation.refresh()
         } else {
-            pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
+            pages.ownerTabId?.let { pages.popups.releaseIfUnlinked(it)?.background = false }
         }
         persistNormalSession()
         return true
     }
 
-    private fun closeAllTabs() {
+    @JvmName("closeAllTabs")
+    internal fun closeAllTabs() {
         if (tabManager.tabs.none { it.pinned }) {
             tabManager.tabs.forEach {
                 removeparamGuard.onTabClosed(it.id)
                 pages.onTabClosed(it.id)
             }
-            clearResidentTabs()
+            pages.clearResidents()
             downloadRequests.resetTransientState()
             tabManager.clearAllTabs()
             webView.stopLoading()
@@ -3072,10 +2331,6 @@ class MainActivity : ComponentActivity(),
         removedIds.forEach { id ->
             removeparamGuard.onTabClosed(id)
             pages.onTabClosed(id)
-            popupPages.remove(id)?.let { page ->
-                page.background = false
-                if (page.view !== pages.current) disposePopupPage(page)
-            }
         }
         pruneResidentTabs()
         if (!wasCurrentPinned) {
@@ -3083,12 +2338,12 @@ class MainActivity : ComponentActivity(),
             loadCurrentTab()
             translation.refresh()
         } else {
-            pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
+            pages.ownerTabId?.let { pages.popups.releaseIfUnlinked(it)?.background = false }
         }
         persistNormalSession()
     }
 
-    private fun closeFilteredTabs(ids: Set<String>) {
+    internal fun closeFilteredTabs(ids: Set<String>) {
         if (ids.isEmpty()) return
         val selectedBefore = tabManager.currentTab?.id
         val removedIds = tabManager.clearUnpinnedTabs(ids)
@@ -3097,10 +2352,6 @@ class MainActivity : ComponentActivity(),
         removedIds.forEach { id ->
             removeparamGuard.onTabClosed(id)
             pages.onTabClosed(id)
-            popupPages.remove(id)?.let { page ->
-                page.background = false
-                if (page.view !== pages.current) disposePopupPage(page)
-            }
         }
         pruneResidentTabs()
         if (selectedBefore in removedIds) {
@@ -3108,12 +2359,12 @@ class MainActivity : ComponentActivity(),
             loadCurrentTab()
             translation.refresh()
         } else {
-            pages.ownerTabId?.let { popupPages.releaseIfUnlinked(it)?.background = false }
+            pages.ownerTabId?.let { pages.popups.releaseIfUnlinked(it)?.background = false }
         }
         persistNormalSession()
     }
 
-    private fun openUrlInNewTab(url: String, background: Boolean = false, mediaNavigation: com.purebrowser.tabs.MediaNavigation? = null) {
+    internal fun openUrlInNewTab(url: String, background: Boolean = false, mediaNavigation: com.purebrowser.tabs.MediaNavigation? = null) {
         if (navigationReadiness.awaitPrivacy { openUrlInNewTab(url, background, mediaNavigation) }) return
         val target = NavigationPolicy.resolve(url, searchEngine)
         // Anything that is not a plain web address is the navigator's to hand off: it performs the
@@ -3140,7 +2391,7 @@ class MainActivity : ComponentActivity(),
         pageContextTarget = null
     }
 
-    private fun shareUrl(url: String) {
+    internal fun shareUrl(url: String) {
         if (LocalHtmlDocument.isLocalUrl(url)) {
             val document = tabManager.currentTab?.localHtml?.takeIf { it.matches(url) }
             if (document == null) { toast(getString(R.string.context_share_unavailable)); return }
@@ -3161,7 +2412,7 @@ class MainActivity : ComponentActivity(),
         toast(getString(if (id != null) R.string.download_started else R.string.ui_unable_to_start_the_download))
     }
 
-    private fun changeDownloadDirectory(uri: Uri?) {
+    internal fun changeDownloadDirectory(uri: Uri?) {
         downloadDirectoryJob?.cancel()
         downloadDirectoryJob = lifecycleScope.launch {
             val updated = try {
@@ -3190,10 +2441,10 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Real system state of download notifications, for the settings row. */
-    private var downloadNotificationsEnabled by mutableStateOf(true)
+    internal var downloadNotificationsEnabled by mutableStateOf(true)
 
     /** The settings entry: the only place that asks for notification permission. */
-    private fun openDownloadNotificationGuide() {
+    internal fun openDownloadNotificationGuide() {
         when (com.purebrowser.download.DownloadNotificationGuide.route(this)) {
             com.purebrowser.download.DownloadNotificationGuide.Route.PermissionRequest -> {
                 if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
@@ -3212,7 +2463,7 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Shares the picture itself: an image URL often answers with a login page, not the bytes. */
-    private fun shareImage(url: String) {
+    internal fun shareImage(url: String) {
         if (LocalHtmlDocument.isLocalUrl(url)) {
             toast(getString(R.string.context_share_image_failed))
             return
@@ -3247,11 +2498,11 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Opens the selected provider with the encoded image address. */
-    private fun searchImage(url: String) {
+    internal fun searchImage(url: String) {
         openUrlInNewTab(imageSearchEngine.buildSearchUrl(url))
     }
 
-    private fun downloadImage(url: String) {
+    internal fun downloadImage(url: String) {
         // An explicit save is independent of page popup limits and prior rejections.
         // It confirms a new copy locally or reports an unfinished task without opening a sheet.
         val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(MimeTypeMap.getFileExtensionFromUrl(url))
@@ -3278,6 +2529,7 @@ class MainActivity : ComponentActivity(),
         sourcePageUrl: String? = null,
         response: com.purebrowser.download.DownloadResponse? = null,
         suggestedFilename: String? = null,
+        allowDirectExternal: Boolean = true,
     ): Boolean {
         releasePopupHomeSuppressionIfBlank()
         // Virtual local resources are served only inside WebView, never by the HTTP engine.
@@ -3321,6 +2573,28 @@ class MainActivity : ComponentActivity(),
             contentLength = contentLength.takeIf { it >= 0 },
             response = response,
         )
+        val externalConfig = downloadSettings.externalConfig()
+        val requestParams = externalDownloadCoordinator.paramsOf(request)
+        if (allowDirectExternal && !fromUser && externalConfig.mode != com.purebrowser.download.ExternalDownloaderMode.INTERNAL &&
+            externalConfig.skipConfirmDialog &&
+            !com.purebrowser.download.ExternalDownloaderIntentBuilder.shouldAutoFallback(externalConfig, requestParams)
+        ) {
+            val chooser = externalConfig.mode == com.purebrowser.download.ExternalDownloaderMode.CHOOSER
+            val recipient = externalConfig.packageName + "/" + externalConfig.activityName
+            val result = downloadRequests.submitDirectExternal(request, chooser, recipient, canLaunch = {
+                !isFinishing && !isDestroyed && !privacy.isIncognito &&
+                    lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) &&
+                    downloadSettings.externalConfig() == externalConfig
+            }) { target ->
+                val launched = externalDownloadCoordinator.tryLaunch(
+                    externalDownloadCoordinator.paramsOf(target), externalConfig,
+                ) { intent -> if (chooser) downloadChooserLauncher.launch(intent) else startActivity(intent) }
+                if (!launched) toast(getString(R.string.external_downloader_unavailable_fallback))
+                launched
+            }
+            handleDownloadSubmission(result)
+            return result is com.purebrowser.download.DownloadRequestCoordinator.SubmitResult.Confirm
+        }
         val result = if (fromUser) downloadRequests.submitFromUser(request) else downloadRequests.submit(request)
         handleDownloadSubmission(result)
         return result is com.purebrowser.download.DownloadRequestCoordinator.SubmitResult.Confirm
@@ -3330,7 +2604,7 @@ class MainActivity : ComponentActivity(),
     private fun downloadsBlockedFor(origin: String?): Boolean =
         origin != null && activeSites.get(origin).downloads == DownloadPermission.BLOCK
 
-    private fun blockDownloadsFor(origin: String?) {
+    internal fun blockDownloadsFor(origin: String?) {
         if (origin == null) return
         val repository = activeSites
         lifecycleScope.launch {
@@ -3345,22 +2619,9 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    /**
-     * Starts the byte transfer for a confirmed page file.
-     *
-     * The page half that reported the offer is looked up by URL rather than assumed to be the visible
-     * tab: a confirmation can outlive a tab switch, and the bytes belong to the document that made
-     * them.
-     */
     private fun startPageFile(id: Long, offer: com.purebrowser.download.PageFileOffer): Boolean {
-        val source = pageFileSourceFor(offer) ?: return false
-        if (!source.isOwnedBy(pages.current)) {
-            // The tab changed between the confirmation and this start. Nothing has been handed over
-            // yet, and a background document's blob address is not the one the user confirmed.
-            return false
-        }
-        // The handler binds the source itself, before its pump can run; see startPageFile.
-        return downloadHandler.startPageFile(id, offer, source)
+        val source = selectedWebView?.let(pages::filesFor) ?: return false
+        return source.owns(offer) && downloadHandler.startPageFile(id, offer, source)
     }
 
     /**
@@ -3371,13 +2632,17 @@ class MainActivity : ComponentActivity(),
      * record is scoped to that session and its URL is not persisted, which the handler already
      * applies through the request's identity.
      */
-    private val pageFileListener = object : com.purebrowser.download.PageFileDownload.Listener {
+    private fun pageFileListener(view: WebView) = object : com.purebrowser.download.PageFileDownload.Listener {
         override fun onOffer(offer: com.purebrowser.download.PageFileOffer) {
-            runOnUiThread { submitPageFileRequest(offer) }
+            runOnUiThread {
+                if (isCurrentWebView(view)) submitPageFileRequest(offer)
+            }
         }
 
         override fun onUnavailable() {
-            runOnUiThread { toast(getString(R.string.download_page_file_unavailable)) }
+            runOnUiThread {
+                if (isCurrentWebView(view)) toast(getString(R.string.download_page_file_unavailable))
+            }
         }
 
         override fun onReady() = Unit
@@ -3391,15 +2656,6 @@ class MainActivity : ComponentActivity(),
     }
 
     /**
-     * The handler that owns [offer]: whichever configured WebView's channel reported it.
-     *
-     * The listener is shared, so the reporting instance has to be found by identity rather than
-     * assumed to be the one on screen; a background tab's channel can legitimately answer.
-     */
-    private fun pageFileSourceFor(offer: com.purebrowser.download.PageFileOffer): com.purebrowser.download.PageFileDownload? =
-        pages.fileOwner(offer.url)
-
-    /**
      * A page built a file in memory and clicked a link to it.
      *
      * There is nothing to fetch, so the ordinary request path cannot describe it: the confirmation is
@@ -3407,9 +2663,6 @@ class MainActivity : ComponentActivity(),
      * known yet, and the page's own progress display is what the user has already seen.
      */
     private fun submitPageFileRequest(offer: com.purebrowser.download.PageFileOffer) {
-        val source = pageFileSourceFor(offer) ?: return
-        // Inspection is asynchronous; submit() would otherwise assign a late offer to the new tab.
-        if (!source.isOwnedBy(pages.current)) return
         if (downloadsBlockedFor(offer.pageUrl)) return
         val placeholder = com.purebrowser.download.DownloadValidation.PAGE_FILE_PREFIX + offer.url
         val request = com.purebrowser.download.DownloadRequestCoordinator.Request(
@@ -3426,11 +2679,36 @@ class MainActivity : ComponentActivity(),
             contentLength = offer.size,
             pageFile = offer,
         )
-        handleDownloadSubmission(downloadRequests.submit(request))
+        val result = downloadRequests.submit(request)
+        val directExternalConfigured = !privacy.isIncognito &&
+            (downloadSettings.externalMode == com.purebrowser.download.ExternalDownloaderMode.CHOOSER ||
+                (downloadSettings.externalMode == com.purebrowser.download.ExternalDownloaderMode.SPECIFIC_APP &&
+                    downloadSettings.externalPackageName.isNotBlank()))
+        if (result is com.purebrowser.download.DownloadRequestCoordinator.SubmitResult.Confirm && directExternalConfigured) {
+            toast(getString(R.string.external_fallback_page_file))
+        }
+        handleDownloadSubmission(result)
+    }
+
+    internal fun launchExternalFromDialog(filename: String, useSystemChooser: Boolean) {
+        val current = downloadRequests.pending.value?.request ?: return
+        externalDownloadCoordinator.launchExplicitFromPending(
+            requestCoordinator = downloadRequests,
+            request = current,
+            filename = filename,
+            useSystemChooser = useSystemChooser,
+            settings = downloadSettings,
+        )
+    }
+
+    private fun changeSearchEngine(engine: SearchEngine) {
+        searchEngine = engine
+        searchEngineManager.setCurrentEngine(engine)
+        toast(getString(R.string.ui_search_engine_changed_to, engine.displayName(resources)))
     }
 
     /** Open a still-current media candidate in a foreground tab, keeping its full URL. */
-    private fun playMediaCandidate(candidate: MediaSniffer.Candidate) {
+    internal fun playMediaCandidate(candidate: MediaSniffer.Candidate) {
         if (candidate !in media.candidates) return
         sheetNavigation.clear()
         leaveFullscreen()
@@ -3444,7 +2722,7 @@ class MainActivity : ComponentActivity(),
     private fun mediaSourcePage(candidate: MediaSniffer.Candidate): String =
         mediaNavigationFor(candidate)?.headersFor(candidate.url)?.get("Referer").orEmpty()
 
-    private fun downloadMediaCandidate(candidate: com.purebrowser.media.MediaSniffer.Candidate) {
+    internal fun downloadMediaCandidate(candidate: com.purebrowser.media.MediaSniffer.Candidate) {
         submitDownloadRequest(
             url = candidate.url,
             userAgent = webView.settings.userAgentString,
@@ -3470,7 +2748,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun confirmDownloadRequest(retryResponse: Boolean, filename: String? = null,
+    internal fun confirmDownloadRequest(retryResponse: Boolean, filename: String? = null,
         destination: com.purebrowser.download.DownloadDestination? = null) {
         val request = downloadRequests.pending.value?.request
         val offer = request?.pageFile
@@ -3500,10 +2778,10 @@ class MainActivity : ComponentActivity(),
 
     private fun loadBookmarks() = bookmarkLibrary.refresh()
 
-    private fun loadHistory() = historyLibrary.refresh()
+    internal fun loadHistory() = historyLibrary.refresh()
 
     /** Opens the editor with the URL and title currently shown by the WebView. */
-    private fun openBookmarkEditor(addToHome: Boolean = false) {
+    internal fun openBookmarkEditor(addToHome: Boolean = false) {
         val url = state.currentUrl.takeUnless { it == ABOUT_BLANK }.orEmpty()
         if (LocalHtmlDocument.isLocalUrl(url)) { toast(getString(R.string.local_html_session_only)); return }
         val title = state.pageTitle?.trim().orEmpty()
@@ -3517,7 +2795,7 @@ class MainActivity : ComponentActivity(),
         sheetNavigation.clear()
     }
 
-    private fun addBookmarkToHome(bookmark: Bookmark) {
+    internal fun addBookmarkToHome(bookmark: Bookmark) {
         lifecycleScope.launch {
             val shortcuts = withContext(Dispatchers.IO) {
                 val icon = com.purebrowser.data.SiteIcons.read(this@MainActivity, bookmark.url)
@@ -3533,7 +2811,7 @@ class MainActivity : ComponentActivity(),
         bookmarkHome.addHome(title, url, icon)
 
     /** Saves edited bookmark data after normalising a schemeless host. */
-    private fun saveBookmark(title: String, rawUrl: String, addToHome: Boolean) {
+    internal fun saveBookmark(title: String, rawUrl: String, addToHome: Boolean) {
         val draft = bookmarkDraft ?: return
         val input = bookmarkHome.prepare(title, rawUrl, addToHome, searchEngine)
         if (input == null) {
@@ -3604,7 +2882,7 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Apply UI changes only after the database has confirmed the mutation. */
-    private fun updateLibrary(write: () -> Unit, onSuccess: () -> Unit) {
+    internal fun updateLibrary(write: () -> Unit, onSuccess: () -> Unit) {
         lifecycleScope.launch {
             try {
                 withContext(Dispatchers.IO) { write() }
@@ -3618,13 +2896,17 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun removeBookmark(url: String) {
+    internal fun removeBookmark(bookmark: com.purebrowser.data.Bookmark) =
+        removeBookmark(bookmark.url, bookmark.id)
+
+    private fun removeBookmark(url: String, selected: Long? = null) {
         var removed: com.purebrowser.data.Bookmark? = null
         updateLibrary({
-            removed = bookmarkManager.findBookmark(url)
-            bookmarkManager.removeBookmark(url)
+            removed = if (selected == null) bookmarkManager.findBookmark(url)
+                else bookmarkManager.findBookmarks(setOf(selected)).singleOrNull()
+            removed?.let { check(bookmarkManager.deleteBookmarks(setOf(it.id)) == 1) }
         }) {
-            bookmarkStatus.setKnown(url, false)
+            refreshBookmarkStatus(state.currentUrl)
             loadBookmarks()
             snackbar(getString(R.string.bookmark_removed), getString(R.string.action_undo)) {
                 val bookmark = removed ?: return@snackbar
@@ -3641,7 +2923,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun deleteBookmarks(ids: Set<Long>) {
+    internal fun deleteBookmarks(ids: Set<Long>) {
         if (ids.isEmpty()) return
         var removed = 0
         updateLibrary({
@@ -3655,8 +2937,8 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun removeCurrentPageFromBookmarks() {
-        state.currentUrl.takeIf(String::isNotBlank)?.let(::removeBookmark)
+    internal fun removeCurrentPageFromBookmarks() {
+        state.currentUrl.takeIf(String::isNotBlank)?.let { removeBookmark(it) }
     }
 
     /** Whether the visible page is bookmarked; owns the read and the staleness check. */
@@ -3699,7 +2981,7 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Global cleanup always targets normal browsing; private sessions clean up on exit. */
-    private fun clearBrowsingData(request: ClearDataRequest) {
+    internal fun clearBrowsingData(request: ClearDataRequest) {
         if (clearingData) return
         if (request.types.any { it == ClearDataType.WEBSITE_DATA || it == ClearDataType.COOKIES }) {
             if (!privacy.isIncognito || !privacy.hasRealIsolation) {
@@ -3711,17 +2993,16 @@ class MainActivity : ComponentActivity(),
 
     private fun resetPageForDataRemoval(clearAll: Boolean = true) {
         pages.readyTabId = null
-        if (clearAll) clearResidentTabs()
+        if (clearAll) pages.clearResidents()
         downloadRequests.resetTransientState()
         cancelWebsitePermissions()
         cancelPendingSslError()
         currentCertificateError = false
         leaveFullscreen()
         val old = webView
-        requestOwnership.clear()
         pages.discard(old)
         tabManager.currentTab?.apply { savedState = null; thumbnail = null; url = ABOUT_BLANK; title = ""; suppressHomeDashboard = false }
-        pages.current = acquireFreshPage()
+        pages.setForeground(acquireFreshPage(), tabManager.currentTab?.id)
         if (profileUnavailable) return
         applySiteSettings(webView, ABOUT_BLANK)
         state.pageFailure = null
@@ -3729,7 +3010,7 @@ class MainActivity : ComponentActivity(),
         navigator.load(ABOUT_BLANK)
     }
 
-    private fun confirmClearSite(origin: String) {
+    internal fun confirmClearSite(origin: String) {
         val sessionProfile = if (privacy.isIncognito) DataProfile.PRIVATE else DataProfile.NORMAL
         val profile = if (privacy.isIncognito && privacy.hasRealIsolation) DataProfile.PRIVATE else DataProfile.NORMAL
         val epoch = permissionEpoch
@@ -3742,14 +3023,11 @@ class MainActivity : ComponentActivity(),
                     (dataCleaner.supportsCompleteDeletion && url.toUri().host?.let(UrlUtils::registrableDomain) == domain)
                 val current = tabManager.currentTab
                 for (tab in tabManager.tabs) {
-                    val resident = popupPages[tab.id] ?: pages.parked.peek(tab.id)
+                    val resident = pages.resident(tab.id)
                     val url = if (tab === current) state.currentUrl else resident?.view?.url ?: tab.url
                     if (!matches(url)) continue
-                    pages.parked.removeWhere { it.tab.id == tab.id }
-                    popupPages.remove(tab.id)?.let { page ->
-                        page.background = false
-                        if (page.view !== pages.current) disposePopupPage(page)
-                    }
+                    pages.parked.remove(tab.id)
+                    pages.removePopup(tab.id)
                     tab.savedState = null
                     tab.thumbnail = null
                     if (tab === current) resetPageForDataRemoval(clearAll = false)
@@ -3762,9 +3040,9 @@ class MainActivity : ComponentActivity(),
     // --- BrowserWebViewClient.Listener ---
 
     override fun isCurrentWebView(view: WebView): Boolean =
-        pages.current === view && pages.ownerTabId != null && pages.ownerTabId == tabManager.currentTab?.id
+        selectedWebView === view
 
-    override fun onMainFrameNavigation(request: WebResourceRequest): Boolean {
+    override fun onMainFrameNavigation(view: WebView, request: WebResourceRequest): Boolean {
         val url = request.url.toString()
         val tab = tabManager.currentTab
         val mediaNavigation = tab?.mediaNavigation
@@ -3775,7 +3053,7 @@ class MainActivity : ComponentActivity(),
             if (!mediaNavigation.canFollowRedirect) {
                 tab.mediaNavigation = null
                 state.onNavigationRequested(url)
-                onPageError(url, android.webkit.WebViewClient.ERROR_REDIRECT_LOOP, "Too many redirects")
+                onPageError(view, url, android.webkit.WebViewClient.ERROR_REDIRECT_LOOP, "Too many redirects")
                 return true
             }
             val referer = request.observedReferer()
@@ -3799,7 +3077,7 @@ class MainActivity : ComponentActivity(),
         return false
     }
 
-    override fun onPageStarted(url: String) {
+    override fun onPageStarted(view: WebView, url: String) {
         visiblePreviewTab = null
         thumbnailRequest++
         if (!state.acceptsDocumentCallback(url)) return
@@ -3813,13 +3091,12 @@ class MainActivity : ComponentActivity(),
         }
         mediaResponseHandoff.retain(tabManager.currentTab?.mediaNavigation)
         endArticle()
-        ReaderMode.onPageStarted(webView)
-        pages.devTools.sessionFor(pages.current)?.onDocumentStarted(url)
+        ReaderMode.onPageStarted(view)
+        pages.devTools.sessionFor(view)?.onDocumentStarted(url)
         translation.onPageStarted()
         systemMedia.detach(this)
-        pages.ownerTabId = tabManager.currentTab?.id
         cancelWebsitePermissions()
-        applySiteSettings(webView, url)
+        applySiteSettings(view, url)
         cancelPendingSslError()
         currentCertificateError = false
         pages.readyTabId = null
@@ -3830,9 +3107,9 @@ class MainActivity : ComponentActivity(),
         stopElementPicker()
         state.onPageStarted(url)
         applyMediaRequestFailure()
-        consoleLogs.clear(webView)
+        consoleLogs.clear(view)
         mediaProbeJob?.cancel()
-        pages.current?.let { pages.media.trackerOf(it)?.reset() }
+        pages.media.trackerOf(view)?.reset()
         // Per-page counters. Both are scoped to the document, so a new main frame resets
         // them; subresources of the same page keep accumulating.
         media.clear()
@@ -3840,7 +3117,7 @@ class MainActivity : ComponentActivity(),
         // A new document invalidates the old one's download answers: pending
         // confirmations and per-page rejections die here, confirmed tasks keep running.
         pages.ownerTabId?.let { downloadRequests.selectTab(it); downloadRequests.startDocument(it) }
-        pages.onDocumentChanged(webView, url)
+        pages.onDocumentChanged(view, url)
         // Update current tab URL
         tabManager.currentTab?.let { tab ->
             // WebView-driven links and POSTs reach this point without going through PageNavigator.
@@ -3861,12 +3138,12 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    override fun onPageCommitVisible(url: String) {
+    override fun onPageCommitVisible(view: WebView, url: String) {
         if (!state.acceptsDocumentCallback(url)) return
         state.onPageCommitVisible(url)
-        recordReadyDocument(url)
+        recordReadyDocument(view, url)
         visiblePreviewTab = pages.ownerTabId
-        pages.cosmeticFor(webView)?.onPageCommitVisible(url)
+        pages.cosmeticFor(view)?.onPageCommitVisible(url)
         translation.refresh()
         captureCurrentThumbnail()
     }
@@ -3876,34 +3153,34 @@ class MainActivity : ComponentActivity(),
      * [BrowserState.pageFailure] may still hold the previous error overlay until commit; only
      * this document's failed/stopped state (`navigationTerminated`) disqualifies it.
      */
-    private fun recordReadyDocument(url: String) {
+    private fun recordReadyDocument(view: WebView, url: String) {
         val tab = tabManager.currentTab ?: return
         if (!state.isLiveDocumentCallback(url)) return
         pages.readyTabId = tab.id
-        if (pages.markHistoryRecorded(webView)) {
-            addToHistory(url, webView.title ?: url)
+        if (pages.markHistoryRecorded(view)) {
+            addToHistory(url, view.title ?: url)
         }
     }
 
-    override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {
+    override fun onPageFinished(view: WebView, url: String, canGoBack: Boolean, canGoForward: Boolean) {
         // The WebView's own URL is the authority. `state.currentUrl` can lag a server redirect
         // until doUpdateVisitedHistory. BrowserWebViewClient already filters the source view;
         // only a finish for the document still displayed can mark this tab ready.
-        if (url != webView.url || !state.acceptsDocumentCallback(url)) return
+        if (url != view.url || !state.acceptsDocumentCallback(url)) return
         lastMainFrameNavigationUrl = null
         workerDocument = documentFor(url)
         publishOwnership()
         val resetHistory = clearHistoryOnNextFinish
         if (resetHistory) {
-            webView.clearHistory()
+            view.clearHistory()
             clearHistoryOnNextFinish = false
         }
         state.onPageFinished(url, !resetHistory && canGoBack, !resetHistory && canGoForward)
-        recordReadyDocument(url)
-        val title = LocalHtmlDocument.displayTitle(url, webView.title)
-        state.onTitleChanged(if (LocalHtmlDocument.isLocalUrl(url)) title else webView.title)
-        pages.devTools.sessionFor(pages.current)?.onPageFinished(url)
-        if (state.isDesktopMode) WebViewConfig.applyDesktopViewport(webView, activeSites.get(url).desktopWidth)
+        recordReadyDocument(view, url)
+        val title = LocalHtmlDocument.displayTitle(url, view.title)
+        state.onTitleChanged(if (LocalHtmlDocument.isLocalUrl(url)) title else view.title)
+        pages.devTools.sessionFor(view)?.onPageFinished(url)
+        if (state.isDesktopMode) WebViewConfig.applyDesktopViewport(view, activeSites.get(url).desktopWidth)
         // Update current tab URL and title
         tabManager.currentTab?.let { tab ->
             tab.url = url
@@ -3920,7 +3197,7 @@ class MainActivity : ComponentActivity(),
         // The status was cleared when this load started; this is what fills it in from the
         // registrations that existed then. Calling onDocumentChanged here as well would retake the
         // snapshot after any registration made during the load, crediting a script that never ran.
-        pages.onPageFinished(webView, url)
+        pages.onPageFinished(view, url)
         if (pages.readyTabId != null && (sheet == Sheet.TABS || tabManager.currentTab?.thumbnail == null)) {
             captureCurrentThumbnail()
         }
@@ -3942,7 +3219,7 @@ class MainActivity : ComponentActivity(),
 
     private fun startPlayingVideoDetection() {
         mediaProbeJob?.cancel()
-        val view = pages.current ?: return
+        val view = selectedWebView ?: return
         val tracker = pages.media.trackerOf(view) ?: return
 
         // Probe once after the load even when the bridge is available. This covers a player
@@ -3952,19 +3229,19 @@ class MainActivity : ComponentActivity(),
 
         val pageUrl = state.currentUrl
         mediaProbeJob = lifecycleScope.launch {
-            while (isActive && pages.current === view && state.currentUrl == pageUrl) {
+            while (isActive && isCurrentWebView(view) && state.currentUrl == pageUrl) {
                 if (fullscreenView == null && lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) tracker.probe()
                 delay(MEDIA_PROBE_INTERVAL_MS)
             }
         }
     }
 
-    override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {
+    override fun onPageError(view: WebView, url: String, code: Int, description: String, isPost: Boolean) {
         val matchesCurrent = UrlUtils.sameNavigationUrl(url, state.currentUrl)
         val matchesUpgrade = UrlUtils.isHttpsUpgrade(url, state.currentUrl)
         val matchesPendingNav = lastMainFrameNavigationUrl != null &&
             UrlUtils.sameNavigationUrl(url, lastMainFrameNavigationUrl)
-        val matchesView = pages.current?.url?.let { UrlUtils.sameNavigationUrl(url, it) } == true
+        val matchesView = UrlUtils.sameNavigationUrl(url, view.url)
         val isAwaitingPopup = state.currentUrl == ABOUT_BLANK && tabManager.currentTab?.suppressHomeDashboard == true
         val accepts = matchesCurrent || matchesUpgrade || matchesPendingNav || isAwaitingPopup ||
             (state.acceptsDocumentCallback(url) && (matchesView || (isPost && !state.isAwaitingDocumentFinish)))
@@ -3975,7 +3252,7 @@ class MainActivity : ComponentActivity(),
         if (isCancelled && !matchesCurrent) return
         lastMainFrameNavigationUrl = null
         state.onPageError(if (isCancelled) null else url)
-        pages.devTools.sessionFor(pages.current)?.onPageError(url, code, description)
+        pages.devTools.sessionFor(view)?.onPageError(url, code, description)
         if (!isCancelled) {
             dismissSiteInformation()
             cancelWebsitePermissions()
@@ -4012,13 +3289,15 @@ class MainActivity : ComponentActivity(),
         com.purebrowser.reader.ReaderStyle.save(this, style)
     }
 
-    private fun openReaderSpeech() {
-        val source = pages.current ?: return
+    @JvmName("openReaderSpeech")
+    internal fun openReaderSpeech() {
         val tabId = tabManager.currentTab?.id ?: return
+        val source = pages.selectedView(tabId) ?: return
         if (readerSpeech.state.value.documentId == tabId) { sheetNavigation.open(Sheet.READER_SPEECH); return }
         val request = ++speechRequest
+        fun isCurrent() = request == speechRequest && tabManager.currentTab?.id == tabId && pages.selectedView(tabId) === source
         fun prepare(document: com.purebrowser.reader.ReaderDocument?) {
-            if (request != speechRequest || pages.current !== source || tabManager.currentTab?.id != tabId) return
+            if (!isCurrent()) return
             if (document == null) { toast(getString(R.string.speech_no_text)); return }
             readerSpeech.prepare(tabId, document.speechArticle(), privacy.isIncognito)
             sheetNavigation.open(Sheet.READER_SPEECH)
@@ -4027,12 +3306,12 @@ class MainActivity : ComponentActivity(),
         if (session != null) prepare(session.document)
         else ReaderMode.extract(
             source, lifecycleScope,
-            isCurrent = { request == speechRequest && pages.current === source && tabManager.currentTab?.id == tabId },
+            isCurrent = ::isCurrent,
             result = ::prepare,
         )
     }
 
-    private fun openSpeechSettings(install: Boolean) {
+    internal fun openSpeechSettings(install: Boolean) {
         readerSpeech.pause()
         val target = if (install) Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA).apply {
             readerSpeech.state.value.engine.takeIf { it.isNotBlank() }?.let(::setPackage)
@@ -4058,16 +3337,18 @@ class MainActivity : ComponentActivity(),
         previous?.close()
     }
 
-    private fun toggleReaderMode() {
+    @JvmName("toggleReaderMode")
+    internal fun toggleReaderMode() {
         if (readerSession != null) { closeReader(); return }
-        val source = pages.current ?: return
         val tabId = tabManager.currentTab?.id ?: return
+        val source = pages.selectedView(tabId) ?: return
         val request = ++readerRequest
+        fun isCurrent() = request == readerRequest && tabManager.currentTab?.id == tabId && pages.selectedView(tabId) === source
         ReaderMode.extract(
             source, lifecycleScope,
-            isCurrent = { request == readerRequest && pages.current === source && tabManager.currentTab?.id == tabId },
+            isCurrent = ::isCurrent,
             result = readerResult@{ document ->
-                if (request != readerRequest || pages.current !== source || tabManager.currentTab?.id != tabId) return@readerResult
+                if (!isCurrent()) return@readerResult
                 if (document == null) { toast(getString(R.string.reader_unavailable)); return@readerResult }
                 try {
                     val sourceDocument = workerDocument
@@ -4102,8 +3383,8 @@ class MainActivity : ComponentActivity(),
         ThemeMode.DARK -> true
     }
 
-    private fun printCurrentPage() {
-        val view = pages.current ?: return
+    internal fun printCurrentPage() {
+        val view = selectedWebView ?: return
         val job = state.pageTitle?.takeIf { it.isNotBlank() } ?: getString(R.string.app_name)
         if (!PagePrinter.print(this, view, job)) toast(getString(R.string.print_unavailable))
     }
@@ -4169,7 +3450,7 @@ class MainActivity : ComponentActivity(),
         return true
     }
 
-    private fun launchExternalUrl(url: String) {
+    internal fun launchExternalUrl(url: String) {
         when (val result = ExternalIntentHandler.handle(this, url)) {
             ExternalIntentHandler.Result.Launched -> Unit
             ExternalIntentHandler.Result.Rejected -> toast(getString(R.string.external_open_failed))
@@ -4259,7 +3540,7 @@ class MainActivity : ComponentActivity(),
             element.load();
             return true;
         })($encoded)"""
-        val view = pages.current
+        val view = selectedWebView
         if (view == null) done(false)
         else view.evaluateJavascript(script) { result -> done(result == "true") }
     }
@@ -4278,40 +3559,24 @@ class MainActivity : ComponentActivity(),
     }
 
     override fun onRenderProcessGone(webView: WebView, crashed: Boolean) {
-        if (isDestroyed) {
-            // Disposal is idempotent, including callbacks after this host was closed.
-            pages.discard(webView)
-            return
-        }
-        // A late callback from a view that has already been detached must not replace the
-        // currently visible tab. It is still safe to discard that corpse.
-        if (pages.current !== webView) {
-            popupPages.idOf { it.view === webView }?.let { popupPages.remove(it)?.background = false }
-            pages.parked.removeWhere { it.view === webView }
-            pages.discard(webView)
-            return
-        }
-        // The instance is dead. Replacing the state value is the whole fix: it recomposes
-        // BrowserScreen, whose holder reconciliation detaches the corpse and attaches the
-        // replacement.
-        val recoveringSelectedTab = pages.ownerTabId == tabManager.currentTab?.id
-        val lastUrl = state.currentUrl
-        requestOwnership.clear()
-        popupPages.idOf { it.view === webView }?.let { popupPages.remove(it)?.background = false }
-        pages.readyTabId = null
-        cancelWebsitePermissions()
-        leaveFullscreen()
-        pages.discard(webView)
-        pages.current = acquireFreshPage()
-        if (profileUnavailable) return
-        if (!recoveringSelectedTab) {
-            pages.ownerTabId = null
+        val tabId = tabManager.currentTab?.id
+        val loss = pages.releaseRenderer(webView, tabId, ::cancelWebsitePermissions)
+        if (loss == RendererLoss.RELEASED || isFinishing || isDestroyed) return
+        if (crashed) (application as App).telemetry.recordRendererCrash()
+        if (loss == RendererLoss.BACKGROUND) return
+
+        val replacement = acquireFreshPage() ?: return
+        if (loss == RendererLoss.AWAITING_SELECTION) {
+            pages.setForeground(replacement, null)
             loadCurrentTab()
             return
         }
-        pages.bindLocalDocument(this.webView, tabManager.currentTab?.localHtml)
-        applySiteSettings(this.webView, lastUrl)
-        if (lastUrl != ABOUT_BLANK && rendererRecovery.shouldReload(tabManager.currentTab?.id.orEmpty(), SystemClock.elapsedRealtime())) {
+
+        pages.setForeground(replacement, tabId)
+        val lastUrl = state.currentUrl
+        pages.bindLocalDocument(replacement, tabManager.currentTab?.localHtml)
+        applySiteSettings(replacement, lastUrl)
+        if (lastUrl != ABOUT_BLANK && rendererRecovery.shouldReload(tabId.orEmpty(), SystemClock.elapsedRealtime())) {
             navigator.load(lastUrl)
         } else if (lastUrl != ABOUT_BLANK) {
             state.onPageError()
@@ -4326,7 +3591,7 @@ class MainActivity : ComponentActivity(),
      * context. UI failure callbacks must still belong to the same active load.
      */
     override fun requestDocument(view: WebView): com.purebrowser.core.RequestDocument? =
-        requestOwnership.documentFor(view)
+        pages.requests.documentFor(view)
 
     override fun onInterceptRequest(view: WebView, request: WebResourceRequest, snapshot: com.purebrowser.core.RequestDocument): WebResourceResponse? {
         val document = snapshot.document
@@ -4346,14 +3611,14 @@ class MainActivity : ComponentActivity(),
         // Chromium can reuse an SSL exception without another challenge. The warning belongs
         // to this document only; do not record its URL as the failing resource's origin.
         if (document.accessSession?.hasCertificateDecision(request.url.toString()) == true) view.post {
-            if (requestOwnership.isCurrent(view, document)) currentCertificateError = true
+            if (pages.requests.isCurrent(view, document)) currentCertificateError = true
         }
         MediaSniffer.inspect(request, documentUrl)?.let { media.add(it, mediaGeneration) }
         mediaResponseHandoff.take(request, document.mediaNavigation)?.let { return it }
         val mediaNavigation = document.mediaNavigation ?: return null
         // Without the owning profile's jar, let its WebView fetch the resource itself.
         val cookies = document.cookies ?: return null
-        val stillActive = { requestOwnership.isCurrentMediaLoad(view, mediaNavigation) }
+        val stillActive = { pages.requests.isCurrentMediaLoad(view, mediaNavigation) }
         document.accessSession?.let { mediaNavigation.loadId.access.session = it }
         val mediaNetwork = if (mediaNavigation.matches(request.url.toString()))
             getSystemService(android.net.ConnectivityManager::class.java).activeNetwork else null
@@ -4442,8 +3707,7 @@ class MainActivity : ComponentActivity(),
 
     override fun onProgressChanged(progress: Int) = state.onProgressChanged(progress)
 
-    override fun onConsoleMessage(message: ConsoleMessage): Boolean {
-        val owner = pages.current ?: return true
+    override fun onConsoleMessage(view: WebView, message: ConsoleMessage): Boolean {
         val level = when (message.messageLevel()) {
             ConsoleMessage.MessageLevel.ERROR -> ConsoleLogLevel.ERROR
             ConsoleMessage.MessageLevel.WARNING -> ConsoleLogLevel.WARNING
@@ -4452,7 +3716,7 @@ class MainActivity : ComponentActivity(),
             else -> ConsoleLogLevel.LOG
         }
         consoleLogs.add(
-            owner,
+            view,
             level = level,
             message = message.message(),
             sourceId = message.sourceId(),
@@ -4519,7 +3783,7 @@ class MainActivity : ComponentActivity(),
     override fun onGeolocationRequestCanceled() { websitePermissions.cancel("geolocation") }
 
     override fun onEnterFullscreen(view: View, callback: WebChromeClient.CustomViewCallback) {
-        val tracker = pages.current?.let(pages.media::trackerOf)
+        val tracker = selectedWebView?.let(pages.media::trackerOf)
         if (fullscreenView != null || tracker == null) {
             callback.onCustomViewHidden()
             return
@@ -4561,7 +3825,7 @@ class MainActivity : ComponentActivity(),
         if (fullscreenView == null || !browserPreferences.video.backgroundPlayback || isFinishing || isDestroyed ||
             isInPictureInPictureMode ||
             (lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED) && hasWindowFocus()) ||
-            pages.current?.let(pages.media::trackerOf)?.current?.isPlaying != true
+            selectedWebView?.let(pages.media::trackerOf)?.current?.isPlaying != true
         ) return false
         deferredFullscreenExit = true
         return true
@@ -4611,18 +3875,17 @@ class MainActivity : ComponentActivity(),
     }
 
     override fun onBackgroundTitleChanged(view: WebView, title: String?) {
-        val tab = tabManager.tabs.firstOrNull { (popupPages[it.id] ?: pages.parked.peek(it.id))?.view === view }
-        if (tab?.url != view.url) return
-        tab?.let {
-            it.title = LocalHtmlDocument.displayTitle(it.url, title)
-            tabManager.notifyChanged()
-        }
+        val id = pages.tabIdOf(view) ?: return
+        val tab = pages.resident(id)?.takeIf { it.view === view }?.tab ?: return
+        if (tab.url != view.url) return
+        tab.title = LocalHtmlDocument.displayTitle(tab.url, title)
+        tabManager.notifyChanged()
     }
 
     override fun onCloseWindow(window: WebView) {
-        if (window === pages.current) onCloseWindow()
+        if (isCurrentWebView(window)) onCloseWindow()
         else {
-            val id = popupPages.idOf { it.background && it.view === window } ?: return
+            val id = pages.popups.idOf { it.background && it.view === window } ?: return
             closeTab(tabManager.tabs.indexOfFirst { it.id == id })
         }
     }
@@ -4652,6 +3915,7 @@ class MainActivity : ComponentActivity(),
     /** Clears page-scoped work before a new URL starts, closing the old-request race window. */
     private fun prepareForNavigation() {
         lastMainFrameNavigationUrl = null
+        stopElementPicker()
         dismissSiteInformation()
         cancelWebsitePermissions()
         cancelPendingSslError()
@@ -4671,6 +3935,7 @@ class MainActivity : ComponentActivity(),
 
     /** An incoming page must be visible even when a settings dialog was left open. */
     private fun dismissIncomingNavigationSurfaces() {
+        blockPromptOrigin = null
         sheetNavigation.clear()
         showUserScripts = false
         passwordController.clearPage()
@@ -4686,6 +3951,7 @@ class MainActivity : ComponentActivity(),
         super.onNewIntent(intent)
         setIntent(intent)
         showWelcome = com.purebrowser.ui.shell.FirstUsePreferences(this).shouldWelcome(intent)
+        refreshTelemetry()
         handleIntent(intent, newIntent = true)
     }
 
@@ -4694,7 +3960,7 @@ class MainActivity : ComponentActivity(),
      * URL we load the home page; on a later intent with no URL we leave the current page
      * alone, because that is a task switch rather than a request to navigate.
      */
-    private fun openTextDocument(uri: Uri, type: String?, returnToPage: Boolean = false) {
+    internal fun openTextDocument(uri: Uri, type: String?, returnToPage: Boolean = false) {
         try {
             startActivity(textDocumentIntent(uri, type).putExtra(PlainTextActivity.RETURN_TO_PAGE, returnToPage))
         } catch (_: SecurityException) {
@@ -4708,7 +3974,7 @@ class MainActivity : ComponentActivity(),
             document.sameOrigin(state.currentUrl) &&
             (!automatic || document.resourceTree == null)
 
-    private fun requestLocalHtmlDirectory(document: LocalHtmlDocument, automatic: Boolean = false) {
+    internal fun requestLocalHtmlDirectory(document: LocalHtmlDocument, automatic: Boolean = false) {
         if (sessionState.pendingLocalHtmlDirectory != null || !isLocalHtmlOwner(document, automatic)) return
         sessionState.pendingLocalHtmlDirectory = document
         try {
@@ -4799,7 +4065,7 @@ class MainActivity : ComponentActivity(),
     }
 
     /** Only approved requests may enter the queues resumed automatically by a replacement window. */
-    private fun openAfterScriptEditor(target: ScriptTarget) {
+    internal fun openAfterScriptEditor(target: ScriptTarget) {
         when (target) {
             ScriptTarget.Back -> Unit
             is ScriptTarget.Import -> {
@@ -5020,7 +4286,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun dismissSheet(owner: BrowserSheetNavigation.Presentation) {
+    internal fun dismissSheet(owner: BrowserSheetNavigation.Presentation) {
         // A page translation continues after its sheet is dismissed. The floating page control
         // owns stopping/restoring it, so closing the sheet no longer silently kills a job.
         if (sheetNavigation.back(owner)) exitConfirmation.reset()
@@ -5033,7 +4299,7 @@ class MainActivity : ComponentActivity(),
         exitConfirmation.reset()
     }
 
-    private fun sheetAction(owner: BrowserSheetNavigation.Presentation, action: () -> Unit) {
+    internal fun sheetAction(owner: BrowserSheetNavigation.Presentation, action: () -> Unit) {
         if (sheetNavigation.close(owner)) {
             exitConfirmation.reset()
             action()
@@ -5083,14 +4349,14 @@ class MainActivity : ComponentActivity(),
     override fun setPlaying(playing: Boolean) {
         if (playing && !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.STARTED) &&
             !isInPictureInPictureMode && !browserPreferences.video.backgroundPlayback) return
-        pages.current?.let { view ->
+        selectedWebView?.let { view ->
             setMediaWindowVisibilityPolicy(view, playing && browserPreferences.video.backgroundPlayback)
             if (playing) pages.media.trackerOf(view)?.setSuspended(false)
             if (playing) pages.media.trackerOf(view)?.setPlaying(true) else pages.media.trackerOf(view)?.pauseAll()
         }
     }
 
-    override fun seek(positionMs: Long) { pages.current?.let { pages.media.trackerOf(it)?.seekTo(positionMs / 1000.0) } }
+    override fun seek(positionMs: Long) { selectedWebView?.let { pages.media.trackerOf(it)?.seekTo(positionMs / 1000.0) } }
     override fun openIntent(): Intent = Intent(this, javaClass).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
 
     override fun onUserLeaveHint() {
@@ -5133,7 +4399,7 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun requestDefaultBrowser() {
+    internal fun requestDefaultBrowser() {
         runCatching {
             defaultBrowserLauncher.launch(DefaultBrowser.requestIntent(this))
         }.recoverCatching {
@@ -5141,7 +4407,7 @@ class MainActivity : ComponentActivity(),
         }.onFailure { toast(getString(R.string.ui_unable_to_open_default_app_settings)) }
     }
 
-    private fun persistNormalSession(savePageHistory: Boolean = true): Job? {
+    internal fun persistNormalSession(savePageHistory: Boolean = true): Job? {
         if (!::normalTabManager.isInitialized || !sessionState.initialized) return null
         if (savePageHistory && !privacy.isIncognito && pages.readyTabId == normalTabManager.currentTab?.id) {
             pages.current?.let { normalTabManager.saveCurrentState(it) }
@@ -5152,7 +4418,7 @@ class MainActivity : ComponentActivity(),
 
     private var exiting = false
 
-    private fun exitBrowser() {
+    internal fun exitBrowser() {
         if (exiting) return
         exiting = true
         // One preference snapshot decides both the persistent cleanup marker and this session's
@@ -5243,27 +4509,24 @@ class MainActivity : ComponentActivity(),
 
     /** Extreme pressure may end window communication, but keeps tabs/URLs recoverable. */
     private fun releaseBackgroundWindowsForMemory() {
-        pages.parked.clear()
-        val released = popupPages.clear()
-        released.forEach { page ->
-            page.background = false
-            if (page.view !== pages.current) {
-                // Do not allocate a large WebView state bundle while under memory pressure.
-                tabManager.tabs.firstOrNull { it.id == page.tab.id }?.let { tab ->
-                    if (!tab.reloadOnSelect) tab.url = page.document.url
-                    tab.savedState = null
-                }
-                downloadRequests.startDocument(page.tab.id)
-                disposePopupPage(page)
+        var releasedPopup = false
+        pages.clearResidents { page ->
+            // Do not allocate a large WebView state bundle while under memory pressure.
+            tabManager.tabs.firstOrNull { it.id == page.tab.id }?.let { tab ->
+                if (!tab.reloadOnSelect) tab.url = page.document.url
+                tab.savedState = null
             }
+            downloadRequests.startDocument(page.tab.id)
+            releasedPopup = true
         }
-        if (released.any { it.view !== pages.current }) {
+        if (releasedPopup) {
             tabManager.notifyChanged()
             persistNormalSession(savePageHistory = false)
         }
     }
 
     override fun onPause() {
+        (application as App).telemetry.pause()
         fullscreenExitJob?.cancel()
         fullscreenExitJob = null
         cast.setVisible(false)
@@ -5280,9 +4543,13 @@ class MainActivity : ComponentActivity(),
             val fullscreenChanged = current.browserFullscreenEnabled != browserPreferences.browserFullscreenEnabled
             browserPreferences = current
             if (fullscreenChanged) applyWindowInsetsPolicy()
+            refreshTelemetry()
         }
         cast.setVisible(sheet == Sheet.CAST)
         super.onResume()
+        if (::privacy.isInitialized && !privacy.isIncognito && !sessionState.pendingPrivateStart) {
+            (application as App).cloudTasks.foreground()
+        }
         if (returningFromSpeechSettings && ::readerSpeech.isInitialized) {
             returningFromSpeechSettings = false
             readerSpeech.refreshEngine()
@@ -5295,6 +4562,7 @@ class MainActivity : ComponentActivity(),
             downloadNotificationsEnabled = com.purebrowser.download.DownloadNotificationGuide.isEnabled(this)
         }
         downloadHandler.resumeInterrupted()
+        downloadRequests.onBrowserResumed()
         pages.current?.onResume()
         val currentTracker = pages.current?.let(pages.media::trackerOf)
         currentTracker?.setSuspended(false)
@@ -5304,7 +4572,7 @@ class MainActivity : ComponentActivity(),
     private fun resolveDeferredFullscreenExit() {
         if (!deferredFullscreenExit || fullscreenExitJob?.isActive == true || !hasWindowFocus() ||
             !lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) return
-        val tracker = pages.current?.let(pages.media::trackerOf)
+        val tracker = selectedWebView?.let(pages.media::trackerOf)
         if (tracker == null) {
             leaveFullscreen()
             return
@@ -5312,7 +4580,7 @@ class MainActivity : ComponentActivity(),
         tracker.probe()
         fullscreenExitJob = lifecycleScope.launch {
             kotlinx.coroutines.delay(750)
-            if (!hasWindowFocus()) return@launch
+            if (!hasWindowFocus() || selectedWebView?.let(pages.media::trackerOf) !== tracker) return@launch
             val signal = tracker.current
             if (signal.isFullscreen && signal.isPlaying && browserPreferences.video.backgroundPlayback) {
                 deferredFullscreenExit = false
@@ -5323,18 +4591,17 @@ class MainActivity : ComponentActivity(),
     }
 
     override fun onDestroy() {
-        requestOwnership.clear()
         endArticle()
         if (!::pages.isInitialized) {
             super.onDestroy()
             return
         }
+        pages.requests.clear()
         mediaResponseHandoff.close()
         if (isChangingConfigurations && ::tabManager.isInitialized) saveCurrentTab()
         dialogs.dismiss()
         if (::pipController.isInitialized) pipController.close()
         systemMedia.detach(this)
-        clearResidentTabs()
         cast.setVisible(false)
         cast.cancel()
         dismissPageContext()
@@ -5346,7 +4613,7 @@ class MainActivity : ComponentActivity(),
         certificateChallenge.cancel()
 
         // The pool defers native teardown only until pending Chromium transports finish.
-        if (::pages.isInitialized) pages.close()
+        pages.close()
 
         // ViewModel clears tab resources and private storage only when this window ends.
         // The bookmark and history repositories are process-scoped (App.bookmarks); closing
@@ -5360,6 +4627,7 @@ class MainActivity : ComponentActivity(),
     /** Refreshes runtime state from the repositories an import has just updated, then reports. */
     private fun reportImportedSettings(outcome: com.purebrowser.backup.ImportOutcome, importedTabs: TabManager.StoredTabs?) {
         val result = outcome.result
+        if ("library" in result.applied) cloudSyncCoordinator.libraryRestored()
         val previousWish = outcome.previousIncognitoWish ?: browserPreferences.incognitoEnabled
         // A successful explicit import replaces any session-only exit fallback.
         if ("browser" in result.applied && outcome.carriedFullscreenSetting) {
@@ -5395,9 +4663,8 @@ class MainActivity : ComponentActivity(),
         if (importedTabs != null) {
             if (!privacy.isIncognito) {
                 pages.current?.stopLoading()
-                clearResidentTabs()
-                pages.ownerTabId = null
-                publishOwnership()
+                pages.clearResidents()
+                pages.setForeground(pages.current, null)
                 pages.readyTabId = null
             }
             normalTabManager.cleanup()
@@ -5417,6 +4684,7 @@ class MainActivity : ComponentActivity(),
                 setIncognitoEnabled(browserPreferences.incognitoEnabled, imported = true, previousWish = previousWish)
             }
         }
+        refreshTelemetry()
         val appliedGroups = result.displayApplied
         val languageNote = if (result.skippedLanguage) {
             "\n" + getString(R.string.settings_import_language_skipped)
@@ -5456,7 +4724,7 @@ class MainActivity : ComponentActivity(),
      * the platform toast, while actions and important results wait for RESUMED: a toast
      * cannot carry the button, and silently dropping an undo is worse than showing it late.
      */
-    private fun toast(message: String, important: Boolean = false) =
+    internal fun toast(message: String, important: Boolean = false) =
         snackbar(message, important = important)
 
     private fun snackbar(
@@ -5576,198 +4844,15 @@ class MainActivity : ComponentActivity(),
      * message that differs between the ways a rule is made, because where to undo it from depends
      * on what was blocked.
      */
-    private fun addUserRule(rule: String, added: String, then: (Boolean) -> Unit = {}) {
-        lifecycleScope.launch {
-            when (customFilter.addUserRule(rule)) {
-                // The rule is in the list either way, so the element is hidden either way; only the
-                // message differs. A rule that was refused never hides anything, so the picker does
-                // not leave the user with an element gone and nothing stored to bring it back.
-                FilterSubscriptions.RuleChange.ADDED -> {
-                    toast(if (filter.enabled.value) added else getString(R.string.filter_user_rule_saved_disabled))
-                    then(true)
-                }
-                FilterSubscriptions.RuleChange.ALREADY_PRESENT -> {
-                    toast(getString(if (filter.enabled.value) R.string.filter_user_rule_present else R.string.filter_user_rule_saved_disabled))
-                    then(true)
-                }
-                FilterSubscriptions.RuleChange.INVALID -> { toast(getString(R.string.filter_user_rule_invalid)); then(false) }
-                FilterSubscriptions.RuleChange.FULL -> { toast(getString(R.string.filter_user_rule_full)); then(false) }
-                FilterSubscriptions.RuleChange.TOO_LARGE -> { toast(getString(R.string.filter_user_rule_too_large)); then(false) }
-                FilterSubscriptions.RuleChange.SAVE_FAILED -> { toast(getString(R.string.filter_user_rule_failed)); then(false) }
-            }
-        }
-    }
-
-    /**
-     * The rule itself is written for the engine, not for reading: the message names what the user
-     * pointed at instead, which is what they can still recognise.
-     */
-    private fun subjectOf(rule: String): String = rule.removePrefix("||").removeSuffix("^")
-
-    /**
-     * Hides one image in the document that is open right now, without storing anything.
-     *
-     * The image keeps its own address, so it is matched by that: the same file served from the same
-     * address elsewhere on this page goes away with it, which is usually the same ad in a second
-     * slot. The hiding lives in the document and dies with it, so a reload brings the image back —
-     * that is the point of this action rather than a limitation, and the message says so.
-     */
-    private fun hideImageForNow(url: String) {
-        val target = pages.current ?: return
-        // evaluateJavascript runs against whatever document the WebView holds when the script is
-        // executed, and that is asynchronous. A navigation started in between would hide the image
-        // at this address in the *new* page — a document the user asked nothing about — so the
-        // document is captured and re-checked before the script is sent.
-        val epoch = permissionEpoch
-        val documentUrl = target.url
-        if (!isSameDocument(target, epoch, documentUrl)) return
-        // The message follows what happened: an address that names no image on the page is said out
-        // loud rather than reported as a hide that did not occur.
-        PageHide.hideMatchingImage(target, url) { hidden ->
-            if (!isSameDocument(target, epoch, documentUrl)) return@hideMatchingImage
-            toast(getString(if (hidden > 0) R.string.filter_user_rule_hidden else R.string.filter_user_rule_hidden_none))
-        }
-    }
-
-    /**
-     * Whether [view] is still showing the document a deferred action was started on.
-     *
-     * The epoch advances on every navigation, and the URL catches a reload that reuses the same
-     * WebView without the epoch having moved. Both halves are needed: one names the document, the
-     * other names what it contains.
-     */
-    private fun isSameDocument(view: WebView, epoch: Long, url: String?): Boolean =
-        !isFinishing && !isDestroyed && permissionEpoch == epoch &&
-            isCurrentWebView(view) && view.url == url
-
     /**
      * The picker for the WebView it was started on, and what it has to say for itself.
      *
      * A pick belongs to one document: the page's own copy of it is gone the moment that document
      * is, so nothing about it is kept past a page change.
      */
-    private var elementPicker by mutableStateOf<ElementPickerState?>(null)
-    private var pickerOwner: WebView? = null
-    private var inspectPicking by mutableStateOf(false)
-
-    /** Null for a WebView that was never configured, which is what [ElementPicker.start] refuses. */
-    private fun pickerFor(view: WebView): ElementPicker? = pages.pickerFor(view)
-
-    /**
-     * What the userscript layer is doing for the page on screen, as Compose state.
-     *
-     * Reading `.value` from a composable subscribes to nothing: the runtime publishes through a
-     * StateFlow, and a snapshot taken during composition only changes when something *else*
-     * recomposes this scope. Disabling or enabling a script from the panel is exactly such an
-     * update, and it used to leave the sheet showing the state before the tap. Collecting the flow
-     * makes the runtime's own publications the thing that recomposes.
-     *
-     * The WebView is read through [pages.current], which is Compose state, so the answer also
-     * follows a tab switch to a runtime that was not the one last read.
-     */
-    @androidx.compose.runtime.Composable
-    private fun currentUserScriptStatus(): com.purebrowser.userscript.UserScriptStatus? {
-        val view = pages.current ?: return null
-        val runtime = pages.scriptsFor(view) ?: return null
-        return runtime.status.collectAsState().value
-    }
-
-    /** Starts a pick: the page outlines what a finger is over, and the bar writes the rule. */
-    private fun startElementPicker(accent: Int, bottomInset: Int, inspect: Boolean = false) {
-        val target = pages.current ?: return
-        if (elementPicker != null) return
-        pickerOwner = target
-        inspectPicking = inspect
-        val started = pickerFor(target)?.start(
-            accent, bottomInset,
-            onSelection = { selection ->
-                // No selection means the pick ended: either the page refused it or it was stopped
-                // from this side, and in both cases the bar has nothing left to say.
-                elementPicker = selection?.let {
-                    ElementPickerState.Chosen(it.selector, it.matchCount, it.canParent, it.canChild)
-                }
-            },
-            onEnd = { reason ->
-                // The page can refuse after start() has already answered true — an embedded frame
-                // looks like a page until its own script runs. This is the only place the reason is
-                // known; without it the bar would vanish with no explanation.
-                inspectPicking = false
-                if (reason == ElementPicker.End.REFUSED) toast(getString(R.string.picker_unavailable))
-            },
-            inspect = inspect,
-        )
-        if (started != true) {
-            inspectPicking = false
-            pickerOwner = null
-            toast(getString(R.string.picker_unavailable))
-            return
-        }
-        elementPicker = ElementPickerState.Picking
-    }
-
-    private fun stopElementPicker() {
-        pickerOwner?.let { pages.pickerFor(it)?.stop() }
-        elementPicker = null
-        pickerOwner = null
-        inspectPicking = false
-    }
-
-    private fun inspectPickedElement() {
-        val target = pickerOwner ?: return
-        val session = pages.devTools.sessionFor(target) ?: return
-        lifecycleScope.launch {
-            val result = session.dom.picked()
-            if (pickerOwner !== target || !inspectPicking) return@launch
-            stopElementPicker()
-            if (result is com.purebrowser.devtools.PageResult.Ok) session.inspectedNode = result.value
-            else toast(getString(R.string.dev_dom_stale))
-        }
-    }
-
-    /**
-     * Writes the rule for the chosen element, and takes it off the page at once.
-     *
-     * The rule is stored first, and the page is told to hide the element separately rather than
-     * waiting for the engine's next stylesheet: the bar is gone by the time the element disappears,
-     * so what the user sees is the element going away after they asked for it, with nothing left on
-     * screen suggesting they have to ask twice.
-     */
-    private fun blockPickedElement(allSites: Boolean) {
-        val chosen = elementPicker as? ElementPickerState.Chosen ?: return
-        val target = pages.current ?: return
-        // The rule is written asynchronously, and the element it hides belongs to this document.
-        // Navigating in between would apply the selector to the page that replaced it.
-        val epoch = permissionEpoch
-        val documentUrl = target.url
-        val rule = BlockRules.elementRule(BlockRules.hostOf(state.currentUrl), chosen.selector, allSites)
-        stopElementPicker()
-        if (rule == null) {
-            // The engine would drop it without a word, so an element this app will not write a rule
-            // for is said out loud instead of being left on screen as though it were blocked.
-            toast(getString(R.string.filter_user_rule_invalid))
-            return
-        }
-        // Hiding is tied to the rule being stored, not to the gesture having happened: the picker
-        // can report a selector the engine would drop (a page can post whatever it likes to the
-        // channel), and hiding that element anyway would show the user an element that went away,
-        // with a toast saying no rule was written and an empty list where the rule should be. The
-        // same applies to a write that failed — the element must not disappear until the rule that
-        // would keep it hidden is actually in the list.
-        addUserRule(
-            rule,
-            getString(
-                if (allSites) R.string.filter_user_rule_element_added_all
-                else R.string.filter_user_rule_element_added
-            ),
-            then = { stored ->
-                if (stored && BlockRules.isUsableElementSelector(chosen.selector) &&
-                    isSameDocument(target, epoch, documentUrl)
-                ) {
-                    PageHide.apply(target, chosen.selector)
-                }
-            },
-        )
-    }
+    internal var elementPicker by mutableStateOf<ElementPickerState?>(null)
+    internal var pickerOwner: WebView? = null
+    internal var inspectPicking by mutableStateOf(false)
 
     /**
      * Adds one row to the WebView's text-selection action mode. WebView owns the rest of the menu;
@@ -5784,23 +4869,56 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    private fun dismissWelcome() {
+    internal fun dismissWelcome() {
         showWelcome = false
         com.purebrowser.ui.shell.FirstUsePreferences(this).markSeen("welcome_seen")
+        refreshTelemetry()
     }
 
-    private fun copyToClipboard(text: String) {
+    internal fun refreshTelemetry() {
+        val app = application as App
+        // External intents can bypass the welcome screen. Only a completed setup counts.
+        val normalForeground = lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
+            !isFinishing && !showWelcome && !sessionState.pendingPrivateStart &&
+            !privacy.isIncognito && !privacy.isTransitioning && !browserPreferences.incognitoEnabled &&
+            !app.importInProgress.value && app.importOutcome.value == null &&
+            com.purebrowser.ui.shell.FirstUsePreferences(this).seen("welcome_seen")
+        app.telemetry.updateEligibility(browserPreferences.crashAndStatsEnabled, normalForeground)
+        if (normalForeground && browserPreferences.crashAndStatsEnabled) app.telemetry.updateScreen(telemetryScreen())
+    }
+
+    private fun telemetryScreen(): String {
+        val activeSheet = sheetNavigation.current?.destination
+        return when {
+            showUserScripts || activeSheet == Sheet.USER_SCRIPTS -> "scripts"
+            readerSession != null -> "reader"
+            activeSheet == Sheet.CLOUD_SYNC -> "cloud_sync"
+            activeSheet == Sheet.SETTINGS || activeSheet == Sheet.SITE_SETTINGS -> "settings"
+            activeSheet == Sheet.DOWNLOADS -> "downloads"
+            activeSheet == Sheet.BOOKMARKS -> "bookmarks"
+            activeSheet == Sheet.HISTORY -> "history"
+            activeSheet == Sheet.TABS -> "tabs"
+            activeSheet == Sheet.TRANSLATION -> "translation"
+            activeSheet == Sheet.DEVELOPER_TOOLS -> "devtools"
+            activeSheet == Sheet.PASSWORDS -> "passwords"
+            activeSheet == Sheet.FILTER_SETTINGS -> "filters"
+            state.currentUrl == ABOUT_BLANK -> "home"
+            else -> "browser"
+        }
+    }
+
+    internal fun copyToClipboard(text: String) {
         getSystemService(ClipboardManager::class.java)
             ?.setPrimaryClip(ClipData.newPlainText(null, text))
         // Android 13+ displays its own clipboard confirmation.
     }
 
-    private companion object {
+    internal companion object {
         const val PARKED_PREVIEW_TIMEOUT_MS = 2_000L
         const val TAG = "PureBrowser"
         /** The scheme a page uses to hand its own memory out as a download. */
         const val BLOB_SCHEME = "blob:"
-        const val ABOUT_BLANK = "about:blank"
+        internal const val ABOUT_BLANK = "about:blank"
         /**
          * How much of the bottom of the page the picker's own bar covers, so the element being
          * outlined can be brought up from behind it. An estimate on purpose: it is a nudge to keep

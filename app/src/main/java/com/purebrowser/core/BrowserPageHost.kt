@@ -17,6 +17,7 @@ import com.purebrowser.media.MediaTrackerRegistry
 import com.purebrowser.site.SiteSettings
 import com.purebrowser.site.SiteSettingsRepository
 import com.purebrowser.site.SiteOrigin
+import com.purebrowser.tabs.PopupSessionStore
 import com.purebrowser.tabs.RecentTabStore
 import com.purebrowser.userscript.UserScriptRuntime
 import com.purebrowser.userscript.UserScriptStore
@@ -40,18 +41,34 @@ internal class BrowserPageHost(
 ) : AutoCloseable {
     constructor(activity: Activity, onReleased: (WebView) -> Unit) : this(activity, {}, onReleased)
     private val pool = WebViewPool(activity, onBeforeDestroy)
-    private var _current by mutableStateOf<WebView?>(null)
+    var current by mutableStateOf<WebView?>(null)
+        private set
     /** Bumped on every foreground change or suspend detachment so A->B->A within one Compose frame still re-attaches. */
     var attachmentRevision by mutableIntStateOf(0)
         private set
-    var current: WebView?
-        get() = _current
-        set(value) {
-            _current = value
-            attachmentRevision++
-        }
-    var ownerTabId: String? = null
+    var ownerTabId by mutableStateOf<String?>(null)
+        private set
     var readyTabId: String? = null
+    val requests = RequestOwnership()
+
+    /** A fresh view can be on screen while the selected tab is still being restored. */
+    fun setForeground(view: WebView?, tabId: String?) {
+        val owner = tabId.takeIf { view != null }
+        if (view === current && owner == ownerTabId) return
+        requests.clear()
+        readyTabId = null
+        ownerTabId = owner
+        current = view
+        attachmentRevision++
+    }
+
+    fun selectedView(selectedTabId: String?): WebView? =
+        current.takeIf { selectedTabId != null && selectedTabId == ownerTabId }
+
+    fun publishDocument(selectedTabId: String?, document: WorkerDocument) {
+        requests.publish(selectedView(selectedTabId), document)
+    }
+
     val media = MediaTrackerRegistry()
     val devTools = DevToolsController()
     private val localDocuments = java.util.concurrent.ConcurrentHashMap<WebView, androidx.webkit.WebViewAssetLoader>()
@@ -98,6 +115,48 @@ internal class BrowserPageHost(
     val parked = RecentTabStore<ParkedPage> { page ->
         page.background = false
         discard(page.view)
+    }
+    val popups = PopupSessionStore<ParkedPage>()
+
+    fun resident(tabId: String): ParkedPage? = popups[tabId] ?: parked.peek(tabId)
+
+    fun tabIdOf(view: WebView): String? = if (view === current) ownerTabId
+        else parked.idOf { it.view === view } ?: popups.idOf { it.view === view }
+
+    private fun releasePopup(page: ParkedPage) {
+        page.background = false
+        if (page.view !== current) discard(page.view)
+    }
+
+    fun removePopup(tabId: String) { popups.remove(tabId)?.let(::releasePopup) }
+
+    fun retainTabs(ids: Set<String>) {
+        parked.retain(ids)
+        popups.retain(ids).forEach(::releasePopup)
+    }
+
+    fun clearResidents(beforeBackgroundPopupRelease: (ParkedPage) -> Unit = {}) {
+        popups.clear().forEach { page ->
+            if (page.view !== current) beforeBackgroundPopupRelease(page)
+            releasePopup(page)
+        }
+        parked.clear()
+    }
+
+    enum class RendererLoss { SELECTED, AWAITING_SELECTION, BACKGROUND, RELEASED }
+
+    /** One renderer can back several WebViews. Release only the instance named by this callback. */
+    fun releaseRenderer(view: WebView, selectedTabId: String?, beforeForegroundRelease: () -> Unit = {}): RendererLoss {
+        if (view === current) {
+            val selected = selectedView(selectedTabId) === view
+            beforeForegroundRelease()
+            discard(view)
+            return if (selected) RendererLoss.SELECTED else RendererLoss.AWAITING_SELECTION
+        }
+        val id = tabIdOf(view)
+        if (id != null && parked.peek(id)?.view === view) parked.remove(id) else discard(view)
+        if (id != null) ownerTabId?.let { popups.releaseIfUnlinked(it)?.background = false }
+        return if (id != null) RendererLoss.BACKGROUND else RendererLoss.RELEASED
     }
 
     // Slots are assigned before installation, so a failed setup closes every channel it created.
@@ -171,8 +230,10 @@ internal class BrowserPageHost(
     fun cosmeticFor(view: WebView) = runtimes[view]?.cosmetic
     fun pickerFor(view: WebView) = runtimes[view]?.picker
     fun filesFor(view: WebView) = runtimes[view]?.files
-    fun onTabClosed(tabId: String) { runtimes.values.forEach { it.scripts?.onTabClosed(tabId) } }
-    fun fileOwner(url: String) = runtimes.values.firstNotNullOfOrNull { it.files?.takeIf { file -> file.owns(url) } }
+    fun onTabClosed(tabId: String) {
+        runtimes.values.forEach { it.scripts?.onTabClosed(tabId) }
+        removePopup(tabId)
+    }
 
     /** The same document can commit in the foreground and finish in a parked tab. */
     fun markHistoryRecorded(view: WebView): Boolean {
@@ -222,7 +283,7 @@ internal class BrowserPageHost(
         }
     }
 
-    fun suspend(view: WebView, onRendererGone: (WebView) -> Unit) {
+    fun suspend(view: WebView, onRendererGone: (WebView, Boolean) -> Unit) {
         com.purebrowser.reader.ReaderMode.onPageStarted(view)
         (view as? BrowserWebView)?.keepMediaOnWindowHidden = false
         media.trackerOf(view)?.setSuspended(true)
@@ -235,6 +296,7 @@ internal class BrowserPageHost(
     /** Detach channels before wiping a private profile or destroying its native contents. */
     fun detach(view: WebView) {
         val runtime = runtimes.remove(view) ?: return
+        popups.idOf { it.view === view }?.let { popups.remove(it)?.background = false }
         com.purebrowser.reader.ReaderMode.onPageStarted(view)
         onReleased(view)
         devTools.detach(view)
@@ -248,17 +310,18 @@ internal class BrowserPageHost(
     }
 
     fun discard(view: WebView) {
+        if (current === view) requests.clear()
         detach(view)
+        if (current === view) setForeground(null, null)
         pool.discard(view)
     }
 
     override fun close() {
-        parked.clear()
+        requests.clear()
+        clearResidents()
         runtimes.keys.toList().forEach(::detach)
         devTools.close()
         pool.close()
-        current = null
-        ownerTabId = null
-        readyTabId = null
+        setForeground(null, null)
     }
 }

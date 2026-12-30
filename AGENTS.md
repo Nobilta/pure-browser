@@ -1,16 +1,18 @@
 # Project maintenance instructions
 
-Read [the documentation index](docs/README.md) and follow the guides relevant to the task.
-UI work follows [the design system](docs/design-system.md); session/storage work follows [the incognito contract](docs/incognito-policy.md).
+Read [the documentation index](docs/README.md) and review the guides relevant to the task before implementation.
+UI work references [the design system](docs/design-system.md); session/storage work references [the incognito contract](docs/incognito-policy.md).
+Do not follow specs blindly: if a spec looks wrong or a change intentionally deviates from it, state the reason explicitly; get user confirmation before modifying specification docs when a doc itself is inaccurate.
 
-- User instructions take precedence. Inspect Git status, preserve unrelated edits, and honor commit/push/publish limits.
+- User instructions take precedence. Inspect Git status, preserve unrelated edits, leave changes uncommitted in the working tree by default, and never commit, push, or publish unless explicitly asked.
+- When the active release has a handoff beside the checkout (`../pure-browser-<version>-handoff.md`), update that same file alongside subsequent changes with what changed, what was verified, and what remains open.
 - Preserve product behavior: no fixed cap on resident background tabs. Incognito shares explicitly saved outputs/preferences,
   isolates session data, and preserves accepted downloads and their records after exit. Keep tests protecting these contracts.
 - Follow [development principles](docs/testing.md#开发约定): reuse existing components and lifecycle owners,
-  fix demonstrated failures and real external boundaries, verify uncertain external component or platform API behavior against official docs and source, and avoid speculative fallbacks, duplicate state or abstractions.
+  fix demonstrated failures and real external boundaries, search and verify uncertain external component or platform API behavior against official docs and source, and avoid speculative fallbacks, duplicate state or abstractions.
 - Before building or testing, read [building](docs/building.md) and [testing](docs/testing.md).
   Run affected checks during iteration; once application changes stabilize, produce and verify the signed delivery APK.
-  Documentation-only changes need content/link checks. Report actual coverage, failures and unverified environments.
+  Documentation-only changes need content/link checks. Explicitly call out all UI and behavior changes in the final summary, and report actual coverage, failures and unverified environments.
 - Keep Gradle serial per checkout. Use compatible, idle QA devices with matching APK ABI and `-no-window -no-audio`.
   Follow the build guide for reuse and cleanup, including failure/interruption: stop task-owned processes, delete task-created temporary AVDs,
   retain shared AVD definitions, clear task data, and preserve devices or processes still used by others.

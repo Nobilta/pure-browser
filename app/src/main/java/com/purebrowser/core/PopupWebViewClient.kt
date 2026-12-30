@@ -1,5 +1,6 @@
 package com.purebrowser.core
 
+import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.webkit.*
@@ -9,6 +10,7 @@ import android.webkit.*
  * navigation and fetches, but cannot raise UI, launch apps or accept unsafe certificates.
  * Its listener owns only that page's state, never the selected tab's state.
  */
+@SuppressLint("MissingOnRenderProcessGone") // onRenderProcessGone is implemented below and returns true; webkit lint flags the WebViewClient() constructor call.
 internal class PopupWebViewClient(
     private val listener: Listener,
     private val foreground: BrowserWebViewClient,

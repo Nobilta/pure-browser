@@ -50,9 +50,11 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
@@ -63,6 +65,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.purebrowser.R
 import com.purebrowser.home.HomeShortcut
+import com.purebrowser.search.SearchEngine
+import com.purebrowser.ui.components.BrowserDropdownMenuItem
+import com.purebrowser.ui.shell.BrowserDropdownMenu
 import com.purebrowser.home.ShortcutIconChange
 import com.purebrowser.home.ShortcutSaveResult
 import com.purebrowser.ui.shell.ChromeButton
@@ -88,6 +93,9 @@ fun HomeDashboard(
     modifier: Modifier = Modifier,
     isIncognito: Boolean = false,
     searchEngineName: String = "",
+    currentSearchEngine: SearchEngine? = null,
+    availableSearchEngines: List<SearchEngine> = emptyList(),
+    onSearchEngineChange: (SearchEngine) -> Unit = {},
     onSearchClick: () -> Unit = {},
     onAddShortcut: () -> Unit = {},
     bottomAddressBar: Boolean = false,
@@ -135,7 +143,7 @@ fun HomeDashboard(
                                 )
                                 Spacer(Modifier.width(6.dp))
                                 Text(
-                                    text = stringResource(R.string.incognito_badge),
+                                    text = textResources.getString(R.string.incognito_badge),
                                     style = MaterialTheme.typography.labelMedium,
                                     color = MaterialTheme.colorScheme.onSurface,
                                 )
@@ -151,7 +159,10 @@ fun HomeDashboard(
                         }
                         if (!bottomAddressBar) {
                             SearchEntryPill(
-                                engineName = searchEngineName,
+                                engineName = currentSearchEngine?.let { it.displayName(textResources) } ?: searchEngineName,
+                                currentEngineId = currentSearchEngine?.id.orEmpty(),
+                                availableSearchEngines = availableSearchEngines,
+                                onSearchEngineChange = onSearchEngineChange,
                                 onClick = onSearchClick,
                                 onScanQr = onScanQr,
                                 modifier = Modifier.padding(top = 28.dp),
@@ -187,38 +198,92 @@ fun HomeDashboard(
 @Composable
 private fun SearchEntryPill(
     engineName: String,
+    currentEngineId: String,
+    availableSearchEngines: List<SearchEngine>,
+    onSearchEngineChange: (SearchEngine) -> Unit,
     onClick: () -> Unit,
     onScanQr: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val shape = CircleShape
+    var engineMenu by rememberSaveable { mutableStateOf(false) }
+    val textResources = localizedResources()
+    val switchDescription = textResources.getString(R.string.home_switch_search_engine, engineName)
     Row(modifier.fillMaxWidth().clip(shape).background(MaterialTheme.colorScheme.surfaceContainerHigh).padding(end = 4.dp),
         verticalAlignment = Alignment.CenterVertically) {
         Row(Modifier.weight(1f).heightIn(min = 56.dp).browserFocusRing(shape, inset = true)
-            .clickable(role = Role.Button, onClick = onClick).padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+            .clickable(role = Role.Button, onClick = onClick).padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             Icon(painterResource(R.drawable.ic_ui_search), null, Modifier.size(20.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
-                stringResource(R.string.omnibar_hint),
+                textResources.getString(R.string.omnibar_hint),
                 Modifier.weight(1f),
                 style = MaterialTheme.typography.bodyLarge,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
-            if (engineName.isNotBlank()) Surface(
-                shape = CircleShape, color = MaterialTheme.colorScheme.surfaceContainerLow,
-                border = BorderStroke(1.dp, BrowserColors.cardBorder),
+        }
+        if (engineName.isNotBlank()) {
+            Box(
+                modifier = Modifier
+                    .widthIn(min = 48.dp)
+                    .heightIn(min = 48.dp)
+                    .clip(shape)
+                    .browserFocusRing(shape, inset = true)
+                    .clickable(role = Role.Button, onClick = { engineMenu = true })
+                    .semantics { contentDescription = switchDescription; testTag = "home_engine_switch" },
+                contentAlignment = Alignment.Center,
             ) {
-                Text(engineName, style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.widthIn(max = 104.dp).padding(horizontal = 10.dp, vertical = 4.dp),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    border = BorderStroke(1.dp, BrowserColors.cardBorder),
+                ) {
+                    Text(
+                        engineName,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .widthIn(max = 104.dp)
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                            .clearAndSetSemantics {},
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                val menuEngines = if (availableSearchEngines.isNotEmpty()) availableSearchEngines
+                    else SearchEngine.BUILTIN_ENGINES
+                BrowserDropdownMenu(expanded = engineMenu, onDismissRequest = { engineMenu = false }) {
+                    menuEngines.forEach { engine ->
+                        val current = engine.id == currentEngineId
+                        BrowserDropdownMenuItem(
+                            text = { Text(engine.displayName(textResources)) },
+                            modifier = Modifier
+                                .semantics {
+                                    selected = current; role = Role.RadioButton
+                                    testTag = "home_engine_option_${engine.id}"
+                                },
+                            trailingIcon = if (current) {
+                                {
+                                    Icon(
+                                        painterResource(R.drawable.ic_ui_check), null, Modifier.size(18.dp),
+                                        tint = MaterialTheme.colorScheme.onSurface,
+                                    )
+                                }
+                            } else null,
+                            onClick = {
+                                engineMenu = false
+                                if (engine != menuEngines.firstOrNull { it.id == currentEngineId }) {
+                                    onSearchEngineChange(engine)
+                                }
+                            },
+                        )
+                    }
+                }
             }
         }
-        ChromeButton(R.drawable.ic_ui_qr, stringResource(R.string.qr_scan), onScanQr, iconSize = 22.dp, insetFocus = true)
+        ChromeButton(R.drawable.ic_ui_qr, textResources.getString(R.string.qr_scan), onScanQr, iconSize = 22.dp, insetFocus = true)
     }
 }
 

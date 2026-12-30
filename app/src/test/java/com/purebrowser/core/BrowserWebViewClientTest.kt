@@ -25,7 +25,11 @@ class BrowserWebViewClientTest {
         ) { _, method, args ->
             when (method.name) {
                 "isCurrentWebView" -> current
-                "onPageStarted", "onHistoryUpdated" -> {
+                "onPageStarted" -> {
+                    callbacks += method.name to args!![1] as String
+                    null
+                }
+                "onHistoryUpdated" -> {
                     callbacks += method.name to args!![0] as String
                     null
                 }
@@ -69,9 +73,9 @@ class BrowserWebViewClientTest {
             val currentTarget = target
             return if (current && view === currentTarget) RequestDocument(currentTarget, shared!!) else null
         }
-        override fun onPageStarted(url: String) {}
-        override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-        override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {}
+        override fun onPageStarted(view: WebView, url: String) {}
+        override fun onPageFinished(view: WebView, url: String, canGoBack: Boolean, canGoForward: Boolean) {}
+        override fun onPageError(view: WebView, url: String, code: Int, description: String, isPost: Boolean) {}
         override fun onExternalUrl(url: String) = false
         override fun onSslError(handler: android.webkit.SslErrorHandler, error: android.net.http.SslError, url: String?) {}
         override fun onHttpAuthRequest(handler: android.webkit.HttpAuthHandler, host: String, realm: String) {}
@@ -112,9 +116,9 @@ class BrowserWebViewClientTest {
         var intercepted = 0
         val listener = object : BrowserWebViewClient.Listener {
             override fun isCurrentWebView(view: WebView) = current
-            override fun onPageStarted(url: String) {}
-            override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-            override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {}
+            override fun onPageStarted(view: WebView, url: String) {}
+            override fun onPageFinished(view: WebView, url: String, canGoBack: Boolean, canGoForward: Boolean) {}
+            override fun onPageError(view: WebView, url: String, code: Int, description: String, isPost: Boolean) {}
             override fun onExternalUrl(url: String) = false
             override fun onSslError(handler: android.webkit.SslErrorHandler, error: android.net.http.SslError, url: String?) {}
             override fun onHttpAuthRequest(handler: android.webkit.HttpAuthHandler, host: String, realm: String) {}
@@ -139,9 +143,9 @@ class BrowserWebViewClientTest {
         val seen = mutableListOf<Pair<String, Boolean>>()
         val listener = object : BrowserWebViewClient.Listener {
             override fun isCurrentWebView(view: WebView) = true
-            override fun onPageStarted(url: String) {}
-            override fun onPageFinished(url: String, canGoBack: Boolean, canGoForward: Boolean) {}
-            override fun onPageError(url: String, code: Int, description: String, isPost: Boolean) {
+            override fun onPageStarted(view: WebView, url: String) {}
+            override fun onPageFinished(view: WebView, url: String, canGoBack: Boolean, canGoForward: Boolean) {}
+            override fun onPageError(view: WebView, url: String, code: Int, description: String, isPost: Boolean) {
                 seen += url to isPost
             }
             override fun onExternalUrl(url: String) = false

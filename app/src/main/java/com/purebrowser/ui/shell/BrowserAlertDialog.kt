@@ -6,6 +6,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,10 +24,13 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
@@ -49,6 +53,7 @@ internal fun BrowserAlertDialog(
     properties: DialogProperties = DialogProperties(),
     buttonsInColumn: Boolean = false,
     scrollableContent: Boolean = false,
+    scrollStackedActionsWhenCompact: Boolean = false,
 ) {
     val scrollContent = buttonsInColumn || scrollableContent
     val scrimAlpha = MaterialTheme.colorScheme.scrim.alpha
@@ -80,7 +85,7 @@ internal fun BrowserAlertDialog(
             ) {
                 // Paddings, type scale and content colours mirror AlertDialogContent so a migrated
                 // dialog is pixel-identical to the library's at rest.
-                Column(Modifier.padding(24.dp)) {
+                DialogColumn(buttonsInColumn && scrollStackedActionsWhenCompact) { scrollActions, actionsModifier ->
                     val dialogContent: @Composable ColumnScope.() -> Unit = {
                         icon?.let {
                             CompositionLocalProvider(LocalContentColor provides AlertDialogDefaults.iconContentColor) {
@@ -109,10 +114,10 @@ internal fun BrowserAlertDialog(
                         }
                     }
                     if (scrollContent) {
-                        // A large title must scroll with the body on short screens, keeping both
-                        // actions visible even with the largest system font setting.
+                        // Keep the text field in the same composition as the IME changes height.
                         Column(
-                            modifier = Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
+                            modifier = if (scrollActions) Modifier
+                                else Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()),
                             content = dialogContent,
                         )
                     } else {
@@ -122,7 +127,7 @@ internal fun BrowserAlertDialog(
                     SwipeDismissSnackbarHost(feedback, Modifier.align(Alignment.CenterHorizontally))
                     if (buttonsInColumn) {
                         Column(
-                            modifier = Modifier.fillMaxWidth(),
+                            modifier = actionsModifier.fillMaxWidth(),
                             verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             CompositionLocalProvider(LocalBrowserTextActionColor provides BrowserColors.linkText) { confirmButton() }
@@ -144,6 +149,29 @@ internal fun BrowserAlertDialog(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun DialogColumn(
+    adaptToActions: Boolean,
+    content: @Composable ColumnScope.(scrollActions: Boolean, actionsModifier: Modifier) -> Unit,
+) {
+    val padding = 24.dp
+    if (!adaptToActions) {
+        Column(Modifier.padding(padding)) { content(false, Modifier) }
+        return
+    }
+    BoxWithConstraints {
+        // Measure the actual stack, including wrapped labels. If it would crowd out the
+        // title and a labelled input, move scrolling to the whole dialog above the IME.
+        val actionsHeight = remember { mutableIntStateOf(0) }
+        val minHeight = with(LocalDensity.current) { (padding * 2 + 120.dp).roundToPx() }
+        val scrollActions = constraints.maxHeight - actionsHeight.intValue < minHeight
+        val scroll = if (scrollActions) Modifier.verticalScroll(rememberScrollState()) else Modifier
+        Column(scroll.padding(padding)) {
+            content(scrollActions, Modifier.onSizeChanged { actionsHeight.intValue = it.height })
         }
     }
 }

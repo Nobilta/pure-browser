@@ -40,6 +40,8 @@ data class PageFileOffer(
     val mimeType: String?,
     val size: Long,
     val name: String?,
+    /** Identifies the live document without retaining its Activity or WebView. */
+    internal val document: Any? = null,
 )
 
 /**
@@ -92,8 +94,6 @@ internal class PendingQuestions {
 
     fun clear() = open.clear()
 
-    fun owns(url: String): Boolean = open.values.any { it.url == url }
-
     internal companion object {
         /** How many unanswered questions one document may have in flight. */
         internal const val MAX = 8
@@ -131,10 +131,9 @@ interface PageFileSource {
 
 @SuppressLint("RequiresFeature")
 class PageFileDownload(
-    val owningView: WebView,
+    private val view: WebView,
 ) : PageFileSource {
     override val requestDispatcher get() = kotlinx.coroutines.Dispatchers.Main.immediate
-    private val view: WebView get() = owningView
 
     interface Listener {
         /** The page's half is loaded and the app can answer on its channel. */
@@ -167,15 +166,7 @@ class PageFileDownload(
     @Volatile private var lastFailedId = 0L
     @Volatile private var lastFailureReason: String? = null
 
-    /**
-     * The addresses the page reported files at and the user has not resolved yet.
-     *
-     * A page can trigger several blob downloads in a row — a gallery saving three images, a script
-     * exporting twice — and each one raises its own confirmation. Remembering only the last left the
-     * first dialog unable to find its owner again, so confirming it failed and the file was simply
-     * not saved. The set is bounded because a page can fire these in a loop.
-     */
-    private val offered = LinkedHashSet<String>()
+    private var document = Any()
     @Volatile private var transfer: Transfer? = null
 
     /**
@@ -193,7 +184,6 @@ class PageFileDownload(
     /** One in-flight transfer; [id] is the download task the bytes belong to. */
     private class Transfer(
         val id: Long,
-        val url: String,
         val size: Long,
         val sink: PageFileSink,
     ) {
@@ -201,17 +191,7 @@ class PageFileDownload(
         var chunkPending = false
     }
 
-    /** Whether [candidate] is the WebView this channel is attached to. */
-    fun isOwnedBy(candidate: WebView?): Boolean = candidate != null && candidate === owningView
-
-    /**
-     * Whether this channel is the one that reported, or is servicing, [url].
-     *
-     * The remembered offer is what covers the gap between the page answering and the user confirming:
-     * at that point the transfer has not started, so neither the open questions nor [transfer] hold
-     * the URL.
-     */
-    fun owns(url: String): Boolean = questions.owns(url) || url in offered || transfer?.url == url
+    internal fun owns(offer: PageFileOffer): Boolean = offer.document === document
 
     /**
      * Attaches the channel while the WebView is configured, like the app's other channels and for the
@@ -276,7 +256,7 @@ class PageFileDownload(
      */
     fun onDocumentChanged() {
         clearQuestions()
-        offered.clear()
+        document = Any()
         cancel()
     }
 
@@ -363,11 +343,8 @@ class PageFileDownload(
     override fun start(id: Long, url: String, size: Long, sink: PageFileSink): Boolean {
         if (closed || !installed || transfer != null) return false
         if (lastFailedId == id) lastFailureReason = null
-        val current = Transfer(id, url, size.coerceAtLeast(0L), sink)
+        val current = Transfer(id, size.coerceAtLeast(0L), sink)
         transfer = current
-        // The confirmation is answered and the transfer carries the address from here, so the
-        // unconfirmed entry goes.
-        offered.remove(url)
         if (!post(JSONObject().put("type", "start").put("url", url).put("transfer", id))) {
             transfer = null
             return false
@@ -412,12 +389,8 @@ class PageFileDownload(
                     listener?.onUnavailable()
                     return
                 }
-                // Bounded: a page can raise these in a loop, and each entry only lives until its
-                // confirmation is answered.
-                offered.add(question.url)
-                while (offered.size > MAX_OFFERED) offered.remove(offered.first())
                 listener?.onOffer(
-                    PageFileOffer(question.url, question.pageUrl, question.mimeType, size, name(json.optString("name"))),
+                    PageFileOffer(question.url, question.pageUrl, question.mimeType, size, name(json.optString("name")), document),
                 )
             }
             "unknown" -> {
@@ -450,9 +423,6 @@ class PageFileDownload(
                     fail(current, "short")
                 } else {
                     transfer = null
-                    // Only this transfer's own entry: another address may still have its own
-                    // unanswered confirmation on screen.
-                    offered.remove(current.url)
                 }
             }
             "error" -> {
@@ -500,7 +470,6 @@ class PageFileDownload(
         lastFailedId = current.id
         lastFailureReason = reason
         transfer = null
-        offered.remove(current.url)
         post(JSONObject().put("type", "cancel").put("transfer", current.id))
         listener?.onFailed(current.id, reason)
     }
@@ -523,9 +492,5 @@ class PageFileDownload(
         const val BRIDGE = "mybrowserPageFile"
         const val MAX_CONTROL_MESSAGE = 4 * 1024
         const val MAX_NAME_LENGTH = 127
-
-        /** How many unconfirmed offers one document may hold while their dialogs are open. */
-        const val MAX_OFFERED = 8
-
     }
 }

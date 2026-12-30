@@ -90,12 +90,11 @@ class SiteInformationSnapshotTest {
             val state = MainActivity::class.java.getDeclaredField("state")
                 .apply { isAccessible = true }.get(activity) as BrowserState
             val view = CertificateView(activity)
-            pages.current = view
-            pages.ownerTabId = tabs.currentTab!!.id
+            pages.setForeground(view, tabs.currentTab!!.id)
             view.documentUrl = first
             view.documentCertificate = certificate("first.example")
             app.certificateWarnings.remember(first, listOf(SslError.SSL_EXPIRED))
-            activity.onPageStarted(first)
+            activity.onPageStarted(activity.webView, first)
             state.onPageFinished(first, false, false)
             val currentTab = tabs.currentTab!!
             currentTab.url = first
@@ -120,7 +119,7 @@ class SiteInformationSnapshotTest {
             state.onTitleChanged("Original document")
             val worker = activity.requestDocument(view)
             assertEquals(first, worker?.document?.url)
-            activity.onMainFrameNavigation(webRequest(second, mainFrame = true))
+            activity.onMainFrameNavigation(activity.webView, webRequest(second, mainFrame = true))
             assertNull(snapshot(activity))
             assertEquals(first, state.currentUrl)
             assertEquals("Original document", state.pageTitle)
@@ -141,7 +140,7 @@ class SiteInformationSnapshotTest {
             assertNull(snapshot(activity)!!.certificate)
             assertFalse(snapshot(activity)!!.certificateError)
 
-            activity.onPageStarted(second)
+            activity.onPageStarted(activity.webView, second)
             assertNull(snapshot(activity))
             assertNull("new document drops the old restore bundle", currentTab.savedState)
             assertNull("new document drops the old preview", currentTab.thumbnail)

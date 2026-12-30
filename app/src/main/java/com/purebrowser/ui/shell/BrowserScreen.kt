@@ -6,6 +6,7 @@ import com.purebrowser.ui.components.BrowserPrimaryButton
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.mutableIntStateOf
 import android.view.ViewGroup
+import android.view.View
 import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
@@ -88,6 +89,97 @@ import com.purebrowser.ui.translate.TranslationFloatingBar
 
 import kotlinx.coroutines.delay
 
+/** Home dashboard content and search-engine selection callbacks. */
+data class HomeDashboardConfig(
+    val show: Boolean = false,
+    val shortcuts: List<HomeShortcut> = emptyList(),
+    val onOpenShortcut: (HomeShortcut) -> Unit = {},
+    val onSaveShortcut: suspend (String, String, String, ShortcutIconChange) -> ShortcutSaveResult = { _, _, _, _ -> ShortcutSaveResult.FAILED },
+    val onRemoveShortcut: suspend (HomeShortcut) -> Boolean = { false },
+    val onAddShortcut: () -> Unit = {},
+    val searchEngine: SearchEngine = SearchEngine.BING,
+    val availableSearchEngines: List<SearchEngine> = SearchEngine.BUILTIN_ENGINES,
+    val onSearchEngineChange: (SearchEngine) -> Unit = {},
+)
+
+/** Omnibar autocomplete inputs shared by the address editor and home search. */
+data class OmnibarSuggestionsConfig(
+    val bookmarkManager: BookmarkManager? = null,
+    val historyManager: HistoryManager? = null,
+    val bookmarkSuggestionsEnabled: Boolean = true,
+    val historySuggestionsEnabled: Boolean = true,
+    val onlineSuggestionsEnabled: Boolean = false,
+    val suggestionProvider: SearchSuggestionProvider? = null,
+    val onOmnibarSearch: (String) -> Unit = {},
+)
+
+/** Navigation, toolbar, and omnibar action callbacks for [BrowserScreen]. */
+data class BrowserNavigationActions(
+    val onNavigate: (String) -> Unit = {},
+    val onBack: () -> Unit = {},
+    val onBackLongPress: () -> Unit = {},
+    val onForward: () -> Unit = {},
+    val onHome: () -> Unit = {},
+    val onReloadOrStop: () -> Unit = {},
+    val onRetryPage: () -> Unit = onReloadOrStop,
+    val onMenu: () -> Unit = {},
+    val onTabs: () -> Unit = {},
+    val onNewTab: () -> Unit = onTabs,
+    val onSwitchTab: (Int) -> Boolean = { false },
+    val onSecurityClick: () -> Unit = {},
+    val onOpenSiteSettings: (() -> Unit)? = null,
+    val onScanQr: () -> Unit = {},
+)
+
+/** Chrome layout, fullscreen, tab count, and pull-to-refresh configuration. */
+data class BrowserChromeConfig(
+    val tabCount: Int = 1,
+    val isCurrentTabPinned: Boolean = false,
+    val isIncognito: Boolean = false,
+    val bottomAddressBar: Boolean = false,
+    val fixedTopBar: Boolean = false,
+    val swipeTabs: Boolean = false,
+    val certificateError: Boolean = false,
+    val isVideoFullscreen: Boolean = false,
+    /** The persistent immersive preference; video fullscreen overrides it on screen. */
+    val isBrowserFullscreen: Boolean = false,
+    val onContinueFullscreen: () -> Unit = {},
+    val onExitBrowserFullscreen: () -> Unit = {},
+    /** The preference is on and no sheet, reader or welcome cover the page. */
+    val pullToRefresh: Boolean = false,
+    val onPullRefreshStart: () -> Any? = { null },
+    val onPullToRefresh: (Any?) -> Unit = {},
+)
+
+/** In-page find bar callbacks. */
+data class BrowserFindActions(
+    val onQueryChange: (String) -> Unit = {},
+    val onNext: () -> Unit = {},
+    val onPrevious: () -> Unit = {},
+    val onClose: () -> Unit = {},
+)
+
+/** Floating page tools layered over the active WebView. */
+data class BrowserPageToolsConfig(
+    val translationVisible: Boolean = false,
+    val translationTranslating: Boolean = false,
+    val onStopTranslation: () -> Unit = {},
+    val onRestoreTranslation: () -> Unit = {},
+    val mediaCount: Int = 0,
+    val onCast: () -> Unit = {},
+    val localHtmlRestoring: Boolean = false,
+    val localHtmlNeedsReselection: Boolean = false,
+    val onReselectLocalHtml: () -> Unit = {},
+    /** Non-null while an element pick is running over the page. */
+    val elementPicker: ElementPickerState? = null,
+    val inspectPicking: Boolean = false,
+    val onPickerParent: () -> Unit = {},
+    val onPickerChild: () -> Unit = {},
+    val onPickerBlock: (Boolean) -> Unit = {},
+    val onPickerCancel: () -> Unit = {},
+    val speechControls: (@Composable () -> Unit)? = null,
+)
+
 /** How long a load must last before its progress bar is worth showing. */
 private const val PROGRESS_REVEAL_DELAY_MS = 150L
 private const val ABOUT_BLANK = "about:blank"
@@ -97,73 +189,15 @@ private const val ABOUT_BLANK = "about:blank"
 fun BrowserScreen(
     state: BrowserState,
     webView: WebView,
-    onNavigate: (String) -> Unit,
-    onBack: () -> Unit,
-    onBackLongPress: () -> Unit,
-    onForward: () -> Unit,
-    onHome: () -> Unit,
-    onReloadOrStop: () -> Unit,
-    onMenu: () -> Unit,
-    onTabs: () -> Unit,
-    tabCount: Int,
-    isCurrentTabPinned: Boolean = false,
-    isVideoFullscreen: Boolean = false,
-    translationVisible: Boolean = false,
-    translationTranslating: Boolean = false,
-    onStopTranslation: () -> Unit = {},
-    onRestoreTranslation: () -> Unit = {},
-    mediaCount: Int = 0,
-    onCast: () -> Unit = {},
-    showHomeDashboard: Boolean = false,
-    localHtmlRestoring: Boolean = false,
-    localHtmlNeedsReselection: Boolean = false,
-    onReselectLocalHtml: () -> Unit = {},
-    homeShortcuts: List<HomeShortcut> = emptyList(),
-    onOpenHomeShortcut: (HomeShortcut) -> Unit = {},
-    onSaveHomeShortcut: suspend (String, String, String, ShortcutIconChange) -> ShortcutSaveResult = { _, _, _, _ -> ShortcutSaveResult.FAILED },
-    onRemoveHomeShortcut: suspend (HomeShortcut) -> Boolean = { false },
-    onAddHomeShortcut: () -> Unit = {},
-    onFindQueryChange: (String) -> Unit,
-    onFindNext: () -> Unit,
-    onFindPrevious: () -> Unit,
-    onFindClose: () -> Unit,
-    /** Non-null while an element pick is running over the page. */
-    elementPicker: ElementPickerState? = null,
-    onPickerParent: () -> Unit = {},
-    onPickerChild: () -> Unit = {},
-    onPickerBlock: (Boolean) -> Unit = {},
-    inspectPicking: Boolean = false,
-    onPickerCancel: () -> Unit = {},
-    isIncognito: Boolean = false,
-    onNewTab: () -> Unit = onTabs,
-    bottomAddressBar: Boolean = false,
-    fixedTopBar: Boolean = false,
-    swipeTabs: Boolean = false,
-    /** The preference is on and no sheet, reader or welcome cover the page. */
-    pullToRefresh: Boolean = false,
-    onPullRefreshStart: () -> Any? = { null },
-    onPullToRefresh: (Any?) -> Unit = {},
-    /** The persistent immersive preference; video fullscreen overrides it on screen. */
-    isBrowserFullscreen: Boolean = false,
-    onContinueFullscreen: () -> Unit = {},
-    onExitBrowserFullscreen: () -> Unit = {},
-    onSwitchTab: (Int) -> Boolean = { false },
-    onRetryPage: () -> Unit = onReloadOrStop,
-    onSecurityClick: () -> Unit = {},
-    onOpenSiteSettings: (() -> Unit)? = null,
-    onScanQr: () -> Unit = {},
-    bookmarkManager: BookmarkManager? = null,
-    historyManager: HistoryManager? = null,
-    searchEngine: SearchEngine = SearchEngine.BAIDU,
-    onlineSuggestionsEnabled: Boolean = false,
-    suggestionProvider: SearchSuggestionProvider? = null,
-    /** Searches the exact text with the current engine, bypassing URL-vs-search guessing. */
-    onOmnibarSearch: (String) -> Unit = {},
-    certificateError: Boolean = false,
+    navigation: BrowserNavigationActions = BrowserNavigationActions(),
+    chrome: BrowserChromeConfig = BrowserChromeConfig(),
+    find: BrowserFindActions = BrowserFindActions(),
+    pageTools: BrowserPageToolsConfig = BrowserPageToolsConfig(),
+    home: HomeDashboardConfig = HomeDashboardConfig(),
+    suggestions: OmnibarSuggestionsConfig = OmnibarSuggestionsConfig(),
     snackbarHostState: SnackbarHostState? = null,
     /** The open sheet renders the snackbar itself; the page behind it must not draw a second one. */
     suppressSnackbar: Boolean = false,
-    speechControls: (@Composable () -> Unit)? = null,
     webViewAttachmentRevision: Int = 0,
 ) {
     val focusManager = LocalFocusManager.current
@@ -179,21 +213,21 @@ fun BrowserScreen(
 
     // Immersive mode only owns the screen while no video is fullscreen; video keeps its
     // own controls and hides the floating entry.
-    val immersiveActive = isBrowserFullscreen && !isVideoFullscreen
+    val immersiveActive = chrome.isBrowserFullscreen && !chrome.isVideoFullscreen
     // Revealed chrome is shown in full: the scroll-collapse flag must not eat it.
-    val chromeShown = !isVideoFullscreen && (!isBrowserFullscreen || state.isChromeRevealed)
+    val chromeShown = !chrome.isVideoFullscreen && (!chrome.isBrowserFullscreen || state.isChromeRevealed)
     val chromeForced = immersiveActive && state.isChromeRevealed
-    val topAddressVisible = !bottomAddressBar && (!showHomeDashboard || state.isOmnibarFocused) &&
-        (fixedTopBar || !state.isToolbarHidden || chromeForced || state.isOmnibarFocused)
+    val topAddressVisible = !chrome.bottomAddressBar && (!home.show || state.isOmnibarFocused) &&
+        (chrome.fixedTopBar || !state.isToolbarHidden || chromeForced || state.isOmnibarFocused)
     var bottomChromeHeightPx by remember { mutableIntStateOf(0) }
     var translationBarHeightPx by remember { mutableIntStateOf(0) }
     var pickerBarHeightPx by remember { mutableIntStateOf(0) }
     var speechBarHeightPx by remember { mutableIntStateOf(0) }
-    val translationBarVisible = translationVisible && !showHomeDashboard && !isVideoFullscreen &&
-        !state.isOmnibarFocused && elementPicker == null
-    val pullEnabled = pullToRefresh && !showHomeDashboard && state.currentUrl != ABOUT_BLANK &&
-        state.pageFailure == null && !state.isOmnibarFocused && elementPicker == null &&
-        !isVideoFullscreen && !state.hasOngoingNavigation
+    val translationBarVisible = pageTools.translationVisible && !home.show && !chrome.isVideoFullscreen &&
+        !state.isOmnibarFocused && pageTools.elementPicker == null
+    val pullEnabled = chrome.pullToRefresh && !home.show && state.currentUrl != ABOUT_BLANK &&
+        state.pageFailure == null && !state.isOmnibarFocused && pageTools.elementPicker == null &&
+        !chrome.isVideoFullscreen && !state.hasOngoingNavigation
     val pullIndicatorColor = MaterialTheme.colorScheme.primary.toArgb()
     val pullIndicatorBackground = MaterialTheme.colorScheme.surfaceContainer.toArgb()
     val pageToolLift = if (translationBarVisible) with(LocalDensity.current) { translationBarHeightPx.toDp() } + 16.dp else 0.dp
@@ -203,7 +237,7 @@ fun BrowserScreen(
     // is up) before the Activity's dispatcher gets to exit fullscreen. Registered before
     // the omnibar handler below, so omnibar editing still wins when both apply.
     BackHandler(enabled = immersiveActive && state.isChromeRevealed && !state.isOmnibarFocused) {
-        if (state.isFindBarVisible) onFindClose() else state.hideChrome()
+        if (state.isFindBarVisible) find.onClose() else state.hideChrome()
     }
 
     // Only the omnibar-focused case is handled here, because clearing focus needs a
@@ -221,16 +255,16 @@ fun BrowserScreen(
     val address: @Composable () -> Unit = {
         Omnibar(
             value = state.omnibarValue, onValueChange = state::onOmnibarValueChange,
-            onFocusChange = state::onOmnibarFocusChange, onNavigate = onNavigate,
-            onClear = state::clearOmnibar, onRefresh = onReloadOrStop,
+            onFocusChange = state::onOmnibarFocusChange, onNavigate = navigation.onNavigate,
+            onClear = state::clearOmnibar, onRefresh = navigation.onReloadOrStop,
             isFocused = state.isOmnibarFocused, isLoading = state.isLoading,
-            certificateError = certificateError, currentUrl = state.currentUrl,
+            certificateError = chrome.certificateError, currentUrl = state.currentUrl,
             hasCertificate = { webView.certificate != null },
-            onSecurityClick = onSecurityClick, onOpenSiteSettings = onOpenSiteSettings, isHomePage = showHomeDashboard,
+            onSecurityClick = navigation.onSecurityClick, onOpenSiteSettings = navigation.onOpenSiteSettings, isHomePage = home.show,
             pageTitle = state.pageTitle.orEmpty(),
-            bottomAddressBar = bottomAddressBar,
-            isIncognito = isIncognito,
-            onScanQr = { finishEditing(); onScanQr() },
+            bottomAddressBar = chrome.bottomAddressBar,
+            isIncognito = chrome.isIncognito,
+            onScanQr = { finishEditing(); navigation.onScanQr() },
         )
     }
     val addressBar: @Composable () -> Unit = {
@@ -254,15 +288,15 @@ fun BrowserScreen(
 
     val combinedBar: @Composable () -> Unit = {
         CombinedBrowserToolbar(
-            canGoBack = state.canGoBack || (tabCount > 1 && !isCurrentTabPinned), canGoForward = state.canGoForward,
-            onBack = { if (state.isOmnibarFocused) finishEditing() else onBack() },
-            onBackLongPress = { finishEditing(); onBackLongPress() },
-            onForward = { finishEditing(); onForward() }, onHome = { finishEditing(); onHome() },
-            onTabs = { finishEditing(); onTabs() }, onNewTab = { finishEditing(); onNewTab() },
-            onMenu = { finishEditing(); onMenu() }, tabCount = tabCount,
-            swipeTabs = swipeTabs, onSwitchTab = { onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
+            canGoBack = state.canGoBack || (chrome.tabCount > 1 && !chrome.isCurrentTabPinned), canGoForward = state.canGoForward,
+            onBack = { if (state.isOmnibarFocused) finishEditing() else navigation.onBack() },
+            onBackLongPress = { finishEditing(); navigation.onBackLongPress() },
+            onForward = { finishEditing(); navigation.onForward() }, onHome = { finishEditing(); navigation.onHome() },
+            onTabs = { finishEditing(); navigation.onTabs() }, onNewTab = { finishEditing(); navigation.onNewTab() },
+            onMenu = { finishEditing(); navigation.onMenu() }, tabCount = chrome.tabCount,
+            swipeTabs = chrome.swipeTabs, onSwitchTab = { navigation.onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
             isEditing = state.isOmnibarFocused,
-            isIncognito = isIncognito,
+            isIncognito = chrome.isIncognito,
             progress = {
                     AnimatedVisibility(
                         visible = showProgress && state.isProgressVisible,
@@ -304,7 +338,7 @@ fun BrowserScreen(
                     ),
                 ),
         ) {
-            if (showHomeDashboard && !bottomAddressBar) {
+            if (home.show && !chrome.bottomAddressBar) {
                 // Give IME focus to the editor at its final size on the first frame.
                 if (topAddressVisible) addressBar()
             } else AnimatedVisibility(
@@ -320,7 +354,7 @@ fun BrowserScreen(
             // Absent rather than empty outside 1..99: a zero-width or full bar sitting
             // under the omnibar reads as a stalled page.
             AnimatedVisibility(
-                visible = !bottomAddressBar && showProgress && state.isProgressVisible,
+                visible = !chrome.bottomAddressBar && showProgress && state.isProgressVisible,
                 enter = fadeIn(animationSpec = BrowserMotion.chromeFade()),
                 exit = fadeOut(animationSpec = BrowserMotion.chromeFade()),
             ) {
@@ -368,6 +402,13 @@ fun BrowserScreen(
                 },
                 modifier = Modifier.fillMaxSize(),
                 update = { refresh ->
+                    val pageFailed = state.pageFailure != null
+                    refresh.importantForAccessibility = if (pageFailed) {
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                    } else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+                    webView.importantForAccessibility = if (pageFailed) {
+                        View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    } else View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
                     refresh.setColorSchemeColors(pullIndicatorColor)
                     refresh.setProgressBackgroundColorSchemeColor(pullIndicatorBackground)
                     refresh.pageScrollsUp = { webView.canScrollVertically(-1) }
@@ -387,8 +428,8 @@ fun BrowserScreen(
                             "&&e.scrollTop>0)return true;e=e.parentElement;}return false;})()"
                         webView.evaluateJavascript(script) { value -> report(value == "true") }
                     }
-                    refresh.arm = onPullRefreshStart
-                    refresh.onRefresh = onPullToRefresh
+                    refresh.arm = chrome.onPullRefreshStart
+                    refresh.onRefresh = chrome.onPullToRefresh
                     if (refresh.isEnabled != pullEnabled) {
                         if (!pullEnabled) refresh.cancelPull()
                         refresh.isEnabled = pullEnabled
@@ -410,32 +451,34 @@ fun BrowserScreen(
                 },
             )
 
-            PageOverlay(visible = showHomeDashboard) {
+            PageOverlay(visible = home.show) {
                 HomeDashboard(
-                    shortcuts = homeShortcuts,
-                    onOpen = onOpenHomeShortcut,
-                    onSave = onSaveHomeShortcut,
-                    onRemove = onRemoveHomeShortcut,
-                    isIncognito = isIncognito,
-                    searchEngineName = searchEngine.displayName(localizedResources()),
+                    shortcuts = home.shortcuts,
+                    onOpen = home.onOpenShortcut,
+                    onSave = home.onSaveShortcut,
+                    onRemove = home.onRemoveShortcut,
+                    isIncognito = chrome.isIncognito,
+                    currentSearchEngine = home.searchEngine,
+                    availableSearchEngines = home.availableSearchEngines,
+                    onSearchEngineChange = home.onSearchEngineChange,
                     onSearchClick = { state.revealToolbar(); state.onOmnibarFocusChange(true) },
-                    onScanQr = onScanQr,
-                    onAddShortcut = onAddHomeShortcut,
-                    bottomAddressBar = bottomAddressBar,
+                    onScanQr = navigation.onScanQr,
+                    onAddShortcut = home.onAddShortcut,
+                    bottomAddressBar = chrome.bottomAddressBar,
                     modifier = Modifier.fillMaxSize().semantics {
-                        if (state.isOmnibarFocused && !bottomAddressBar) hideFromAccessibility()
+                        if (state.isOmnibarFocused && !chrome.bottomAddressBar) hideFromAccessibility()
                     },
                 )
             }
-            PageOverlay(visible = localHtmlRestoring || localHtmlNeedsReselection) {
-                LocalHtmlRestoreCard(localHtmlRestoring, onReselectLocalHtml)
+            PageOverlay(visible = pageTools.localHtmlRestoring || pageTools.localHtmlNeedsReselection) {
+                LocalHtmlRestoreCard(pageTools.localHtmlRestoring, pageTools.onReselectLocalHtml)
             }
             // PageOverlay keeps these five inside the page box: a plain AnimatedVisibility here
             // resolves to the ColumnScope overload of the outer layout instead.
             // The cast FAB folds into the browser-actions entry while immersive, so the
             // corner never stacks two floating buttons.
             PageOverlay(
-                visible = elementPicker != null,
+                visible = pageTools.elementPicker != null,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     // The toolbar below carries the bottom inset while it is on screen; with it
@@ -452,16 +495,16 @@ fun BrowserScreen(
                 // The state is remembered past the end of the pick so the bar fades out showing what
                 // was chosen, rather than swapping to the empty prompt on its way off screen.
                 val last = remember { mutableStateOf<ElementPickerState>(ElementPickerState.Picking) }
-                SideEffect { elementPicker?.let { last.value = it } }
+                SideEffect { pageTools.elementPicker?.let { last.value = it } }
                 DisposableEffect(Unit) { onDispose { pickerBarHeightPx = 0 } }
                 Box(Modifier.onSizeChanged { pickerBarHeightPx = it.height }) {
                     ElementPickerBar(
                         state = last.value,
-                        onParent = onPickerParent,
-                        onChild = onPickerChild,
-                        onBlock = onPickerBlock,
-                        inspect = inspectPicking,
-                        onCancel = onPickerCancel,
+                        onParent = pageTools.onPickerParent,
+                        onChild = pageTools.onPickerChild,
+                        onBlock = pageTools.onPickerBlock,
+                        inspect = pageTools.inspectPicking,
+                        onCancel = pageTools.onPickerCancel,
                     )
                 }
             }
@@ -482,9 +525,9 @@ fun BrowserScreen(
             ) {
                 DisposableEffect(Unit) { onDispose { translationBarHeightPx = 0 } }
                 TranslationFloatingBar(
-                    translating = translationTranslating,
-                    onStop = onStopTranslation,
-                    onRestore = onRestoreTranslation,
+                    translating = pageTools.translationTranslating,
+                    onStop = pageTools.onStopTranslation,
+                    onRestore = pageTools.onRestoreTranslation,
                     modifier = Modifier.onSizeChanged { translationBarHeightPx = it.height },
                 )
             }
@@ -492,8 +535,8 @@ fun BrowserScreen(
             PageOverlay(
                 // Not while a pick is running: this corner button is drawn over the picker's bar and
                 // would cover the end of it.
-                visible = mediaCount > 0 && !showHomeDashboard && !state.isOmnibarFocused && !immersiveActive
-                    && elementPicker == null,
+                visible = pageTools.mediaCount > 0 && !home.show && !state.isOmnibarFocused && !immersiveActive
+                    && pageTools.elementPicker == null,
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
@@ -505,7 +548,7 @@ fun BrowserScreen(
             ) {
                 FloatingActionButton(
                     shape = MaterialTheme.shapes.medium,
-                    onClick = onCast,
+                    onClick = pageTools.onCast,
                     modifier = Modifier.browserFocusRing(MaterialTheme.shapes.medium),
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurface,
@@ -516,10 +559,10 @@ fun BrowserScreen(
                         hoveredElevation = 0.dp,
                     ),
                 ) {
-                    BadgedBox(badge = { if (mediaCount > 1) Badge(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface) { Text(mediaCount.toString()) } }) {
+                    BadgedBox(badge = { if (pageTools.mediaCount > 1) Badge(containerColor = MaterialTheme.colorScheme.surfaceContainer, contentColor = MaterialTheme.colorScheme.onSurface) { Text(pageTools.mediaCount.toString()) } }) {
                         Icon(
                             painterResource(R.drawable.ic_ui_cast),
-                            contentDescription = stringResource(R.string.cast_detected_sources, mediaCount),
+                            contentDescription = stringResource(R.string.cast_detected_sources, pageTools.mediaCount),
                             modifier = Modifier.size(24.dp),
                         )
                     }
@@ -546,7 +589,7 @@ fun BrowserScreen(
             ) {
                 FloatingActionButton(
                     shape = MaterialTheme.shapes.medium,
-                    onClick = onExitBrowserFullscreen,
+                    onClick = chrome.onExitBrowserFullscreen,
                     containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
                     contentColor = MaterialTheme.colorScheme.onSurface,
                     elevation = FloatingActionButtonDefaults.elevation(
@@ -570,15 +613,15 @@ fun BrowserScreen(
                 enter = EnterTransition.None,
                 exit = ExitTransition.None,
             ) {
-                state.pageFailure?.let { PageRecovery(it, onRetryPage, onHome, onOpenSiteSettings) }
+                state.pageFailure?.let { PageRecovery(it, navigation.onRetryPage, navigation.onHome, navigation.onOpenSiteSettings) }
             }
 
-            PageOverlay(visible = state.isOmnibarFocused && !isVideoFullscreen) {
+            PageOverlay(visible = state.isOmnibarFocused && !chrome.isVideoFullscreen) {
                 // Share the editor's window: Popup outside-touch callbacks also
                 // receive keyboard and clear-button taps, cancelling their input.
                 val finishEditingLabel = stringResource(R.string.ui_finish_address_editing)
                 BoxWithConstraints(Modifier.fillMaxSize()
-                    .then(if (showHomeDashboard && !bottomAddressBar) Modifier.background(MaterialTheme.colorScheme.surface) else Modifier)) {
+                    .then(if (home.show && !chrome.bottomAddressBar) Modifier.background(MaterialTheme.colorScheme.surface) else Modifier)) {
                     Box(
                         Modifier.matchParentSize()
                             .semantics { contentDescription = finishEditingLabel }
@@ -588,15 +631,17 @@ fun BrowserScreen(
                                 onClick = ::finishEditing,
                             ),
                     )
-                    if (bookmarkManager != null && state.omnibarValue.text.isNotBlank() && maxHeight >= 56.dp) {
+                    if (suggestions.bookmarkManager != null && state.omnibarValue.text.isNotBlank() && maxHeight >= 56.dp) {
                         SmartSuggestions(
                             query = state.omnibarValue.text,
-                            bookmarkManager = bookmarkManager,
-                            historyManager = historyManager,
-                            searchEngine = searchEngine,
-                            onlineSuggestionsEnabled = onlineSuggestionsEnabled,
-                            suggestionProvider = suggestionProvider,
-                            isIncognito = isIncognito,
+                            bookmarkManager = suggestions.bookmarkManager,
+                            historyManager = suggestions.historyManager,
+                            searchEngine = home.searchEngine,
+                            bookmarkSuggestionsEnabled = suggestions.bookmarkSuggestionsEnabled,
+                            historySuggestionsEnabled = suggestions.historySuggestionsEnabled,
+                            onlineSuggestionsEnabled = suggestions.onlineSuggestionsEnabled,
+                            suggestionProvider = suggestions.suggestionProvider,
+                            isIncognito = chrome.isIncognito,
                             hasComposingText = state.omnibarValue.composition != null,
                             onFillSuggestion = { text ->
                                 state.onOmnibarValueChange(androidx.compose.ui.text.input.TextFieldValue(
@@ -605,13 +650,13 @@ fun BrowserScreen(
                             },
                             onSuggestionAction = { action ->
                                 when (action) {
-                                    is SuggestionAction.Visit -> onNavigate(action.url)
-                                    is SuggestionAction.Search -> onOmnibarSearch(action.query)
+                                    is SuggestionAction.Visit -> navigation.onNavigate(action.url)
+                                    is SuggestionAction.Search -> suggestions.onOmnibarSearch(action.query)
                                 }
                                 finishEditing()
                             },
                             maxHeight = (maxHeight - 8.dp).coerceAtMost(400.dp),
-                            modifier = Modifier.align(if (bottomAddressBar) Alignment.BottomCenter else Alignment.TopCenter)
+                            modifier = Modifier.align(if (chrome.bottomAddressBar) Alignment.BottomCenter else Alignment.TopCenter)
                                 .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
                                 .padding(vertical = 4.dp),
                         )
@@ -620,16 +665,16 @@ fun BrowserScreen(
             }
         }
 
-        if (speechControls != null && !isVideoFullscreen && !state.isOmnibarFocused && !imeVisible) {
+        if (pageTools.speechControls != null && !chrome.isVideoFullscreen && !state.isOmnibarFocused && !imeVisible) {
             Box(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(
                 if (chromeShown) WindowInsetsSides.Horizontal else WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
-                .onSizeChanged { speechBarHeightPx = it.height }) { speechControls() }
+                .onSizeChanged { speechBarHeightPx = it.height }) { pageTools.speechControls.invoke() }
         } else SideEffect { speechBarHeightPx = 0 }
 
         // --- bottom bar ---
         //
         // The bottom inset still resizes the page while its keyboard covers the dock.
-        val keyboardCoversDock = bottomAddressBar && !state.isOmnibarFocused && imeVisible
+        val keyboardCoversDock = chrome.bottomAddressBar && !state.isOmnibarFocused && imeVisible
         AnimatedVisibility(
             visible = chromeShown,
             enter = expandVertically(animationSpec = BrowserMotion.chromeSpatial(), expandFrom = Alignment.Bottom),
@@ -638,7 +683,7 @@ fun BrowserScreen(
         Column(Modifier.background(MaterialTheme.colorScheme.surface)
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal))
             .onSizeChanged { bottomChromeHeightPx = it.height }) {
-            if (bottomAddressBar && !keyboardCoversDock) combinedBar()
+            if (chrome.bottomAddressBar && !keyboardCoversDock) combinedBar()
             // Typing is the common case and findAllAsync walks the document. Debounce the
             // page call while keeping the field's own text immediate; clearing is not
             // debounced so closing the bar releases the find session at once.
@@ -647,10 +692,10 @@ fun BrowserScreen(
             LaunchedEffect(state.isFindBarVisible, state.findQuery) {
                 if (!state.isFindBarVisible) return@LaunchedEffect
                 if (state.findQuery.isEmpty()) {
-                    onFindQueryChange("")
+                    find.onQueryChange("")
                 } else {
                     delay(200)
-                    onFindQueryChange(state.findQuery)
+                    find.onQueryChange(state.findQuery)
                 }
             }
             // Find bar appears above the toolbar
@@ -665,9 +710,9 @@ fun BrowserScreen(
                     onQueryChange = state::onFindQueryChange,
                     matchCount = state.findMatchCount,
                     currentMatch = state.findCurrentMatch,
-                    onNext = onFindNext,
-                    onPrevious = onFindPrevious,
-                    onClose = onFindClose,
+                    onNext = find.onNext,
+                    onPrevious = find.onPrevious,
+                    onClose = find.onClose,
                 )
             }
 
@@ -686,15 +731,15 @@ fun BrowserScreen(
                     onClick = {
                         finishEditing()
                         // Same exit order as the back gesture: the find bar goes first.
-                        if (state.isFindBarVisible) onFindClose() else state.hideChrome()
-                        onContinueFullscreen()
+                        if (state.isFindBarVisible) find.onClose() else state.hideChrome()
+                        chrome.onContinueFullscreen()
                     },
                     modifier = Modifier.testTag("browser_fullscreen_continue"),
                 ) {
                     Text(stringResource(R.string.browser_fullscreen_continue))
                 }
                 BrowserSecondaryButton(
-                    onClick = { finishEditing(); onExitBrowserFullscreen() },
+                    onClick = { finishEditing(); chrome.onExitBrowserFullscreen() },
                     modifier = Modifier.testTag("browser_fullscreen_exit"),
                 ) {
                     Text(stringResource(R.string.browser_fullscreen_exit))
@@ -703,20 +748,20 @@ fun BrowserScreen(
 
             // A page field or the find bar owns the bottom while its keyboard is up, so the
             // independent navigation row gives that space back and returns with the keyboard.
-            if (!bottomAddressBar && !state.isOmnibarFocused && !imeVisible) BrowserToolbar(
-                canGoBack = state.canGoBack || (tabCount > 1 && !isCurrentTabPinned),
+            if (!chrome.bottomAddressBar && !state.isOmnibarFocused && !imeVisible) BrowserToolbar(
+                canGoBack = state.canGoBack || (chrome.tabCount > 1 && !chrome.isCurrentTabPinned),
                 canGoForward = state.canGoForward,
-                onBack = onBack,
-                onBackLongPress = { finishEditing(); onBackLongPress() },
-                onForward = { finishEditing(); onForward() },
-                onHome = { finishEditing(); onHome() },
-                onTabs = { finishEditing(); onTabs() },
-                onNewTab = { finishEditing(); onNewTab() },
-                swipeTabs = swipeTabs,
-                onSwitchTab = { onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
-                tabCount = tabCount,
-                isIncognito = isIncognito,
-                onMenu = { finishEditing(); onMenu() },
+                onBack = navigation.onBack,
+                onBackLongPress = { finishEditing(); navigation.onBackLongPress() },
+                onForward = { finishEditing(); navigation.onForward() },
+                onHome = { finishEditing(); navigation.onHome() },
+                onTabs = { finishEditing(); navigation.onTabs() },
+                onNewTab = { finishEditing(); navigation.onNewTab() },
+                swipeTabs = chrome.swipeTabs,
+                onSwitchTab = { navigation.onSwitchTab(it).also { switched -> if (switched) finishEditing() } },
+                tabCount = chrome.tabCount,
+                isIncognito = chrome.isIncognito,
+                onMenu = { finishEditing(); navigation.onMenu() },
                 modifier = Modifier
                     .background(MaterialTheme.colorScheme.surface)
                     .windowInsetsPadding(
@@ -730,13 +775,13 @@ fun BrowserScreen(
         }
     }
     if (snackbarHostState != null && !suppressSnackbar) {
-        val fabVisible = mediaCount > 0 && !showHomeDashboard && !state.isOmnibarFocused &&
-            !immersiveActive && elementPicker == null
-        val pickerBarLift = if (elementPicker != null && pickerBarHeightPx > 0) {
+        val fabVisible = pageTools.mediaCount > 0 && !home.show && !state.isOmnibarFocused &&
+            !immersiveActive && pageTools.elementPicker == null
+        val pickerBarLift = if (pageTools.elementPicker != null && pickerBarHeightPx > 0) {
             with(density) { pickerBarHeightPx.toDp() } + 16.dp
         } else 0.dp
         val overlayLift = maxOf(pageToolLift, when {
-            elementPicker != null -> pickerBarLift
+            pageTools.elementPicker != null -> pickerBarLift
             fabVisible -> pageToolLift + 72.dp
             immersiveActive && !state.isChromeRevealed -> pageToolLift + 72.dp
             else -> 0.dp

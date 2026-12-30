@@ -78,6 +78,8 @@ jobs:
         uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: validation/requirements.txt
 
       - name: Install Python validation dependencies
         shell: bash
@@ -179,21 +181,15 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             rust/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('rust/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ hashFiles('rust/Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-
+            cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-
 
-      - name: Quick checks
+      - name: Quick checks and Windows ARM64 Debug packages
         env:
-          GRADLE_ARGS: --daemon
+          GRADLE_ARGS: --daemon ${{ runner.os == 'Windows' && ':app:assembleDebug :app:assembleDebugAndroidTest' || '' }}
         shell: bash
         run: ./build-and-test.sh --quick
-
-      # Windows verifies the ARM64 Debug packaging path; macOS runs the full quick checks on Apple Silicon.
-      - name: Debug build (arm64-v8a)
-        if: runner.os == 'Windows'
-        shell: bash
-        run: ./gradlew --daemon :app:assembleDebug :app:assembleDebugAndroidTest --console=plain
 
       # Release Gradle cache locks before post-job actions/cache archiving (critical on Windows).
       - name: Stop Gradle daemon

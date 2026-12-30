@@ -1,5 +1,6 @@
 package com.purebrowser.text
 
+import android.annotation.SuppressLint
 import androidx.compose.runtime.mutableIntStateOf
 import android.content.Intent
 import android.net.Uri
@@ -110,6 +111,7 @@ class PlainTextActivity : ComponentActivity() {
     }
 }
 
+@SuppressLint("MissingOnRenderProcessGone") // WebViewClient below overrides onRenderProcessGone and returns true; webkit lint constructor check reports anyway.
 @Composable
 private fun PlainTextScreen(uri: Uri?, type: String?, returnToPage: Boolean, onClose: () -> Unit) {
     val context = LocalContext.current

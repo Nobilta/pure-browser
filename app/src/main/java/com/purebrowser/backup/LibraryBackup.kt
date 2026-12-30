@@ -5,6 +5,7 @@ import android.content.Context
 import android.util.JsonReader
 import android.util.JsonToken
 import androidx.core.database.sqlite.transaction
+import com.purebrowser.cloud.CloudSyncSettingsRepository
 import com.purebrowser.core.UrlUtils
 import com.purebrowser.data.BookmarkFolders
 import com.purebrowser.data.isBookmarkUrl
@@ -209,7 +210,7 @@ internal object LibraryBackup {
 
     private class TableState {
         val ids = hashSetOf<Long>()
-        val urls = hashSetOf<String>()
+        val urls = hashSetOf<Pair<Long, String>>()
         var rows = 0
         val parents = hashMapOf<Long, Long>()
         val bookmarkFolders = hashSetOf<Long>()
@@ -300,7 +301,7 @@ internal object LibraryBackup {
                 require(!value.contains('\u0000'))
                 if (table == "bookmark_folders") require(value.isNotBlank())
                 if (name == "url") {
-                    if (table == "bookmarks") require(isBookmarkUrl(value) && state.urls.add(value))
+                    if (table == "bookmarks") require(isBookmarkUrl(value))
                     else require(UrlUtils.isHttpUrl(value))
                 }
             } else {
@@ -312,7 +313,11 @@ internal object LibraryBackup {
         }
         when (table) {
             "bookmark_folders" -> state.parents[(values[0] as Number).toLong()] = (values[1] as Number).toLong()
-            "bookmarks" -> state.bookmarkFolders.add((values[5] as Number).toLong())
+            "bookmarks" -> {
+                val folder = (values[5] as Number).toLong()
+                require(state.urls.add(folder to (values[2] as String)))
+                state.bookmarkFolders.add(folder)
+            }
         }
     }
 
@@ -332,7 +337,12 @@ internal object LibraryBackup {
         for (folder in bookmarks.bookmarkFolders) require(folder == 0L || folder in folders.parents)
     }
 
-    // --- Restore ---
+    // Commit the pause before committing new IDs. A failed preference write rolls back the library.
+    private fun android.database.sqlite.SQLiteDatabase.resetSync(context: Context) {
+        delete("bookmark_sync", null, null)
+        delete("bookmark_sync_source", null, null)
+        CloudSyncSettingsRepository(context).invalidateBookmarkSyncAfterLibraryRestore()
+    }
 
     fun restore(context: Context, data: JSONObject) {
         val helper = BrowserDatabase.acquire(context)
@@ -356,6 +366,7 @@ internal object LibraryBackup {
                         insertOrThrow(table, null, values)
                     }
                 }
+                resetSync(context)
             }
         } finally { BrowserDatabase.release(helper) }
     }
@@ -411,6 +422,7 @@ internal object LibraryBackup {
                     reader.endObject()
                     for (table in columns.keys) require(table in restored)
                 }
+                resetSync(context)
             }
         } finally { BrowserDatabase.release(helper) }
     }

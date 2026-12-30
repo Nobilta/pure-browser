@@ -6,8 +6,9 @@
   verify the local HTTPS password fixture with a user-installed test CA. Release builds
   still reject that CA; certificate chain and hostname validation are unchanged.
 -->
-<network-security-config>
-    <base-config cleartextTrafficPermitted="true">
+<network-security-config xmlns:tools="http://schemas.android.com/tools">
+    <!-- A browser must be able to open user-requested http:// URLs; per-site security state is surfaced in the URL bar. -->
+    <base-config cleartextTrafficPermitted="true" tools:ignore="InsecureBaseConfiguration">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>

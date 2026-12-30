@@ -54,6 +54,20 @@ def option_xml(label, selected=False, bounds='[40,200][1040,320]', extra_child=T
     return row
 
 
+class TabCountTests(unittest.TestCase):
+    def test_normal_and_private_labels_in_each_locale(self):
+        for folder in LOCALE_FOLDERS:
+            strings = ux.resource_strings(folder)
+            for suffix in ('', ' · ' + strings['incognito_badge']):
+                label = strings['tabs_count'].replace('%1$d', '3') + suffix
+                tree = xml_root(node_xml({'content-desc': label, 'bounds': '[10,5][110,105]'}))
+                with patch.object(ux, 'nodes', return_value=(tree, '')):
+                    self.assertEqual(ux.tab_count(), 3)
+                    self.assertEqual(ux.tab_count(expected=3), 3)
+                    with self.assertRaises(AssertionError):
+                        ux.tab_count(expected=4, timeout=0)
+
+
 class SystemMediaBackgroundToggleTests(unittest.TestCase):
     def fake_device(self, folder, initial=True, respond_to_tap=True):
         strings = ux.resource_strings(folder)
@@ -214,6 +228,8 @@ class SettingsSliderOfflineTests(unittest.TestCase):
             return ''
 
         patchers = [
+            # The fake adb updates the slider before returning. Read the new tree immediately.
+            patch.object(st, 'time', wraps=time, sleep=lambda seconds: None),
             patch.object(st.ux, 'nodes', side_effect=lambda **kw: (make_root(), '<hierarchy/>')),
             patch.object(st.ux, 'adb', side_effect=adb),
             patch.object(st.ux, 'swipe', return_value=None),

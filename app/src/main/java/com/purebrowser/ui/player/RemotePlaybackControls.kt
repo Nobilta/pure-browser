@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import com.purebrowser.R
 import com.purebrowser.dlna.AvTransport
@@ -69,7 +70,9 @@ internal fun RemotePlaybackControls(device: DlnaDevice, playback: AvTransport.Pl
             if (duration != null && position != null) RemoteSlider(
                 stringResource(R.string.cast_position, AvTransport.formatTime(position), AvTransport.formatTime(duration)),
                 position.coerceAtMost(duration).toFloat(), duration.toFloat(), !busy,
-                playbackRevision, device.controlUrl) { onSeek(it.toLong()) }
+                playbackRevision, device.controlUrl,
+                stateText = { seconds -> stringResource(R.string.cast_position, AvTransport.formatTime(seconds), AvTransport.formatTime(duration)) },
+            ) { onSeek(it.toLong()) }
             playback?.volume?.let { volume ->
                 // The revision is what clears the draft: without it a device that refuses a volume
                 // change leaves the thumb on a value that never took effect, because the later report
@@ -98,6 +101,7 @@ private fun RemoteSlider(
     revision: Long = 0,
     /** Identifies the controlled device; switching devices drops any drag or draft from the old one. */
     deviceKey: Any? = null,
+    stateText: (@Composable (Long) -> String)? = null,
     onCommit: (Float) -> Unit,
 ) {
     var draft by remember { mutableStateOf<Float?>(null) }
@@ -118,9 +122,13 @@ private fun RemoteSlider(
     // cleared exactly when the device has spoken again, which is what the promise above says.
     LaunchedEffect(revision) { if (!dragging) draft = null }
     Text(label, style = MaterialTheme.typography.bodySmall)
+    val stateDesc = stateText?.let { it((draft ?: value).coerceIn(0f, maximum).toLong()) }
     Slider(value = (draft ?: value).coerceIn(0f, maximum),
         onValueChange = { if (enabled) { dragging = true; draft = it } },
-        modifier = Modifier.browserFocusRing(androidx.compose.foundation.shape.CircleShape, enabled).semantics { contentDescription = label },
+        modifier = Modifier.browserFocusRing(androidx.compose.foundation.shape.CircleShape, enabled).semantics {
+            contentDescription = label
+            if (stateDesc != null) stateDescription = stateDesc
+        },
         valueRange = 0f..maximum, enabled = enabled,
         onValueChangeFinished = {
             dragging = false

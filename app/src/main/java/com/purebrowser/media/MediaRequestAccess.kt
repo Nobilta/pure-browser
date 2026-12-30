@@ -1,5 +1,6 @@
 package com.purebrowser.media
 
+import android.annotation.SuppressLint
 import androidx.core.net.toUri
 import com.purebrowser.tabs.MediaNavigation
 import java.security.KeyStore
@@ -88,6 +89,7 @@ internal class MediaRequestAccess {
 
     fun configure(connection: HttpsURLConnection) = session.configure(connection)
 
+    @SuppressLint("CustomX509TrustManager") // Delegates validation to the system trust manager; only exact user-pinned leaf certs bypass default chain trust on CertificateException.
     private class ApprovedCertificate(certificate: X509Certificate) {
         private val encoded = certificate.encoded
         fun matches(certificate: X509Certificate) = MessageDigest.isEqual(encoded, certificate.encoded)

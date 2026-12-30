@@ -1,0 +1,5 @@
+• Switch search engines right from the home search box.
+• Send downloads to a compatible app. Incognito asks first and omits the referrer and cookies.
+• Schedule encrypted WebDAV backups daily or weekly. Sync XBEL bookmarks with desktop tools such as Floccus, or import HTML bookmarks.
+• Anonymous crash reports and version statistics are on by default. Turn them off during setup or in Privacy and data.
+• Accessibility improvements for tabs, video speed, casting, and recovery pages.

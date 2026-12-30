@@ -481,6 +481,9 @@ public final class FastUiDump {
         attribute(xml, "text", node.getText());
         if (node.getError() != null) attribute(xml, "error", node.getError());
         attribute(xml, "content-desc", node.getContentDescription());
+        if (android.os.Build.VERSION.SDK_INT >= 30 && node.getStateDescription() != null) {
+            attribute(xml, "state-desc", node.getStateDescription());
+        }
         if (node.isClickable()) attribute(xml, "click-label", clickLabel(node));
         attribute(xml, "resource-id", node.getViewIdResourceName());
         attribute(xml, "class", node.getClassName());

@@ -33,7 +33,7 @@ internal object TextDecoder {
     }
 
     /** HTML prescans the first 1024 bytes; a BOM takes precedence over meta declarations. */
-    private fun htmlCharset(bytes: ByteArray): Charset? {
+    internal fun htmlCharset(bytes: ByteArray): Charset? {
         val head = String(bytes, 0, minOf(bytes.size, 1024), LATIN1)
         // Consume comments and quoted attributes as a whole so their text is not another tag.
         val tags = Regex("""<!--.*?(?:-->|$)|<([a-z][^\s/>]*)(?=[\s/>])((?:"[^"]*"|'[^']*'|[^'">])*)>""",
@@ -63,7 +63,7 @@ internal object TextDecoder {
     }
 
     /** BOM bytes plus the charset they announce. */
-    private fun bom(bytes: ByteArray): Pair<Charset, Int>? = when {
+    fun bom(bytes: ByteArray): Pair<Charset, Int>? = when {
         bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte() ->
             UTF8 to 3
         bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte() -> Charsets.UTF_16LE to 2

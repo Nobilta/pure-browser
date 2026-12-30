@@ -52,12 +52,16 @@ fun ClearBrowsingDataDialog(sharedPrivateStorage: Boolean, modernDeletion: Boole
     BrowserAlertDialog(onDismissRequest = { if (!busy) onDismiss() },
         title = { Text(stringResource(R.string.clear_data_title)) },
         text = { Column(Modifier.verticalScroll(rememberScrollState())) {
-            Text(stringResource(when (capability) {
-                ClearProfileCapability.NORMAL -> R.string.clear_scope_normal_note
+            val scopeNoteRes = when (capability) {
+                ClearProfileCapability.NORMAL -> null
                 ClearProfileCapability.ISOLATED_PRIVATE -> R.string.clear_scope_private_isolated_note
                 ClearProfileCapability.SHARED_FALLBACK -> R.string.clear_scope_private_shared_note
-            }), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(bottom = 8.dp))
+            }
+            if (scopeNoteRes != null) {
+                Text(stringResource(scopeNoteRes), style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(bottom = 8.dp))
+            }
             listOf(ClearDataType.WEBSITE_DATA, ClearDataType.HISTORY, ClearDataType.PERMISSIONS).forEach { value ->
                 val selected = if (value == ClearDataType.WEBSITE_DATA) websiteSelected else value in types
                 Row(Modifier.fillMaxWidth().heightIn(min = 48.dp).browserRowToggleable(selected, !busy, Role.Checkbox) {
@@ -94,8 +98,6 @@ fun ClearBrowsingDataDialog(sharedPrivateStorage: Boolean, modernDeletion: Boole
                 }
                 if (value == ClearDataType.HISTORY && selected) {
                     Column(Modifier.padding(start = childIndent).selectableGroup()) {
-                        Text(stringResource(R.string.clear_history_period), style = MaterialTheme.typography.labelMedium,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant)
                         HistoryPeriod.entries.forEach { period ->
                             ClearScopeOption(
                                 label = stringResource(when (period) {
